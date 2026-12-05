@@ -226,7 +226,8 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let mut file_to_model = Vec::with_capacity(book.sheets.len());
     let stored: Vec<(usize, &str)> =
         book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
-    let sheet_names = crate::import_rules::stored_sheet_names(&stored, crate::import_rules::Duplicates::Refuse, &mut report)
+    let skipped = book.sheets.iter().filter(|s| s.kind != craft_xlsx::SheetKind::Worksheet).map(|s| s.name.as_str());
+    let sheet_names = crate::import_rules::stored_sheet_names_reserving(&stored, crate::import_rules::Duplicates::Refuse, &mut report, skipped)
         .map_err(|e| IoError::Format(format!("XLSB: {e}")))?
         .unwrap_or_else(|| stored.iter().map(|&(_, name)| name.to_owned()).collect());
     let xml_forbidden_names: HashSet<&str> =

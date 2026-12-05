@@ -202,10 +202,16 @@ fn sheet_qualifier_prefers_logical_names_across_round_trip() {
 
 #[test]
 fn sheet_qualifier_uses_raw_fallback_when_no_logical_name_matches() {
-    let (wb, report) = sheet_qualifier_fixture(&["A_x0042_"], &["A_x0042_!A1", "AB!A1"]);
-    assert_eq!(formula(&wb, "A1").as_deref(), Some("AB!A1"));
-    assert_eq!(formula(&wb, "A2").as_deref(), Some("AB!A1"));
-    assert!(!report.warnings.iter().any(|w| w.contains("ambiguous sheet qualifier")));
+    let main = r#"<row r="1"><c r="A1"><f>A_x0042_!A1</f><v>73</v></c></row><row r="2"><c r="A2"><f>AB!A1</f><v>73</v></c></row>"#;
+    let target = r#"<row r="1"><c r="A1"><v>73</v></c></row>"#;
+    let (wb, report) = read_xlsx(&package(&[("Main", main), ("A_x0042_", target)], "")).unwrap();
+    for a1 in ["A1", "A2"] {
+        let text = formula(&wb, a1).unwrap();
+        let (sheet, addr) = gridcraft_core::split_sheet(&text);
+        let bound = wb.sheet(wb.sheet_index(sheet.as_deref().unwrap()).unwrap()).unwrap();
+        assert_eq!(bound.value(CellRef::parse(addr).unwrap()), gridcraft_core::Value::Number(73.0));
+    }
+    assert_eq!(report.warnings, ["no styles part"]);
 }
 
 #[test]

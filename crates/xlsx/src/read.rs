@@ -20,13 +20,11 @@ struct SheetQualifiers<'a> {
     logical: HashMap<String, &'a str>,
     raw: HashMap<String, &'a str>,
     ambiguous: std::cell::RefCell<HashSet<String>>,
-    used_raw: std::cell::Cell<bool>,
 }
 
 impl<'a> SheetQualifiers<'a> {
     fn new(raw: &[(usize, &str)], decoded: &[String], names: &[&'a str]) -> Self {
-        let mut qualifiers =
-            Self { logical: HashMap::with_capacity(names.len()), raw: HashMap::new(), ambiguous: Default::default(), used_raw: Default::default() };
+        let mut qualifiers = Self { logical: HashMap::with_capacity(names.len()), raw: HashMap::new(), ambiguous: Default::default() };
         for ((&(_, raw), decoded), &name) in raw.iter().zip(decoded).zip(names) {
             qualifiers.logical.entry(decoded.to_ascii_lowercase()).or_insert(name);
             if raw != decoded {
@@ -38,11 +36,7 @@ impl<'a> SheetQualifiers<'a> {
 
     fn resolve(&self, name: &str) -> Option<&'a str> {
         let key = name.to_ascii_lowercase();
-        self.logical.get(&key).copied().or_else(|| {
-            let name = self.raw.get(&key).copied()?;
-            self.used_raw.set(true);
-            Some(name)
-        })
+        self.logical.get(&key).or_else(|| self.raw.get(&key)).copied()
     }
 
     fn rewrite(&self, e: gridcraft_formula::Expr) -> gridcraft_formula::Expr {
@@ -903,18 +897,9 @@ pub fn read_xlsx<'a>(
     // The kept macro sheets name their text by shared-string index: they are resolved here.
     wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model, &names_by_file);
     if let Some(qualifiers) = &qualifiers {
+        crate::passthrough::rewrite_kept_names(&mut wb, |e| qualifiers.rewrite(e));
         if let Some(kept) = wb.preserved.as_mut().filter(|p| !p.sheets.is_empty()) {
             let kept = Arc::make_mut(kept);
-            for name in kept.sheets.iter_mut().flat_map(|s| &mut s.names) {
-                let body = name.formula.trim_start_matches('=');
-                if let Ok(expr) = gridcraft_formula::parse_name(body) {
-                    let updated = qualifiers.rewrite(expr.clone());
-                    if updated != expr {
-                        let prefix = if name.formula.starts_with('=') { "=" } else { "" };
-                        name.formula = format!("{prefix}{}", gridcraft_formula::print(&updated));
-                    }
-                }
-            }
             let (rewritten, omitted) = crate::passthrough::repair_kept_chart_refs(kept, |a, b| qualifiers.chart_qualifier(a, b));
             if rewritten {
                 cx.warn("References in kept chart parts followed repaired sheet names.");
@@ -930,9 +915,6 @@ pub fn read_xlsx<'a>(
         ambiguous.sort_unstable();
         for name in ambiguous {
             cx.warn(format!("ambiguous sheet qualifier {name:?}: both a sheet and a 3-D span match; reference left unresolved"));
-        }
-        if qualifiers.used_raw.get() {
-            cx.report.warn("Some sheet references used the escaped spelling stored in the workbook's sheet list.");
         }
     }
     if repaired.is_some()

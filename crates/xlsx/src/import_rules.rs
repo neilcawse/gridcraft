@@ -126,6 +126,15 @@ pub(crate) enum Duplicates {
 /// is taken, so a repaired name never takes a stored one; [`RENAMED`] is said once. A later
 /// stored name equal to an earlier one is refused or repaired as `duplicates` says.
 pub(crate) fn stored_sheet_names(stored: &[(usize, &str)], duplicates: Duplicates, report: &mut ReadReport) -> Result<Option<Vec<String>>, String> {
+    stored_sheet_names_reserving(stored, duplicates, report, std::iter::empty())
+}
+
+pub(crate) fn stored_sheet_names_reserving<'a>(
+    stored: &[(usize, &str)],
+    duplicates: Duplicates,
+    report: &mut ReadReport,
+    reserved: impl Iterator<Item = &'a str>,
+) -> Result<Option<Vec<String>>, String> {
     let mut names = crate::read::SheetNames::default();
     let mut invalid_names = HashSet::new();
     let mut kept = Vec::with_capacity(stored.len());
@@ -139,6 +148,10 @@ pub(crate) fn stored_sheet_names(stored: &[(usize, &str)], duplicates: Duplicate
     }
     if !kept.contains(&false) {
         return Ok(None);
+    }
+    // Reserve skipped tabs after keeping valid worksheet names but before allocating repairs.
+    for name in reserved {
+        names.insert(name);
     }
     report.warn(RENAMED);
     Ok(Some(

@@ -580,6 +580,25 @@ fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
 }
 
 #[test]
+fn xlsb_repair_does_not_take_the_name_of_a_skipped_sheet() {
+    let mut wb = record(131, &[]);
+    wb.extend(record(143, &[]));
+    for (id, rel, name) in [(1u32, "one", "Macro\u{1}"), (2, "two", "Macro")] {
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend(id.to_le_bytes());
+        data.extend(wide(rel));
+        data.extend(wide(name));
+        wb.extend(record(156, &data));
+    }
+    wb.extend(record(144, &[]));
+    wb.extend(record(132, &[]));
+    let rels = RELS.replace("relationships/worksheet\" Target=\"../data/two.bin", "relationships/chartsheet\" Target=\"../data/two.bin");
+    let (wb, report) = read_xlsb(&package(&wb, &worksheet(&[], &[]), &sst(), ROOT, &rels, TYPES)).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Macro (2)"]);
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+}
+
+#[test]
 fn xlsb_rejects_duplicate_invalid_stored_names() {
     let mut records = record(131, &[]);
     records.extend(record(143, &[]));
