@@ -1157,6 +1157,46 @@ mod tests {
     }
 
     #[test]
+    fn x98_text_inheritance_takes_the_nearest_value_and_reads_lvl_as_an_int() {
+        let differs = |a: String, b: String| compare(drawing("", &a, ""), drawing("", &b, ""), 1).1.iter().any(|c| c.diffs != 0);
+        // Level one says bold; the paragraph, then the field, may restate it.
+        let body = |para: &str, kid: &str, own: &str, b: &str| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr b="1"/></a:lvl1pPr></a:lstStyle><a:p><a:pPr><a:defRPr b="{para}"/></a:pPr><a:{kid}><a:rPr {b}/>{own}<a:t>a</a:t></a:{kid}></a:p></x:txBody>"#
+            )
+        };
+        let fld = r#"fld id="{6A}""#;
+        let cases = [
+            (fld, "0", r#"<a:pPr><a:defRPr b="1"/></a:pPr>"#, true),
+            (fld, "1", r#"<a:pPr><a:defRPr b="0"/></a:pPr>"#, false),
+            // A field pPr that doesn't restate the property leaves the paragraph's value.
+            (fld, "0", r#"<a:pPr algn="l"/>"#, false),
+            (fld, "1", r#"<a:pPr algn="l"/>"#, true),
+            // A field without its own pPr is a run.
+            (fld, "0", "", false),
+            (fld, "1", "", true),
+            ("r", "0", "", false),
+            ("r", "1", "", true),
+        ];
+        for (kid, para, own, counted) in cases {
+            let kid_close = kid.split(' ').next().unwrap();
+            let at = |b: &str| body(para, kid, own, b).replace(&format!("</a:{kid}>"), &format!("</a:{kid_close}>"));
+            assert_eq!(differs(at(r#"b="0""#), at("")), counted, "{kid} {para} {own}");
+        }
+        // `lvl` is an xsd:int 0..8: zero and omitted pick level one; anything else picks none.
+        let level = |lvl: &str, b: &str| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:lstStyle><a:defPPr><a:defRPr b="1"/></a:defPPr><a:lvl1pPr><a:defRPr b="0"/></a:lvl1pPr></a:lstStyle><a:p><a:pPr {lvl}/><a:r><a:rPr {b}/><a:t>a</a:t></a:r></a:p></x:txBody>"#
+            )
+        };
+        for (lvl, counted) in
+            [("", false), (r#"lvl="0""#, false), (r#"lvl=" 0 ""#, false), (r#"lvl="""#, true), (r#"lvl="x""#, true), (r#"lvl="1.0""#, true)]
+        {
+            assert_eq!(differs(level(lvl, r#"b="0""#), level(lvl, "")), counted, "{lvl}");
+        }
+    }
+
+    #[test]
     fn x98_first_formatting_run_can_follow_unformatted_runs_and_be_a_field() {
         let body = |attrs| {
             format!(
