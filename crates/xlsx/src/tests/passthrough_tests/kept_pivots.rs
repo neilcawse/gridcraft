@@ -513,6 +513,47 @@ fn a_sheet_names_source_is_bound_to_that_sheet() {
 }
 
 #[test]
+fn pivot_source_sheet_escape_follows_repair() {
+    let (wb, _) = read_xlsx(&scoped_package("D_x0001_ata", true)).unwrap();
+    assert_eq!(wb.sheet(1).unwrap().name, "Data");
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt.source, "Data!rData");
+    assert!(matches!(wb.pivot_source(pt, 0).unwrap().source, gridcraft_model::PivotSource::Name { from: 1, .. }));
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let cache = report_cache(&u).expect("rebuilt");
+    assert!(cache.contains(r#"<worksheetSource name="rData" sheet="Data"/>"#), "{cache}");
+    assert!(!cache.contains("901"), "scope must not switch to Report's rData: {cache}");
+}
+
+/// One cache, shared by two PivotTables, whose `worksheetSource` uses single quotes and an
+/// escaped apostrophe: its sheet follows the repair and reads back to the same sheet across two
+/// saves, the cache still written once.
+#[test]
+fn a_shared_cache_with_a_quoted_sheet_attribute_follows_the_repair() {
+    let stored = "O&apos;B_x0001_rien";
+    let source = format!("<worksheetSource name='rData' sheet='{stored}'/>");
+    let mut u = Unpacked::new(&package(&source));
+    let wb_xml = u.text("xl/workbook.xml").replace(r#"name="Data""#, &format!(r#"name="{stored}""#)).replace("Data!", "'O''B_x0001_rien'!");
+    u.parts.insert("xl/workbook.xml".into(), wb_xml.into_bytes());
+    let refs: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    let (mut wb, report) = read_xlsx(&make_zip(&refs)).unwrap();
+    assert_eq!(wb.sheets[0].name, "O'Brien", "{:?}", report.warnings);
+    for _ in 0..2 {
+        assert_eq!(wb.sheet(0).unwrap().pivots.len(), 2, "{:?}", report.warnings);
+        let out = write_xlsx(&wb).unwrap();
+        let u = Unpacked::new(&out);
+        u.assert_valid();
+        let pivots = pivots_on(&u, "O'Brien");
+        assert_eq!(pivots.len(), 2);
+        assert_eq!(pivots[0].1, pivots[1].1, "the shared cache is written once");
+        let cache = u.text(&pivots[0].1);
+        assert!(cache.contains(r#"<worksheetSource name="rData" sheet="O&apos;Brien"/>"#) && !cache.contains("x0001"), "{cache}");
+        (wb, _) = read_xlsx(&out).unwrap();
+        assert_eq!(wb.sheets[0].name, "O'Brien");
+    }
+}
+
+#[test]
 fn an_options_edit_rebuilds_from_the_same_binding() {
     let (mut wb, _) = read_xlsx(&scoped_package("Data", true)).unwrap();
     let pt = &mut Arc::make_mut(&mut wb.sheets[0]).pivots[0];
@@ -571,8 +612,8 @@ fn a_deleted_sheet_name_is_not_replaced_by_the_workbooks() {
 
 #[test]
 fn a_renamed_source_sheet_is_renamed_in_the_kept_cache() {
-    let (mut wb, _) = read_xlsx(&scoped_package("My 'Data'", true)).unwrap();
-    assert_eq!(wb.sheet(0).unwrap().pivots[0].source, "'My ''Data'''!rData");
+    let (mut wb, _) = read_xlsx(&scoped_package("My 'Data' Q", true)).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].source, "'My ''Data'' Q'!rData");
     // What `sheet.rename` does: the sheet, the PivotTable's source qualifier and the text its
     // binding was made for.
     Arc::make_mut(&mut wb.sheets[1]).name = "O'Brien & Co".into();

@@ -106,7 +106,9 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
     wb.cell_styles = book.cell_styles.iter().map(|(name, f)| (name.clone(), style_of(f))).collect();
 
     let stored: Vec<(usize, &str)> = book.sheets.iter().map(|s| s.name.as_str()).enumerate().collect();
-    let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(invalid)?;
+    let sheet_names = crate::import_rules::stored_sheet_names(&stored, crate::import_rules::Duplicates::Refuse, &mut report)
+        .map_err(invalid)?
+        .unwrap_or_else(|| stored.iter().map(|&(_, name)| name.to_owned()).collect());
     let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
     if !ambiguous.is_empty() {
         // The pinned reader caps its warning list at 1,000; once full, a skipped sheet may be unreported.
@@ -152,9 +154,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
             legacy_grid,
         });
     }
-    let renames: Vec<(&str, &str)> =
-        book.sheets.iter().zip(&sheet_names).filter(|(s, name)| s.name != **name).map(|(s, name)| (s.name.as_str(), name.as_str())).collect();
-    crate::import_rules::follow_sheet_renames(&mut wb, &renames);
+    crate::import_rules::follow_sheet_renames(&mut wb, &crate::import_rules::sheet_renames(&stored, &sheet_names));
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like
     // an .xlsx formula without `cm`. Ctrl+Shift+Enter arrays are read as they are.
     let legacy = wb.sheets.iter().enumerate().map(|(si, s)| (si, legacy_cells(s))).collect();

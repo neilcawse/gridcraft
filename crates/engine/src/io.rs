@@ -416,6 +416,8 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             if dropped > 0 {
                 warnings.push(format!("{name}: {dropped} cells outside the 1,048,576 × 16,384 grid were dropped"));
             }
+            // A name the file formats forbid is repaired as every other reader repairs one.
+            warnings.extend(gridcraft_xlsx::repair_sheet_names(&mut wb).map(str::to_owned));
             Ok((wb, warnings))
         }
         Some(FileKind::Sylk) => {
@@ -562,17 +564,17 @@ fn rename_first_sheet(wb: &mut Workbook, path: &str) {
     set_first_sheet_name(wb, stem);
 }
 
-/// Names the first sheet `name`, without the characters a sheet name can't hold and cut to 31
-/// characters; an empty or reserved result keeps the default name.
+/// Names the first sheet `name`, without the characters a sheet name can't hold
+/// ([`gridcraft_model::forbidden_in_sheet_name`]) and cut to 31 UTF-16 code units; a result a person
+/// couldn't type ([`Workbook::check_sheet_name`]: blank, or the reserved `History`) keeps the
+/// default name.
 fn set_first_sheet_name(wb: &mut Workbook, stem: &str) {
-    let clean: String = stem.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
-    let clean = clean.trim_matches('\'').to_string();
-    // "History" is reserved (see `Workbook::check_sheet_name`): keep the default name instead.
-    if !clean.is_empty()
-        && !clean.eq_ignore_ascii_case("History")
+    let clean: String = stem.chars().filter(|c| !gridcraft_model::forbidden_in_sheet_name(*c)).collect();
+    let clean = gridcraft_model::sheet_name_prefix(&clean, gridcraft_model::MAX_SHEET_NAME_UNITS).trim_matches('\'');
+    if wb.check_sheet_name(clean, Some(0)).is_ok()
         && let Some(sh) = wb.sheet_mut(0)
     {
-        sh.name = clean;
+        sh.name = clean.to_owned();
     }
 }
 

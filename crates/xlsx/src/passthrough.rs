@@ -114,7 +114,7 @@ mod write;
 pub use names::rewrite_kept_names;
 pub use pivots::{kept_pivot, kept_pivot_out, write_pivot_cache, write_pivot_table};
 pub use read::{KeptReader, drawing_fragments, seal_cell_meta};
-pub(crate) use read::{attribute_spans, raw_drawing_rels};
+pub(crate) use read::{attribute_spans, raw_drawing_rels, repair_kept_chart_refs};
 pub use rebase::{SheetKept, TableBinding, rebase_links};
 #[cfg(test)]
 pub(crate) use write::sheet_names_in;

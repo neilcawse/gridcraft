@@ -1,38 +1,41 @@
-//! Rules the non-XLSX readers (`.xls`, XLSB, ODS) apply the way the XLSX reader does: what a file
-//! says about its sheets never fails the import. A workbook with nothing to show still opens, and
-//! names Excel forbids are repaired, each with a warning.
+//! Rules the readers (XLSX, `.xls`, XLSB, ODS, and GridCraft's JSON format through
+//! [`repair_sheet_names`]) share: what a file says about its sheets never fails the import. A
+//! workbook with nothing to show still opens, and names Excel forbids are repaired, each with a
+//! warning.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gridcraft_core::{CellRef, is_r1c1_name, valid_defined_name};
-use gridcraft_model::{Sheet, Workbook};
+use gridcraft_model::{MAX_SHEET_NAME_UNITS, Sheet, Workbook, forbidden_in_sheet_name, sheet_name_fault, sheet_name_prefix};
 
 use crate::ReadReport;
 
 /// Said once when any sheet was renamed.
 pub(crate) const RENAMED: &str = "Some sheet names were shortened or renamed to valid, unique sheet names.";
 
-/// The characters a sheet name cannot hold.
-fn forbidden(c: char) -> bool {
-    matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')
+pub(crate) fn warn_opaque_sheet_references(warnings: &mut [String]) {
+    append_rename_warning(warnings, " References inside kept dialog or macro sheets, VBA or Python code were not updated.");
+}
+
+pub(crate) fn append_rename_warning(warnings: &mut [String], sentence: &str) {
+    if let Some(warning) = warnings.iter_mut().find(|w| w.starts_with(RENAMED)) {
+        warning.push_str(sentence);
+    }
 }
 
 /// The name for the sheet a file calls `original`, as its `index`-th sheet, with previous names
-/// already recorded: the characters Excel forbids are dropped, as are apostrophes at
-/// either end, the rest is cut to 31 characters, an empty name becomes `Sheet<n>` (a name of spaces
-/// only is one Excel takes and is kept), and a name
-/// another sheet already has (or the reserved `History`) gets a ` (2)`, ` (3)`… suffix.
+/// already recorded: the characters [`forbidden_in_sheet_name`] rejects are dropped, as are apostrophes at either end,
+/// the rest is cut to 31 UTF-16 code units, an empty name becomes `Sheet<n>` (a name of spaces only is
+/// one Excel takes and is kept), and a name another sheet already has gets a ` (2)`, ` (3)`…
+/// suffix. `History` is a name the file formats allow, so a repair may give it.
 ///
 /// Excel refuses all of these when a person types a name, but files written by other programs
 /// (or by Excel itself, long ago) carry them, and a reader that refuses the file for that is
 /// refusing data it could show. An XLSX written from the result is one Excel opens.
 pub(crate) fn readable_sheet_name(names: &mut crate::read::SheetNames, original: &str, index: usize) -> String {
-    if index == 0 {
-        names.insert("History");
-    }
-    let kept: String = original.chars().filter(|c| !forbidden(*c)).collect();
-    let cut: String = kept.trim_matches('\'').chars().take(31).collect();
+    let kept: String = original.chars().filter(|c| !forbidden_in_sheet_name(*c)).collect();
+    let cut = sheet_name_prefix(kept.trim_matches('\''), MAX_SHEET_NAME_UNITS);
     // Cutting can leave the apostrophe that sat at the 31st character at the end.
     names.unique(cut.trim_end_matches('\''), index)
 }
@@ -106,38 +109,81 @@ pub(crate) fn excel_names<'a>(written: impl Iterator<Item = &'a str> + Clone, ne
     renamed
 }
 
-/// The names the `.xls` and XLSB readers give the worksheets a file stores as `stored` (each with
-/// its index among the file's sheets), in order. A name the file formats allow
-/// ([`Workbook::check_read_sheet_name`]) is kept as stored, `History` included. A name they forbid
-/// (a character of `: \ / ? * [ ]`, NUL, ETX, an apostrophe at either end, blank or over 31
-/// characters) is repaired using [`readable_sheet_name`], and [`RENAMED`] is said once.
-/// Duplicate stored names are refused whether or not they can be kept. `wb` holds no sheet yet.
-pub(crate) fn stored_sheet_names(wb: &Workbook, stored: &[(usize, &str)], report: &mut ReadReport) -> Result<Vec<String>, String> {
-    let allowed: Vec<bool> = stored.iter().map(|&(_, name)| wb.check_read_sheet_name(name, None).is_ok()).collect();
+/// What a reader does with two worksheets a file stores under one name (ASCII case folded).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Duplicates {
+    /// The import fails (the `.xls` and XLSB readers: a reference can't tell the sheets apart).
+    Refuse,
+    /// The later sheet is renamed (the XLSX reader and the JSON format); references keep
+    /// reading the first.
+    Rename,
+}
+
+/// The names a reader gives the worksheets a file stores as `stored` (each with its index among
+/// the file's sheets), in order, or `None` when every one is kept as stored. A name the file
+/// formats allow ([`sheet_name_fault`]) is kept as stored, `History` included. A name they forbid
+/// (see [`sheet_name_fault`]) is repaired using [`readable_sheet_name`], after every allowed name
+/// is taken, so a repaired name never takes a stored one; [`RENAMED`] is said once. A later
+/// stored name equal to an earlier one is refused or repaired as `duplicates` says.
+pub(crate) fn stored_sheet_names(stored: &[(usize, &str)], duplicates: Duplicates, report: &mut ReadReport) -> Result<Option<Vec<String>>, String> {
+    stored_sheet_names_reserving(stored, duplicates, report, std::iter::empty())
+}
+
+pub(crate) fn stored_sheet_names_reserving<'a>(
+    stored: &[(usize, &str)],
+    duplicates: Duplicates,
+    report: &mut ReadReport,
+    reserved: impl Iterator<Item = &'a str>,
+) -> Result<Option<Vec<String>>, String> {
     let mut names = crate::read::SheetNames::default();
     let mut invalid_names = HashSet::new();
-    for (&(_, name), &ok) in stored.iter().zip(&allowed) {
-        let new = if ok { names.insert(name) } else { invalid_names.insert(name.to_ascii_lowercase()) };
-        if !new {
+    let mut kept = Vec::with_capacity(stored.len());
+    for &(_, name) in stored {
+        let allowed = sheet_name_fault(name).is_none();
+        let new = if allowed { names.insert(name) } else { invalid_names.insert(name.to_ascii_lowercase()) };
+        if !new && duplicates == Duplicates::Refuse {
             return Err("That name is already taken. Try a different one.".into());
         }
+        kept.push(allowed && new);
     }
-    if allowed.contains(&false) {
-        report.warn(RENAMED);
+    if !kept.contains(&false) {
+        return Ok(None);
     }
-    Ok(stored
-        .iter()
-        .zip(&allowed)
-        .map(|(&(i, name), &ok)| {
-            if ok {
-                name.to_owned()
-            } else if name.contains(['\0', '\u{3}']) {
-                readable_sheet_name(&mut names, &name.replace(['\0', '\u{3}'], ""), i)
-            } else {
-                readable_sheet_name(&mut names, name, i)
-            }
-        })
-        .collect())
+    // Reserve skipped tabs after keeping valid worksheet names but before allocating repairs.
+    for name in reserved {
+        names.insert(name);
+    }
+    report.warn(RENAMED);
+    Ok(Some(
+        stored.iter().zip(&kept).map(|(&(i, name), &kept)| if kept { name.to_owned() } else { readable_sheet_name(&mut names, name, i) }).collect(),
+    ))
+}
+
+/// The renames references follow after [`stored_sheet_names`] gave `stored` the names `repaired`:
+/// each name the formats forbid, to its repair. A later sheet stored under an allowed name another
+/// sheet already has is renamed too, but references to that name read the first sheet, so they
+/// stay. Of two forbidden names stored alike, references read the first ([`follow_sheet_renames`]
+/// renames in order, so the later pair finds nothing left to rename).
+pub(crate) fn sheet_renames<'a>(stored: &[(usize, &'a str)], repaired: &'a [String]) -> Vec<(&'a str, &'a str)> {
+    stored.iter().zip(repaired).filter(|((_, old), _)| sheet_name_fault(old).is_some()).map(|(&(_, old), new)| (old, new.as_str())).collect()
+}
+
+/// Repairs the sheet names of a workbook no reader here built (GridCraft's JSON format) as the
+/// readers do ([`stored_sheet_names`], later duplicates renamed), with every reference to a
+/// repaired sheet following it ([`follow_sheet_renames`]). Returns [`RENAMED`] when it renamed a
+/// sheet.
+pub fn repair_sheet_names(wb: &mut Workbook) -> Option<&'static str> {
+    let stored: Vec<(usize, &str)> = wb.sheets.iter().map(|s| s.name.as_str()).enumerate().collect();
+    let repaired = stored_sheet_names(&stored, Duplicates::Rename, &mut ReadReport::default()).ok().flatten()?;
+    let renames: Vec<(String, String)> = sheet_renames(&stored, &repaired).into_iter().map(|(old, new)| (old.to_owned(), new.to_owned())).collect();
+    for (sheet, name) in wb.sheets.iter_mut().zip(repaired) {
+        if sheet.name != name {
+            Arc::make_mut(sheet).name = name;
+        }
+    }
+    let renames: Vec<(&str, &str)> = renames.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+    follow_sheet_renames(wb, &renames);
+    Some(RENAMED)
 }
 
 /// Binary readers flatten local, span and external reference identities into formula text.

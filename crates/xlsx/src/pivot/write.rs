@@ -777,7 +777,9 @@ fn source_attrs(wb: &Workbook, bound: &BoundSource) -> Option<String> {
             }
             Some(xml)
         }
-        BoundSource::Name { name, sheet: Some(sheet), .. } => Some(format!("name=\"{}\" sheet=\"{}\"", esc_attr(name), esc_attr(sheet))),
+        BoundSource::Name { name, sheet: Some(sheet), .. } => {
+            Some(format!("name=\"{}\" sheet=\"{}\"", esc_attr(name), esc_attr(&crate::xml::encode_xstring(sheet))))
+        }
         BoundSource::Name { name, sheet: None, .. } => Some(format!("name=\"{}\"", esc_attr(name))),
         BoundSource::Range { si, r, .. } => Some(range_source_attrs(&wb.sheet(*si)?.name, *r)),
         BoundSource::Text | BoundSource::Hidden(_) => None,
@@ -844,7 +846,7 @@ pub(crate) fn resolve_source(wb: &Workbook, cells: &Workbook, text: &str, defaul
 }
 
 fn range_source_attrs(sheet: &str, r: RangeRef) -> String {
-    format!("ref=\"{}\" sheet=\"{}\"", r.a1(), esc_attr(sheet))
+    format!("ref=\"{}\" sheet=\"{}\"", r.a1(), esc_attr(&crate::xml::encode_xstring(sheet)))
 }
 
 struct PassthroughPivotMeta<'a> {

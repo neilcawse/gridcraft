@@ -14,6 +14,110 @@ use crate::styles::{StylesIn, read_styles};
 use crate::xml::{self, El};
 use crate::{IoError, ReadReport};
 
+/// Formula text normally names a sheet by its decoded name. Some producers use the spelling
+/// of `sheet@name` on disk; admit that only when no decoded name matches.
+struct SheetQualifiers<'a> {
+    logical: HashMap<String, &'a str>,
+    raw: HashMap<String, &'a str>,
+    ambiguous: std::cell::RefCell<HashSet<String>>,
+}
+
+impl<'a> SheetQualifiers<'a> {
+    fn new(raw: &[(usize, &str)], decoded: &[String], names: &[&'a str]) -> Self {
+        let mut qualifiers = Self { logical: HashMap::with_capacity(names.len()), raw: HashMap::new(), ambiguous: Default::default() };
+        for ((&(_, raw), decoded), &name) in raw.iter().zip(decoded).zip(names) {
+            qualifiers.logical.entry(decoded.to_ascii_lowercase()).or_insert(name);
+            if raw != decoded {
+                qualifiers.raw.entry(raw.to_ascii_lowercase()).or_insert(name);
+            }
+        }
+        qualifiers
+    }
+
+    fn resolve(&self, name: &str) -> Option<&'a str> {
+        let key = name.to_ascii_lowercase();
+        self.logical.get(&key).or_else(|| self.raw.get(&key)).copied()
+    }
+
+    fn rewrite(&self, e: gridcraft_formula::Expr) -> gridcraft_formula::Expr {
+        use gridcraft_formula::{Expr, SheetSel};
+        e.map(&mut |node| match node {
+            Expr::Ref(mut r) => {
+                match &mut r.sheet {
+                    SheetSel::Named(n) if !n.is_empty() && !n.starts_with('[') => self.rename(n),
+                    SheetSel::Span(a, b) if !a.starts_with('[') => {
+                        let full = format!("{a}:{b}");
+                        let local = self.resolve(&full);
+                        let ends = self.resolve(a).zip(self.resolve(b));
+                        if let Some(local) = local {
+                            if ends.is_some() {
+                                self.ambiguous.borrow_mut().insert(full.to_ascii_lowercase());
+                                return Expr::Error(gridcraft_core::CellError::Ref);
+                            }
+                            r.sheet = SheetSel::Named(local.to_owned());
+                        } else if let Some((first, last)) = ends {
+                            if !first.eq_ignore_ascii_case(a) {
+                                first.clone_into(a);
+                            }
+                            if !last.eq_ignore_ascii_case(b) {
+                                last.clone_into(b);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Expr::Ref(r)
+            }
+            Expr::Name(n) => match n.rsplit_once('!') {
+                Some((sheet, rest)) if !sheet.is_empty() && !sheet.starts_with('[') => match self.resolve(sheet) {
+                    Some(name) if !name.eq_ignore_ascii_case(sheet) => Expr::Name(format!("{name}!{rest}")),
+                    _ => Expr::Name(n),
+                },
+                _ => Expr::Name(n),
+            },
+            other => other,
+        })
+    }
+
+    fn rename(&self, name: &mut String) {
+        if let Some(resolved) = self.resolve(name)
+            && !resolved.eq_ignore_ascii_case(name)
+        {
+            resolved.clone_into(name);
+        }
+    }
+}
+
+impl SheetQualifiers<'_> {
+    /// A chart qualifier's replacement, or an error when it cannot be made safe.
+    fn chart_qualifier(&self, a: &str, b: Option<&str>) -> Result<Option<String>, ()> {
+        let prefix = |sheet: &str| format!("{}!", gridcraft_formula::quote_sheet(sheet));
+        if a.is_empty() || a.starts_with('[') {
+            return Ok(None);
+        }
+        if let Some(b) = b {
+            let full = format!("{a}:{b}");
+            let ends = self.resolve(a).zip(self.resolve(b));
+            if let Some(local) = self.resolve(&full) {
+                return if ends.is_some() { Err(()) } else { Ok(Some(prefix(local))) };
+            }
+            if let Some((first, last)) = ends
+                && (!first.eq_ignore_ascii_case(a) || !last.eq_ignore_ascii_case(b))
+            {
+                let span = format!("{first}:{last}");
+                return Ok(Some(if gridcraft_core::sheet_needs_quotes(first) || gridcraft_core::sheet_needs_quotes(last) {
+                    format!("'{}'!", span.replace('\'', "''"))
+                } else {
+                    format!("{span}!")
+                }));
+            }
+            Ok(None)
+        } else {
+            Ok(self.resolve(a).filter(|n| !n.eq_ignore_ascii_case(a)).map(prefix))
+        }
+    }
+}
+
 /// A chart's `userShapes` drawing collected while reading a sheet, with the model object ids
 /// and deterministic import fingerprints mirrored from it for display so saving can keep the
 /// chart drawing without duplicating them — and drop passthrough if any mirrored object is
@@ -126,9 +230,11 @@ impl SheetNames {
         self.taken.insert(name.to_ascii_lowercase())
     }
 
-    /// A valid name for the `i`-th sheet based on `name`, not yet taken; it is recorded as taken.
+    /// A name for the `i`-th sheet based on `name`, not yet taken; it is recorded as taken.
+    /// `name` is already one the file formats allow apart from being blank
+    /// ([`crate::import_rules::readable_sheet_name`] makes it so).
     pub(crate) fn unique(&mut self, name: &str, i: usize) -> String {
-        let mut base: String = name.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
+        let mut base = name.to_owned();
         // Excel accepts names made up of spaces: only an empty name is missing.
         if base.is_empty() {
             base = format!("Sheet{}", i + 1);
@@ -136,13 +242,12 @@ impl SheetNames {
         if self.taken.insert(base.to_ascii_lowercase()) {
             return base;
         }
-        let key: String = base.chars().take(25).collect::<String>().to_ascii_lowercase();
+        let key = gridcraft_model::sheet_name_prefix(&base, 25).to_ascii_lowercase();
         let mut n = self.next_suffix.get(&key).copied().unwrap_or(2);
         loop {
-            // 25 characters of the base, fewer once the suffix grows past ` (999)`, so the name
-            // stays within 31 characters however many duplicates there are.
+            // 25 units of the base, fewer for longer suffixes, so the name stays within budget.
             let suffix = format!(" ({n})");
-            let short: String = base.chars().take(31usize.saturating_sub(suffix.len()).min(25)).collect();
+            let short = gridcraft_model::sheet_name_prefix(&base, gridcraft_model::MAX_SHEET_NAME_UNITS.saturating_sub(suffix.len()).min(25));
             let candidate = format!("{short}{suffix}");
             n = n.saturating_add(1);
             if self.taken.insert(candidate.to_ascii_lowercase()) {
@@ -596,7 +701,38 @@ pub fn read_xlsx<'a>(
         // The first of duplicate ids wins, as a linear search would find it.
         rel_by_id.entry(r.id.as_str()).or_insert(r);
     }
-    let mut names = SheetNames::default();
+    // The worksheets' names, repaired where the file formats forbid them before any sheet is read,
+    // so a repaired name never takes the one a later sheet stores. `name` is an `ST_Xstring`
+    // (ECMA-376 Part 1 §18.2.19, §22.9.2.19): its escapes decode first (`_x0003_` is U+0003).
+    let raw: Vec<(usize, &str)> = sheet_els
+        .iter()
+        .enumerate()
+        .filter(|(_, se)| {
+            let rel = se.attr("id").and_then(|id| rel_by_id.get(id));
+            rel.is_some_and(|r| r.kind == "worksheet")
+                || (kept.keeps()
+                    && (crate::passthrough::is_module_entry(se) || rel.is_some_and(|r| crate::passthrough::sheet_kind(&r.kind).is_some())))
+        })
+        .map(|(i, se)| (i, se.attr("name").unwrap_or("")))
+        .collect();
+    let decoded: Vec<String> = raw.iter().map(|&(_, name)| xml::decode_xstring(name)).collect();
+    let stored: Vec<(usize, &str)> = raw.iter().zip(&decoded).map(|(&(i, _), name)| (i, name.as_str())).collect();
+    let repaired =
+        crate::import_rules::stored_sheet_names(&stored, crate::import_rules::Duplicates::Rename, &mut cx.report).map_err(IoError::Format)?;
+    let final_names: Vec<&str> = repaired.as_ref().unwrap_or(&decoded).iter().map(String::as_str).collect();
+    let mut names_by_file = vec![None; sheet_els.len()];
+    for (&(i, _), &name) in raw.iter().zip(&final_names) {
+        names_by_file[i] = Some(name);
+    }
+    let qualifiers = (repaired.is_some() || raw.iter().zip(&decoded).any(|(&(_, raw), decoded)| raw != decoded))
+        .then(|| SheetQualifiers::new(&raw, &decoded, &final_names));
+    let resolve_pivot_sheet = |raw: &str| {
+        let decoded = xml::decode_xstring(raw);
+        match qualifiers.as_ref().and_then(|q| q.logical.get(&decoded.to_ascii_lowercase())) {
+            Some(name) => (*name).to_owned(),
+            None => decoded,
+        }
+    };
     let mut kept_sheet_needs_sst = false;
     for (i, se) in sheet_els.iter().enumerate() {
         let name = se.attr("name").unwrap_or("").to_string();
@@ -621,7 +757,7 @@ pub fn read_xlsx<'a>(
             file_to_model.push(None);
             continue;
         }
-        let name = names.unique(&name, i);
+        let name = names_by_file[i].ok_or_else(|| IoError::Format("worksheet is missing its allocated sheet name".into()))?.to_owned();
         cx.legacy_formulas.clear();
         cx.drawing_kept = Default::default();
         cx.pivot_parts.clear();
@@ -652,7 +788,7 @@ pub fn read_xlsx<'a>(
         let mut external_pivots = vec![];
         legacy_formulas.push((wb.sheets.len(), std::mem::take(&mut cx.legacy_formulas)));
         let mut sheet_pivot_sources = vec![];
-        match crate::pivot::read_pivots(&mut cx, &mut pivot_caches, &rel.target, &name, &mut sheet_pivot_sources) {
+        match crate::pivot::read_pivots(&mut cx, &mut pivot_caches, &rel.target, &name, &mut sheet_pivot_sources, &resolve_pivot_sheet) {
             Ok(p) => {
                 sheet.pivots = p.tables;
                 external_pivots = p.external;
@@ -681,9 +817,6 @@ pub fn read_xlsx<'a>(
         wb.sheets.push(Arc::new(Sheet::new("Sheet1")));
     }
     wb.set_active_sheet(file_to_model.get(active_tab).copied().flatten().unwrap_or(0));
-    // PivotChart series whose references don't hold their cached points plot the cache.
-    crate::chart::plot_pivot_caches(&mut wb, &cx.pivot_charts);
-
     wb.external_books = Arc::new(crate::external::read(&mut cx, &wb_xml, &wb_rels)?);
 
     let chart_names = read_defined_names(&mut wb, &wb_xml, &file_to_model);
@@ -705,6 +838,11 @@ pub fn read_xlsx<'a>(
             }
         }
     }
+    if let Some(q) = &qualifiers {
+        q.rewrite_modeled(&mut wb);
+    }
+    // Only choose a PivotChart's cached points after resolving its live references.
+    crate::chart::plot_pivot_caches(&mut wb, &cx.pivot_charts);
 
     // Document properties.
     if let Some(r) = find_rel(&root_rels, "core-properties").cloned()
@@ -741,7 +879,17 @@ pub fn read_xlsx<'a>(
     }
     preserve_unresolvable_pivots(&mut cx, &mut kept, &mut wb, pending_pivot_sources);
     // The kept macro sheets name their text by shared-string index: they are resolved here.
-    wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model);
+    wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model, &names_by_file);
+    if let Some(q) = &qualifiers {
+        q.rewrite_kept(&mut wb, &mut cx);
+    }
+    if repaired.is_some()
+        && (wb.vba_project.is_some()
+            || wb.preserved.as_ref().is_some_and(|p| p.sheets.iter().any(|s| s.kind != PreservedSheetKind::Chart))
+            || cx.python.has_scripts())
+    {
+        crate::import_rules::warn_opaque_sheet_references(&mut cx.report.warnings);
+    }
     crate::pivot::bind_sources(&mut wb, &pivot_caches);
     let names = wb_xml
         .child("definedNames")
@@ -775,6 +923,48 @@ pub fn read_xlsx<'a>(
     }
     wb.rich_texts = cx.rich_texts;
     Ok((wb, cx.report))
+}
+
+impl SheetQualifiers<'_> {
+    fn rewrite_modeled(&self, wb: &mut Workbook) {
+        wb.rewrite_references(&|_, e| self.rewrite(e));
+        let fix = |link: &str| {
+            let (old, pivot) = gridcraft_core::split_sheet(link);
+            let old = old?;
+            let name = self.resolve(&old)?;
+            (!name.eq_ignore_ascii_case(&old)).then(|| format!("{}!{pivot}", gridcraft_core::quote_sheet(name)))
+        };
+        for sheet in &mut wb.sheets {
+            if sheet.charts.iter().filter_map(|c| c.pivot.as_deref()).any(|l| fix(l).is_some()) {
+                for chart in &mut Arc::make_mut(sheet).charts {
+                    if let Some(link) = chart.pivot.as_deref().and_then(fix) {
+                        chart.pivot = Some(link);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rewrite_kept(&self, wb: &mut Workbook, cx: &mut Ctx<'_>) {
+        crate::passthrough::rewrite_kept_names(wb, |e| self.rewrite(e));
+        if let Some(kept) = wb.preserved.as_mut().filter(|p| !p.sheets.is_empty()) {
+            let (rewritten, omitted) = crate::passthrough::repair_kept_chart_refs(Arc::make_mut(kept), |a, b| self.chart_qualifier(a, b));
+            if rewritten {
+                cx.warn("References in kept chart parts followed repaired sheet names.");
+            }
+            for name in omitted {
+                crate::import_rules::append_rename_warning(
+                    &mut cx.report.warnings,
+                    &format!(" Kept sheet {name:?} has a chart reference that could not follow the repair and will be left out on save."),
+                );
+            }
+        }
+        let mut ambiguous: Vec<_> = self.ambiguous.borrow_mut().drain().collect();
+        ambiguous.sort_unstable();
+        for name in ambiguous {
+            cx.warn(format!("ambiguous sheet qualifier {name:?}: both a sheet and a 3-D span match; reference left unresolved"));
+        }
+    }
 }
 
 fn preserve_unresolvable_pivots(

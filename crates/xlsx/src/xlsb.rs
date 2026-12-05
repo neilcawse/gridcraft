@@ -226,7 +226,10 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     let mut file_to_model = Vec::with_capacity(book.sheets.len());
     let stored: Vec<(usize, &str)> =
         book.sheets.iter().enumerate().filter(|(_, e)| e.kind == craft_xlsx::SheetKind::Worksheet).map(|(i, e)| (i, e.name.as_str())).collect();
-    let sheet_names = crate::import_rules::stored_sheet_names(&wb, &stored, &mut report).map_err(|e| IoError::Format(format!("XLSB: {e}")))?;
+    let skipped = book.sheets.iter().filter(|s| s.kind != craft_xlsx::SheetKind::Worksheet).map(|s| s.name.as_str());
+    let sheet_names = crate::import_rules::stored_sheet_names_reserving(&stored, crate::import_rules::Duplicates::Refuse, &mut report, skipped)
+        .map_err(|e| IoError::Format(format!("XLSB: {e}")))?
+        .unwrap_or_else(|| stored.iter().map(|&(_, name)| name.to_owned()).collect());
     let xml_forbidden_names: HashSet<&str> =
         book.defined_names.iter().filter_map(|n| (!n.name.chars().all(craft_xml::is_xml_char)).then_some(n.name.as_str())).collect();
     let ambiguous = crate::import_rules::AmbiguousQualifiers::new(stored.iter().map(|&(_, name)| name));
@@ -283,9 +286,7 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.sheets.push(Arc::new(sheet));
     }
     import_defined_names(&book, &file_to_model, &mut wb);
-    let renames: Vec<(&str, &str)> =
-        stored.iter().zip(&sheet_names).map(|(&(_, old), new)| (old, new.as_str())).filter(|(old, new)| old != new).collect();
-    crate::import_rules::follow_sheet_renames(&mut wb, &renames);
+    crate::import_rules::follow_sheet_renames(&mut wb, &crate::import_rules::sheet_renames(&stored, &sheet_names));
     let external_links = package.external_links(&book).map_err(map_error)?;
     let (preserved, ordinal_map) = preserve_external_links(&external_links, &mut report);
     if let Some(preserved) = preserved {

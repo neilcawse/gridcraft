@@ -96,6 +96,33 @@ fn package() -> Vec<u8> {
     package_with(true)
 }
 
+#[test]
+fn kept_sheet_names_share_repair_namespace_and_local_names_follow() {
+    let mut u = Unpacked::new(&package());
+    let xml = u
+        .text("xl/workbook.xml")
+        .replace("name=\"Form\"", "name=\"Mo_x0001_re\"")
+        .replace("</definedNames>", "<definedName name=\"Own\" localSheetId=\"1\">Mo_x0001_re!$A$1</definedName></definedNames>");
+    u.parts.insert("xl/workbook.xml".into(), xml.into_bytes());
+    let refs: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    let (mut wb, report) = read_xlsx(&make_zip(&refs)).unwrap();
+    let renames: Vec<_> = report.warnings.iter().filter(|w| w.starts_with(crate::import_rules::RENAMED)).collect();
+    assert_eq!(renames.len(), 1, "{:?}", report.warnings);
+    assert!(renames[0].contains("were not updated"));
+    assert_eq!(wb.sheets[1].name, "More");
+    let kept = &wb.preserved.as_ref().unwrap().sheets[0];
+    assert_eq!(kept.name, "More (2)");
+    assert_eq!(kept.names[0].formula, "'More (2)'!$A$1");
+    let out = write_xlsx(&wb).unwrap();
+    let written = Unpacked::new(&out);
+    assert_eq!(written.text(&kept_sheet(&written, "More (2)").1), u.text("xl/dialogsheets/sheet1.xml"));
+    let (back, _) = read_xlsx(&out).unwrap();
+    let kept = &back.preserved.as_ref().unwrap().sheets[0];
+    assert_eq!((kept.name.as_str(), kept.names[0].formula.as_str()), ("More (2)", "'More (2)'!$A$1"));
+    std::sync::Arc::make_mut(wb.preserved.as_mut().unwrap()).sheets[0].name = "Form\t".into();
+    assert!(matches!(write_xlsx(&wb), Err(crate::IoError::Format(_))));
+}
+
 /// The relationship type and part of the written sheet `name`, found through the workbook.
 fn kept_sheet(u: &Unpacked, name: &str) -> (String, String) {
     let wb = xml::parse(u.parts.get("xl/workbook.xml").unwrap()).unwrap();

@@ -728,6 +728,41 @@ fn chartsheet_package_with(first: &str, last: &str) -> Vec<u8> {
     ])
 }
 
+fn chart_sheet_repair_fixture(formula: &str) -> Vec<u8> {
+    let mut u = Unpacked::new(&chartsheet_package_with(formula, "'More'!$A$1"));
+    let wb = u.text("xl/workbook.xml").replace("name=\"Data\"", "name=\"D_x0001_ata\"");
+    u.parts.insert("xl/workbook.xml".into(), wb.into_bytes());
+    let refs: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    make_zip(&refs)
+}
+
+#[test]
+fn kept_chart_sheet_repair_only_patches_qualifier_bytes() {
+    let bytes = chart_sheet_repair_fixture(" &#39;D_x0001_ata&#39;!$A$1:$A$3 ");
+    let (mut wb, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("kept chart parts followed")), "{:?}", report.warnings);
+    assert!(!report.warnings.iter().any(|w| w.contains("will be left out")), "{:?}", report.warnings);
+    for _ in 0..2 {
+        let bytes = write_xlsx(&wb).unwrap();
+        let u = Unpacked::new(&bytes);
+        u.assert_valid();
+        assert_eq!(u.text(&chart_sheet_chain(&u, "Chart1").2), chart_xml(" Data!$A$1:$A$3 "));
+        (wb, _) = read_xlsx(&bytes).unwrap();
+    }
+}
+
+#[test]
+fn kept_chart_sheet_repair_warns_and_drops_unparseable_reference() {
+    let formula = "D_x0001_ata!$A$1+";
+    let (wb, report) = read_xlsx(&chart_sheet_repair_fixture(formula)).unwrap();
+    assert!(report.warnings.iter().any(|w| w.starts_with(crate::import_rules::RENAMED) && w.contains("Chart1") && w.contains("left out")));
+    assert!(wb.preserved.as_ref().unwrap().parts.iter().any(|p| p.data.as_ref() == chart_xml(formula).as_bytes()));
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    u.assert_valid();
+    assert!(!written_sheets(&u).iter().any(|(name, _)| name == "Chart1"));
+    assert!(u.find(chart_xml(formula).as_bytes()).is_empty());
+}
+
 /// Thousands of chart-sheet entries naming one chart sheet's relationship: its graph is walked
 /// and its charts parsed once when saving, not once per entry.
 #[test]

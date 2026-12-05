@@ -111,7 +111,9 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other("The workbook is protected and cannot be changed.".into()));
     }
     let i = target_sheet(s, p)?;
-    let Some(name) = str_param(p, "name").map(|n| n.trim().to_string()) else { return Err(bad("sheet.rename", "missing `name`")) };
+    let Some(name) = str_param(p, "name").map(|n| n.trim_matches(|c: char| c.is_whitespace() && !c.is_ascii_control()).to_string()) else {
+        return Err(bad("sheet.rename", "missing `name`"));
+    };
     s.doc()?.wb.check_sheet_name(&name, Some(i)).map_err(EngineError::Other)?;
     edit(s, |cx| {
         let old = cx.wb.sheet(i).map(|s| s.name.clone()).unwrap_or_default();
@@ -390,13 +392,14 @@ fn copied_sheet_name(wb: &gridcraft_model::Workbook, source: &str) -> String {
     let (mut base, mut separator, mut k) = copy_number(source);
     let mut candidate = String::new();
     loop {
-        let keep = 31usize.saturating_sub(k.ilog10() as usize + " (1)".len());
-        let mut chars = base.char_indices();
-        let (prefix, suffix_separator) = match chars.nth(keep) {
-            // With a glued suffix, one more base character fits without shortening.
-            Some((end, _)) if separator == " " || chars.next().is_some() => (base[..end].trim_end(), " "),
-            _ => (base, separator),
-        };
+        let keep = gridcraft_model::MAX_SHEET_NAME_UNITS.saturating_sub(k.ilog10() as usize + " (1)".len());
+        let prefix = gridcraft_model::sheet_name_prefix(base, keep);
+        let (prefix, suffix_separator) =
+            if prefix.len() == base.len() || (separator.is_empty() && gridcraft_model::sheet_name_prefix(base, keep + 1).len() == base.len()) {
+                (base, separator)
+            } else {
+                (prefix.trim_end(), " ")
+            };
         candidate.clear();
         candidate.push_str(if prefix.trim_start().is_empty() { "Sheet" } else { prefix });
         let tail = candidate.len();
@@ -404,12 +407,7 @@ fn copied_sheet_name(wb: &gridcraft_model::Workbook, source: &str) -> String {
         let collides = |name: &str| name.ends_with(&candidate[tail..]) && gridcraft_formula::same_name(name, &candidate);
         // Kept chart, dialog and macro tabs are absent from `wb.sheets`. A worksheet with the
         // same name would displace the kept tab on export.
-        let kept_collision = wb.preserved.as_deref().is_some_and(|p| {
-            p.sheets.iter().any(|s| {
-                let end = s.name.char_indices().nth(31).map_or(s.name.len(), |(i, _)| i);
-                collides(&s.name[..end])
-            })
-        });
+        let kept_collision = wb.preserved.as_deref().is_some_and(|p| p.sheets.iter().any(|s| collides(&s.name)));
         if !wb.sheets.iter().any(|sh| collides(&sh.name)) && !kept_collision {
             break;
         }

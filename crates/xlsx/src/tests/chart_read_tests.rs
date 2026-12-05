@@ -134,6 +134,25 @@ fn a_one_point_pivot_chart_at_the_corner_cell_plots_its_cache() {
     let (wb, _) = crate::read_xlsx(&super::minimal(body, &parts, "", "")).unwrap();
     let s = &wb.sheets[0].charts[0].series[0];
     assert_eq!((s.name.as_deref(), s.categories.as_deref(), s.values.as_str()), (Some("\"Events\""), Some(r#"{"Truck 1"}"#), "{18}"));
+
+    // The escaped spelling of a sheet must resolve before deciding whether the cached
+    // points already live at the series reference. The PivotChart link follows too.
+    let chart = chart_xml(
+        true,
+        &format!(
+            r#"<c:barChart><c:barDir val="col"/>{}<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
+            ser("", "", &num_cache("D_x0061_ta!$J$2", 1, &[(0, "18")]))
+        ),
+        "",
+    )
+    .replace("Graph!PivotTable1", "D_x0061_ta!PivotTable1");
+    let mut parts = parts;
+    parts[3].1 = &chart;
+    let body = r#"<sheetData><row r="2"><c r="J2"><v>18</v></c></row></sheetData><drawing r:id="rId1"/>"#;
+    let (wb, _) = crate::read_xlsx(&super::minimal_named("D_x0061_ta", body, &parts, "", "")).unwrap();
+    let chart = &wb.sheets[0].charts[0];
+    assert_eq!(chart.series[0].values, "Data!$J$2");
+    assert_eq!(chart.pivot.as_deref(), Some("Data!PivotTable1"));
 }
 
 #[test]

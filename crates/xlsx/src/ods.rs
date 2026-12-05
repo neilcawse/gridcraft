@@ -145,6 +145,7 @@ pub fn read_ods_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Resu
         import.parse(&content, Tag::Document)?;
         package.read("settings.xml").ok().flatten().map(|s| crate::ods_settings::frozen_panes(&s)).unwrap_or_default()
     };
+    import.repair_sheet_names()?;
     import.freeze(&panes);
     import.formulas(opts);
     import.data_pilots();
@@ -417,7 +418,6 @@ struct Import {
     spreadsheet_seen: bool,
     /// Each sheet's name as the document writes it, then as imported.
     sheet_names: Vec<(String, String)>,
-    allocated_sheet_names: crate::read::SheetNames,
     formulas: Vec<PendingFormula>,
     names: Vec<PendingName>,
     /// DataPilot reports (`table:target-range-address` as written), not imported.
@@ -536,7 +536,6 @@ impl Import {
             style_section: None,
             spreadsheet_seen: false,
             sheet_names: vec![],
-            allocated_sheet_names: crate::read::SheetNames::default(),
             formulas: vec![],
             names: vec![],
             pilots: vec![],
@@ -779,18 +778,14 @@ impl Import {
         Ok(())
     }
 
-    /// `table:table`: a sheet, with its name repaired if Excel forbids it, and its table style.
+    /// `table:table`: a sheet and its table style. Allocate names after reading all sheets.
     fn start_table(&mut self, reader: &mut NsReader<&[u8]>, e: &BytesStart<'_>, depth: usize) -> Result<(), IoError> {
         if self.wb.sheets.len() >= MAX_SHEETS {
             return Err(IoError::TooLarge("ODS contains more than 1024 sheets".into()));
         }
         let original = attr(reader, e, TABLE, b"name")?.unwrap_or_default();
-        let name = crate::import_rules::readable_sheet_name(&mut self.allocated_sheet_names, &original, self.wb.sheets.len());
-        if name != original {
-            self.report.warn(crate::import_rules::RENAMED);
-        }
-        self.sheet_names.push((original, name.clone()));
-        let mut sheet = Sheet::new(name);
+        let mut sheet = Sheet::new(&original);
+        self.sheet_names.push((original, String::new()));
         if let Some(style) = attr(reader, e, TABLE, b"style-name")?.and_then(|s| self.styles.table(&s)) {
             sheet.visibility = if style.display { Visibility::Visible } else { Visibility::Hidden };
             sheet.tab_color = style.tab_color;
@@ -1235,6 +1230,23 @@ impl Import {
             sheet.rows.push(RowRun { start: sheet.row, count: repeat, info: row.info, fitted: row.fitted });
         }
         sheet.row = end;
+        Ok(())
+    }
+
+    fn repair_sheet_names(&mut self) -> Result<(), IoError> {
+        use crate::import_rules::{Duplicates, stored_sheet_names};
+        let stored: Vec<_> = self.sheet_names.iter().map(|(original, _)| original.as_str()).enumerate().collect();
+        let repaired = stored_sheet_names(&stored, Duplicates::Rename, &mut self.report).map_err(IoError::Format)?;
+        if let Some(repaired) = repaired {
+            for ((_, final_name), (sheet, name)) in self.sheet_names.iter_mut().zip(self.wb.sheets.iter_mut().zip(repaired)) {
+                final_name.clone_from(&name);
+                Arc::make_mut(sheet).name = name;
+            }
+        } else {
+            for (original, final_name) in &mut self.sheet_names {
+                final_name.clone_from(original);
+            }
+        }
         Ok(())
     }
 

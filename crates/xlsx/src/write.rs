@@ -296,25 +296,19 @@ pub fn abs_range(r: &RangeRef) -> String {
     format!("${}${}:${}${}", c(r.start.col), r.start.row + 1, c(r.end.col), r.end.row + 1)
 }
 
-/// Refuses sheet names XLSX cannot hold. The reader repairs such names (cuts, strips, renames
-/// duplicates) but formulas keep the old spelling, so the saved file would turn into `#REF!`.
+/// Refuses sheet names the model rule cannot safely represent ([`gridcraft_model::sheet_name_fault`])
+/// and names another worksheet already has (ASCII case folded, [MS-OI29500] §18.2.19 d).
+/// A workbook built outside the readers and commands fails here rather than saving a file
+/// whose references would turn into `#REF!` or silently point at another sheet.
 fn check_sheet_names(wb: &Workbook) -> Result<(), IoError> {
-    let mut seen = std::collections::HashSet::new();
-    for sheet in &wb.sheets {
-        let name = &sheet.name;
-        let bad = if name.is_empty() {
-            Some("is blank")
-        } else if name.chars().count() > 31 {
-            Some("is longer than 31 characters")
-        } else if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
-            Some("contains one of : \\ / ? * [ ]")
-        } else if !seen.insert(name.to_ascii_lowercase()) {
-            Some("is used by another sheet")
-        } else {
-            None
-        };
-        if let Some(why) = bad {
-            return Err(IoError::Format(format!("sheet name \"{name}\" {why}; rename the sheet before saving as XLSX")));
+    let mut seen = std::collections::HashSet::with_capacity(wb.sheets.len());
+    let worksheets = wb.sheets.iter().map(|s| &s.name);
+    let kept = wb.preserved.iter().flat_map(|p| &p.sheets).map(|s| &s.name);
+    for (name, worksheet) in worksheets.map(|n| (n, true)).chain(kept.map(|n| (n, false))) {
+        let fault = gridcraft_model::sheet_name_fault(name)
+            .or_else(|| (worksheet && !seen.insert(name.to_ascii_lowercase())).then_some("Another sheet already has that name."));
+        if let Some(fault) = fault {
+            return Err(IoError::Format(format!("sheet name {name:?}: {fault} Rename the sheet before saving as XLSX.")));
         }
     }
     Ok(())
@@ -794,7 +788,9 @@ fn write_sheets(
             Visibility::Hidden => " state=\"hidden\"",
             Visibility::VeryHidden => " state=\"veryHidden\"",
         };
-        let name: String = sheet.name.chars().take(31).collect();
+        // An `ST_Xstring` (ECMA-376 Part 1 §18.2.19): a literal `_xHHHH_` is escaped, as the
+        // reader decodes one.
+        let name = crate::xml::encode_xstring(&sheet.name);
         let sheet_id = ids.take(sheet.file_id);
         sheet_ids.push(sheet_id as usize);
         let _ = write!(sheets_xml, "<sheet name=\"{}\" sheetId=\"{sheet_id}\"{state} r:id=\"{rid}\"/>", esc_attr(&name));

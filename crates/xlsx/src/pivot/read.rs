@@ -76,6 +76,7 @@ struct CacheIn {
     keep_parts: bool,
     /// The `worksheetSource` attributes of a source that is a name of this workbook, as read.
     attrs: Option<WorksheetSourceAttrs>,
+    repaired_sheet: Option<String>,
 }
 
 /// Source parts of a PivotTable read from an XLSX sheet, used to preserve raw pivot XML
@@ -275,7 +276,13 @@ fn item_label_val_el(e: &El, sys: DateSystem) -> (String, Value) {
     }
 }
 
-fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &HashMap<u32, bool>) -> Option<CacheIn> {
+fn read_cache(
+    cx: &mut Ctx<'_>,
+    part: &str,
+    sheet_name: &str,
+    connections: &HashMap<u32, bool>,
+    resolve_sheet: &dyn Fn(&str) -> String,
+) -> Option<CacheIn> {
     // A cache that can't be read loses its PivotTable: say so instead of dropping it silently.
     // An oversized cache is refused before it inflates, so warning and opening the rest is safe.
     let x = match cx.optional_xml(part) {
@@ -331,11 +338,17 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
     }
     let name = ws.and_then(|w| w.attr("name")).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let keep_parts = name.is_some();
+    // worksheetSource@sheet is ST_Xstring (ECMA-376 Part 1 §18.10.1.95).
+    let sheet = ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()).map(resolve_sheet);
+    let repaired_sheet = ws
+        .and_then(|w| w.attr("sheet"))
+        .zip(sheet.as_deref())
+        .and_then(|(raw, sheet)| (!crate::xml::decode_xstring(raw).eq_ignore_ascii_case(sheet)).then(|| crate::xml::encode_xstring(sheet)));
     let source = match (ws, &name) {
         // A name with a sheet (`name sheet`) is `Data!rData`, the sheet's name exactly as the file
         // has it (` Data ` is another sheet than `Data`); what it stands for is settled once the
         // names and tables are read ([`bind_sources`]).
-        (Some(_), Some(n)) => match ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()) {
+        (Some(_), Some(n)) => match sheet.as_deref() {
             Some(s) => format!("{}!{n}", quote_sheet(s)),
             None => n.clone(),
         },
@@ -345,7 +358,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
                 cx.warn("a PivotTable's source reference is missing or invalid; kept as plain cells");
                 return None;
             };
-            let sheet = w.attr("sheet").filter(|s| !s.is_empty()).unwrap_or(sheet_name);
+            let sheet = sheet.as_deref().unwrap_or(sheet_name);
             format!("{}!{}", quote_sheet(sheet), abs_range(&r))
         }
         (None, _) => {
@@ -395,11 +408,11 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
     let attrs = ws.filter(|_| name.is_some()).and_then(|w| {
         Some(WorksheetSourceAttrs {
             name: w.attr("name")?.into(),
-            sheet: w.attr("sheet").map(str::to_owned),
+            sheet: repaired_sheet.clone().or_else(|| w.attr("sheet").map(str::to_owned)),
             reference: w.attr("ref").map(str::to_owned),
         })
     });
-    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None, keep_parts, attrs })
+    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None, keep_parts, attrs, repaired_sheet })
 }
 
 /// Binds the source of every PivotTable read to the defined name or table it stands for
@@ -440,6 +453,7 @@ pub fn read_pivots(
     sheet_part: &str,
     sheet_name: &str,
     sources: &mut Vec<ReadPivotSource>,
+    resolve_sheet: &dyn Fn(&str) -> String,
 ) -> Result<SheetPivots, IoError> {
     let rels = cx.pkg.rels(sheet_part)?;
     let mut out = SheetPivots::default();
@@ -463,7 +477,7 @@ pub fn read_pivots(
         let cache = match caches.parsed.get(&cache_part) {
             Some(c) => c.clone(),
             None => {
-                let c = read_cache(cx, &cache_part, sheet_name, &caches.connections).map(|mut c| {
+                let c = read_cache(cx, &cache_part, sheet_name, &caches.connections, resolve_sheet).map(|mut c| {
                     let cid = caches.next_cache_id;
                     caches.next_cache_id = caches.next_cache_id.saturating_add(1);
                     c.id = cid;
@@ -491,7 +505,12 @@ pub fn read_pivots(
             if cache.keep_parts {
                 // The kept parts go back with it ([`crate::passthrough`]); only a PivotTable kept
                 // without them is checked for a source that doesn't resolve on import.
-                cx.pivot_parts.push(crate::pivot::PivotPartsIn { pivot: pt.id, table_part: rel.target.clone(), cache_part: cache_part.clone() });
+                cx.pivot_parts.push(crate::pivot::PivotPartsIn {
+                    pivot: pt.id,
+                    table_part: rel.target.clone(),
+                    cache_part: cache_part.clone(),
+                    repaired_sheet: cache.repaired_sheet.clone(),
+                });
             } else {
                 sources.push(ReadPivotSource {
                     pivot_id: pt.id,

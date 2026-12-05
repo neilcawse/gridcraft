@@ -1,5 +1,136 @@
 use super::*;
 
+/// Repair chart formulas (ECMA-376 Part 1 §21.2.2.65) behind kept tabs. Walk each graph and
+/// patch each shared chart part once. A failed patch leaves that whole part unchanged.
+pub(crate) fn repair_kept_chart_refs(
+    kept: &mut Preserved,
+    resolve: impl Fn(&str, Option<&str>) -> Result<Option<String>, ()>,
+) -> (bool, Vec<String>) {
+    let mut graphs = HashMap::new();
+    for sheet in &kept.sheets {
+        if let Some(root) = kept.rels.iter().find(|r| r.id == sheet.rel_id && !r.external) {
+            graphs.entry(normalize(&root.target)).or_insert_with(|| super::write::reachable_in(&kept.parts, std::iter::once(root)));
+        }
+    }
+    let reachable: HashSet<_> = graphs.values().flat_map(|parts| parts.iter()).collect();
+    let mut changed = false;
+    let mut failed = HashSet::new();
+    for part in kept.parts.iter_mut().filter(|p| p.content_type.contains("chart") && reachable.contains(&normalize(&p.name))) {
+        match patch_chart_refs(&part.data, &resolve) {
+            Ok(Some(bytes)) => {
+                changed = true;
+                part.data = bytes.into();
+            }
+            Ok(None) => {}
+            Err(()) => {
+                failed.insert(normalize(&part.name));
+            }
+        }
+    }
+    let omitted = kept
+        .sheets
+        .iter()
+        .filter(|s| {
+            kept.rels
+                .iter()
+                .find(|r| r.id == s.rel_id)
+                .and_then(|r| graphs.get(&normalize(&r.target)))
+                .is_some_and(|parts| !parts.is_disjoint(&failed))
+        })
+        .map(|s| s.name.clone())
+        .collect();
+    (changed, omitted)
+}
+
+fn patch_chart_refs(bytes: &[u8], resolve: &impl Fn(&str, Option<&str>) -> Result<Option<String>, ()>) -> Result<Option<Vec<u8>>, ()> {
+    use gridcraft_formula::lexer::{Tok, tokenize};
+    use quick_xml::name::ResolveResult;
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut reader = quick_xml::NsReader::from_str(text);
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let (ns, event) = reader.read_resolved_event().map_err(|_| ())?;
+        match event {
+            Event::Eof => break,
+            Event::Start(e)
+                if e.local_name().as_ref() == b"f"
+                    && matches!(ns, ResolveResult::Bound(uri) if uri.as_ref() == b"http://schemas.openxmlformats.org/drawingml/2006/chart") =>
+            {
+                let span = reader.read_to_end(e.name()).map_err(|_| ())?;
+                let start = usize::try_from(span.start).map_err(|_| ())?;
+                let end = usize::try_from(span.end).map_err(|_| ())?;
+                let raw = text.get(start..end).ok_or(())?;
+                let (raw, start) = if let Some(body) = raw.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+                    (body, start + "<![CDATA[".len())
+                } else {
+                    (raw, start)
+                };
+                let cdata = start != usize::try_from(span.start).map_err(|_| ())?;
+                let decoded = if cdata { std::borrow::Cow::Borrowed(raw) } else { quick_xml::escape::unescape(raw).map_err(|_| ())? };
+                let eq = usize::from(decoded.starts_with('='));
+                let body = &decoded[eq..];
+                let fallback = || -> Result<(), ()> {
+                    for name in super::write::sheet_names_in(body) {
+                        let (a, b) = name.split_once(':').map_or((name.as_str(), None), |(a, b)| (a, Some(b)));
+                        if resolve(a, b)?.is_some() {
+                            return Err(());
+                        }
+                    }
+                    Ok(())
+                };
+                let Ok(tokens) = tokenize(body) else {
+                    fallback()?;
+                    continue;
+                };
+                let mut checked = false;
+                for token in tokens {
+                    let Tok::Sheet(a, b) = token.tok else { continue };
+                    let Some(replacement) = resolve(&a, b.as_deref())? else { continue };
+                    if !checked {
+                        gridcraft_formula::parse(body).map_err(|_| ())?;
+                        checked = true;
+                    }
+                    let offset = |at| if cdata { Ok(at) } else { xml_text_offset(raw, at) };
+                    let from = start + offset(eq + token.start)?;
+                    let to = start + offset(eq + token.end)?;
+                    out.extend_from_slice(bytes.get(cursor..from).ok_or(())?);
+                    if cdata {
+                        if replacement.contains("]]>") {
+                            return Err(());
+                        }
+                        out.extend_from_slice(replacement.as_bytes());
+                    } else {
+                        out.extend_from_slice(xml::esc(&replacement).as_bytes());
+                    }
+                    cursor = to;
+                }
+            }
+            _ => {}
+        }
+    }
+    if cursor == 0 {
+        return Ok(None);
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    Ok(Some(out))
+}
+
+/// Map a byte boundary in XML character data back across a character/entity reference.
+fn xml_text_offset(mut raw: &str, mut decoded: usize) -> Result<usize, ()> {
+    let mut offset = 0;
+    while let Some(amp) = raw.find('&') {
+        if decoded <= amp {
+            return Ok(offset + decoded);
+        }
+        let end = raw[amp..].find(';').ok_or(())? + amp + 1;
+        decoded = decoded.checked_sub(amp + quick_xml::escape::unescape(&raw[amp..end]).map_err(|_| ())?.len()).ok_or(())?;
+        offset += end;
+        raw = &raw[end..];
+    }
+    Ok(offset + decoded)
+}
+
 /// A part's relationships with full type URIs, in their Transitional spelling (a Strict package's
 /// are renamed, so that one rule decides what each kind is). `Ok(vec![])` when it has none; an
 /// error when the rels part is damaged or too large (its part then can't be kept faithfully).
@@ -503,7 +634,14 @@ impl KeptReader {
     }
 
     /// Package-root and workbook-level content.
-    pub fn workbook(&mut self, cx: &mut Ctx<'_>, wb_part: &str, wb_xml: &xml::El, file_to_model: &[Option<usize>]) -> Option<Arc<Preserved>> {
+    pub fn workbook(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        wb_part: &str,
+        wb_xml: &xml::El,
+        file_to_model: &[Option<usize>],
+        names_by_file: &[Option<&str>],
+    ) -> Option<Arc<Preserved>> {
         if !self.on {
             let wb_rels = raw_rels(cx, wb_part).unwrap_or_default();
             for KeptEntry { se, kind, .. } in kept_sheet_entries(wb_xml, &wb_rels, file_to_model) {
@@ -564,7 +702,7 @@ impl KeptReader {
         // Chart, dialog and macro sheets: the sheet entry (name, state, position) plus the sheet part
         // and the drawing, chart, VML, style and colour parts behind it, and the names scoped to it.
         for KeptEntry { file_index, before, se, kind: what } in kept_sheet_entries(wb_xml, &wb_rels, file_to_model) {
-            let name = se.attr("name").unwrap_or("").to_string();
+            let name = names_by_file.get(file_index).copied().flatten().unwrap_or_else(|| se.attr("name").unwrap_or("")).to_owned();
             let entry = |rel_id: String, indexes: Vec<PreservedIndex>| PreservedSheet {
                 name: name.clone(),
                 kind: what,

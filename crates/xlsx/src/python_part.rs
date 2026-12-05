@@ -55,6 +55,10 @@ pub struct ScriptsIn {
 }
 
 impl ScriptsIn {
+    pub(crate) fn has_scripts(&self) -> bool {
+        !self.scripts.is_empty()
+    }
+
     /// The warning for the Python cells that kept only their value, if any.
     pub fn warning(&self) -> Option<String> {
         (self.missing > 0).then(|| {

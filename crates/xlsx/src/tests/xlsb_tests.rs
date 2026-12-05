@@ -507,8 +507,8 @@ fn xlsb_control_character_names_keep_formula_caches() {
     assert_eq!(report.warnings.iter().filter(|w| w.contains("defined names with XML-forbidden characters")).count(), 1);
 }
 
-/// A sheet name [MS-XLSB] 2.4.316 BrtBundleSh forbids (`/`) is repaired as the XLSX and ODS readers
-/// repair it, with their warning; the defined name and formula that refer to the sheet follow it.
+/// A sheet name containing `/` ([MS-XLSB] 2.4.316 BrtBundleSh) and an XML-unsafe C0 control
+/// is repaired with one warning; the defined name and formula that refer to the sheet follow it.
 /// A name the format allows (`History`) is kept as stored.
 #[test]
 fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
@@ -518,7 +518,7 @@ fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     props.extend(wide(""));
     wb_records.extend(record(153, &props));
     wb_records.extend(record(143, &[]));
-    for (id, rel, name) in [(1u32, "one", "History"), (2, "two", "a/b")] {
+    for (id, rel, name) in [(1u32, "one", "History"), (2, "two", "a/\u{1}b")] {
         let mut data = 0u32.to_le_bytes().to_vec();
         data.extend(id.to_le_bytes());
         data.extend(wide(rel));
@@ -527,7 +527,7 @@ fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     }
     wb_records.extend(record(144, &[]));
     wb_records.extend(record(357, &[]));
-    // ixti 0 references sheet 1 (`a/b`); ixti 1 is a 3-D span from History through a/b.
+    // ixti 0 references sheet 1; ixti 1 is a 3-D span from History through that sheet.
     let mut xti = 2u32.to_le_bytes().to_vec();
     for v in [0u32, 1, 1, 0, 0, 1] {
         xti.extend(v.to_le_bytes());
@@ -577,6 +577,42 @@ fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     assert_eq!(rt.sheets[1].name, "ab");
     assert_eq!(text(&rt).as_deref(), Some("ab!$A$1"));
     assert_eq!(span(&rt).as_deref(), Some("History:ab!$A$1"));
+}
+
+/// A worksheet named `worksheet_name` and a skipped chart sheet named `skipped`, read from one XLSB.
+fn xlsb_with_skipped_tab(worksheet_name: &str, skipped: &str) -> (gridcraft_model::Workbook, crate::ReadReport) {
+    let mut wb = record(131, &[]);
+    wb.extend(record(143, &[]));
+    for (id, rel, name) in [(1u32, "one", worksheet_name), (2, "two", skipped)] {
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend(id.to_le_bytes());
+        data.extend(wide(rel));
+        data.extend(wide(name));
+        wb.extend(record(156, &data));
+    }
+    wb.extend(record(144, &[]));
+    wb.extend(record(132, &[]));
+    let rels = RELS.replace("relationships/worksheet\" Target=\"../data/two.bin", "relationships/chartsheet\" Target=\"../data/two.bin");
+    read_xlsb(&package(&wb, &worksheet(&[], &[]), &sst(), ROOT, &rels, TYPES)).unwrap()
+}
+
+#[test]
+fn xlsb_repair_does_not_take_the_name_of_a_skipped_sheet() {
+    let (wb, report) = xlsb_with_skipped_tab("Macro\u{1}", "Macro");
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Macro (2)"]);
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+}
+
+/// A repair that collides with a skipped tab named with supplementary characters gets its
+/// suffix by cutting whole characters, so the result still fits 31 UTF-16 code units.
+#[test]
+fn xlsb_astral_repair_colliding_with_a_skipped_tab_keeps_the_suffix_within_31_units() {
+    let skipped = "𝄞".repeat(15);
+    let (wb, report) = xlsb_with_skipped_tab(&format!("{skipped}\u{1}"), &skipped);
+    let expected = format!("{} (2)", "𝄞".repeat(12));
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [expected.as_str()]);
+    assert_eq!(gridcraft_model::sheet_name_fault(&wb.sheets[0].name), None);
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
 }
 
 #[test]
