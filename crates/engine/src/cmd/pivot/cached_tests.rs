@@ -125,7 +125,7 @@ fn consolidation_the_documentation_does_not_settle_keeps_its_records() {
     assert!(e.contains("Data!B3") && e.contains("isn't documented"), "{e}");
     assert_eq!(pt(&s).cached, before, "the cached records stay");
     assert!(close(grand_total(&s), 43.21));
-    let all = s.execute("pivot.refreshAll", json!({})).unwrap();
+    let all = s.execute("data.refreshAll", json!({})).unwrap();
     assert_eq!(all["refreshed"], 0, "{all}");
     assert!(all["errors"][0]["error"].as_str().unwrap().contains("isn't documented"), "{all}");
     // A blank value cell too.
@@ -161,7 +161,7 @@ fn scenario_report_is_not_refreshed() {
     }
     let e = s.execute("pivot.refresh", json!({})).unwrap_err().to_string();
     assert_eq!(e, crate::pivot::SCENARIO_REFRESH);
-    let all = s.execute("pivot.refreshAll", json!({})).unwrap();
+    let all = s.execute("data.refreshAll", json!({})).unwrap();
     assert_eq!(all["errors"][0]["error"], crate::pivot::SCENARIO_REFRESH, "{all}");
     assert_eq!(pt(&s).cached.unwrap().records.as_deref(), Some(&records));
     // Layout changes still recompute the report from the cached records.
