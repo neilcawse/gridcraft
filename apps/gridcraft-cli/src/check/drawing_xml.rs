@@ -17,6 +17,10 @@ const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetD
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+/// [MS-ODRAWXML] 2010 and 2014 drawing extensions: `a14:compatExt@spid` and `a16:creationId`
+/// identify an object (its legacy shape and its creation), like `cNvPr@id`.
+const A14: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+const A16: &str = "http://schemas.microsoft.com/office/drawing/2014/main";
 const MAX_DEPTH: usize = 256;
 const MAX_NODES: usize = 1_000_000;
 const NAMES: [&str; 6] = ["drawingGeometry", "drawingFill", "drawingLine", "drawingEffects", "drawingText", "drawingOther"];
@@ -102,6 +106,7 @@ impl Node {
             if ns == REL
                 || (ns.is_empty() && node.is(DML, &["stCxn", "endCxn"]) && name == "id")
                 || (ns.is_empty() && node.name == "cNvPr" && name == "id")
+                || (ns.is_empty() && node.is(A14, &["compatExt"]) && name == "spid")
             {
                 continue;
             }
@@ -125,7 +130,8 @@ impl Node {
     }
 }
 
-// ECMA-376 Part 1 Annex A.4.1 and §§20.1.7, 21.1.2.1 (explicit defaults only, not inheritance).
+// ECMA-376 Part 1 Annex A.4.1 and §§20.1.7, 21.1.2.1 (explicit defaults only, not inheritance);
+// for `pPr` and run properties, the values §21.1.2.2.7 and §21.1.2.3.9 say an omitted attribute implies.
 fn default_attr(n: &Node, k: &str, v: &str) -> bool {
     if n.ns != DML && n.ns != XDR {
         return false;
@@ -136,6 +142,8 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
         ("sp" | "cxnSp" | "pic" | "graphicFrame", "fPublished") => "false",
         ("pic", "macro") | ("cNvPr", "descr" | "title") => "",
         ("sp", "fLocksText") => "true",
+        // Every locking attribute of CT_*Locking defaults to false (Annex A.4.1).
+        ("spLocks" | "cxnSpLocks" | "picLocks" | "grpSpLocks" | "graphicFrameLocks", _) => "false",
         // Part 1 §20.1.2.2.24 defines these even though the XSD makes them optional.
         ("ln", "cap") => "sq",
         ("ln", "cmpd") => "sng",
@@ -156,6 +164,13 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
         ("outerShdw", "algn") => "b",
         ("outerShdw", "sx" | "sy") => "100%",
         ("headEnd" | "tailEnd", "type") => "none",
+        ("pPr", "rtl") => "false",
+        ("pPr", "algn") => "l",
+        ("pPr", "marR") => "0",
+        ("rPr" | "defRPr" | "endParaRPr", "b" | "i" | "kumimoji" | "noProof" | "normalizeH") => "false",
+        ("rPr" | "defRPr" | "endParaRPr", "kern" | "spc") => "0",
+        ("rPr" | "defRPr" | "endParaRPr", "u") => "none",
+        ("rPr" | "defRPr" | "endParaRPr", "strike") => "noStrike",
         ("rPr" | "defRPr" | "endParaRPr", "cap") => "none",
         ("rPr" | "defRPr" | "endParaRPr", "dirty" | "smtClean") => "true",
         ("rPr" | "defRPr" | "endParaRPr", "err") => "false",
@@ -302,7 +317,10 @@ fn normalized(mut n: Node) -> Node {
         .filter_map(|child| {
             let child = normalized(child);
             let empty = child.attrs.is_empty() && child.kids.is_empty() && child.text.is_empty();
-            if empty && child.is(DML, &["extLst", "avLst", "lstStyle", "effectLst"]) { None } else { Some(child) }
+            let containers = ["extLst", "avLst", "lstStyle", "effectLst", "spLocks", "cxnSpLocks", "picLocks", "grpSpLocks", "graphicFrameLocks"];
+            // An extension that holds only the object's creation ID is an object ID.
+            let creation_id = child.is(DML, &["ext"]) && child.kids.len() == 1 && child.kids[0].is(A16, &["creationId"]);
+            if (empty && child.is(DML, &containers)) || creation_id { None } else { Some(child) }
         })
         .collect();
     n
@@ -473,6 +491,30 @@ fn n_label(n: &Node) -> String {
     if matches!(n.ns.as_str(), DML | XDR) { token(&n.name, DML_ELEMENTS).into() } else { "extension element".into() }
 }
 
+/// The model keeps only part of the first run's `rPr` (`ShapeFormat`: size, bold, italic, Latin
+/// typeface, solid text fill, outline and shadow); the rest of it is measured here.
+fn first_run(o: &mut Object, rpr: Node) {
+    for (ns, k, v) in rpr.attrs {
+        if ns.is_empty() && matches!(k.as_str(), "sz" | "b" | "i") {
+            continue;
+        }
+        let label = if ns.is_empty() { token(&k, DML_ATTRIBUTES) } else { "(other)" };
+        o.node(TEXT, "first run", format!("first run {label}"), Node { attrs: vec![(ns, k, v)], ..Node::default() });
+    }
+    for mut c in rpr.kids {
+        if c.is(DML, &["latin", "solidFill", "ln"]) {
+            continue;
+        }
+        if c.is(DML, &["effectLst"]) {
+            c.kids.retain(|e| !e.is(DML, &["outerShdw"]));
+            if c.kids.is_empty() && c.attrs.is_empty() {
+                continue;
+            }
+        }
+        o.node(TEXT, "first run", format!("first run {}", n_label(&c)), c);
+    }
+}
+
 fn text_body(o: &mut Object, n: Node) {
     let mut paragraphs = 0;
     let mut runs = 0;
@@ -500,7 +542,13 @@ fn text_body(o: &mut Object, n: Node) {
                         runs += 1;
                         para_runs += 1;
                     }
-                    x.kids.retain(|k| !k.is(DML, &["t"]) && !(k.is(DML, &["rPr"]) && runs == 1 && x.name == "r"));
+                    if runs == 1
+                        && x.name == "r"
+                        && let Some(i) = x.kids.iter().position(|k| k.is(DML, &["rPr"]))
+                    {
+                        first_run(o, x.kids.remove(i));
+                    }
+                    x.kids.retain(|k| !k.is(DML, &["t"]));
                     // Keep a slot for every run after the first, even when it is unformatted:
                     // moving typography between runs is a loss, not a matching multiset.
                     if runs > 1 || x.name != "r" || !x.kids.is_empty() {
@@ -907,6 +955,37 @@ mod tests {
         };
         changed(drawing("", &body("vert", "1"), ""), drawing("", &body("vert", "0"), ""), TEXT, "r");
         changed(drawing("", &body("vert", "1"), ""), drawing("", &body("horz", "1"), ""), TEXT, "bodyPr vert");
+    }
+
+    #[test]
+    fn x98_text_measures_the_first_run_beyond_the_model() {
+        let body = |rpr| format!(r#"<x:txBody><a:bodyPr/><a:p><a:r><a:rPr {rpr}/><a:t>Hello</a:t></a:r></a:p></x:txBody>"#);
+        changed(drawing("", &body(r#"b="1" u="sng""#), ""), drawing("", &body(r#"b="1""#), ""), TEXT, "first run u");
+        // Size and weight belong to the model comparison.
+        assert!(compare(drawing("", &body(r#"sz="1200""#), ""), drawing("", &body(r#"sz="1400" b="1""#), ""), 1).1.iter().all(|c| c.diffs == 0));
+    }
+
+    #[test]
+    fn x98_object_ids_and_implied_defaults_are_not_losses() {
+        let nv = |exts: &str, locks: &str| {
+            format!(r#"<x:nvSpPr><x:cNvPr id="1" name="Box"><a:extLst>{exts}</a:extLst></x:cNvPr><x:cNvSpPr>{locks}</x:cNvSpPr></x:nvSpPr>"#)
+        };
+        let created = format!(r#"<a:ext uri="{{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}}"><a16:creationId xmlns:a16="{A16}" id="{{6A}}"/></a:ext>"#);
+        let compat =
+            |spid| format!(r#"<a:ext uri="{{63B3BB69-23CF-44E3-9099-C40C66FF867C}}"><a14:compatExt xmlns:a14="{A14}" spid="{spid}"/></a:ext>"#);
+        let body = |ppr, rpr| {
+            format!(r#"<x:txBody><a:bodyPr/><a:p><a:pPr {ppr}/><a:r><a:t>a</a:t></a:r><a:r><a:rPr {rpr}/><a:t>b</a:t></a:r></a:p></x:txBody>"#)
+        };
+        let source = || {
+            let ids = nv(&format!("{created}{}", compat("_x0000_s1025")), r#"<a:spLocks noGrp="0"/>"#);
+            drawing("", &body(r#"algn="l" rtl="0""#, r#"u="none" strike="noStrike" i="0""#), &ids)
+        };
+        let saved = drawing("", &body("", ""), &nv(&compat("_x0000_s63489"), ""));
+        assert!(compare(source(), saved, 1).1.iter().all(|c| c.diffs == 0));
+        // Losing the control link or a real lock is still a loss.
+        changed(source(), drawing("", &body("", ""), &nv("", "")), OTHER, "nvSpPr");
+        let locked = drawing("", &body("", ""), &nv(&compat("_x0000_s9"), r#"<a:spLocks noGrp="1"/>"#));
+        changed(locked, drawing("", &body("", ""), &nv(&compat("_x0000_s9"), "")), OTHER, "nvSpPr");
     }
 
     #[test]
