@@ -207,70 +207,58 @@ fn text_property(n: &Node) -> bool {
     paragraph_property(n) || n.is(DML, &["rPr", "defRPr", "endParaRPr"])
 }
 
-fn text_bit(name: &str) -> u32 {
-    const ATTRS: [&str; 17] = [
-        "rtl",
-        "algn",
-        "marR",
-        "b",
-        "i",
-        "kumimoji",
-        "noProof",
-        "normalizeH",
-        "kern",
-        "spc",
-        "u",
-        "strike",
-        "cap",
-        "dirty",
-        "smtClean",
-        "err",
-        "smtId",
-    ];
-    ATTRS.iter().position(|&attr| attr == name).map_or(0, |i| 1 << i)
+/// Text attributes in effect from list and paragraph styles, the nearer declaration winning.
+/// Paragraph and run attribute names don't overlap, so one map holds both.
+type Declared = HashMap<String, String>;
+
+/// `under` with the unqualified attributes of `n` and of its `defRPr` declared over it.
+fn declared(under: &Declared, n: Option<&Node>) -> Declared {
+    let mut out = under.clone();
+    for n in n.into_iter().flat_map(|n| std::iter::once(n).chain(n.child(DML, "defRPr"))) {
+        out.extend(n.attrs.iter().filter(|(ns, _, _)| ns.is_empty()).map(|(_, k, v)| (k.clone(), v.clone())));
+    }
+    out
 }
 
-fn specified(n: &Node) -> u32 {
-    n.attrs.iter().filter(|(ns, _, _)| ns.is_empty()).fold(0, |bits, (_, k, _)| bits | text_bit(k))
+/// Whether an explicit default for `k` overrides a style that makes it something else.
+fn overrides(n: &Node, k: &str, inherited: &Declared) -> bool {
+    inherited.get(k).is_some_and(|v| !default_attr(n, k, v))
 }
 
-fn default_run(n: &Node) -> u32 {
-    n.child(DML, "defRPr").map_or(0, specified)
-}
-
-fn normalize_text_attrs(n: &mut Node, inherited: u32) {
-    // Inspect the raw style declarations before normalizing them: an explicit default can
-    // disable a declaration at the next lower priority, even if the reader ignores both.
+fn normalize_text_attrs(n: &mut Node, inherited: &Declared) {
+    // Inspect the raw style declarations before normalizing them: an explicit default only
+    // matters where the style it would otherwise inherit from says something else.
     let mut attrs = std::mem::take(&mut n.attrs);
-    attrs.retain(|(ns, k, v)| !ns.is_empty() || inherited & text_bit(k) != 0 || !default_attr(n, k, v));
+    attrs.retain(|(ns, k, v)| !ns.is_empty() || !default_attr(n, k, v) || overrides(n, k, inherited));
     n.attrs = attrs;
 }
 
-fn normalize_paragraph_props(n: &mut Node, inherited: u32) {
+fn normalize_paragraph_props(n: &mut Node, inherited: &Declared) {
     normalize_text_attrs(n, inherited);
     if let Some(run) = n.kids.iter_mut().find(|r| r.is(DML, &["defRPr"])) {
         normalize_text_attrs(run, inherited);
     }
 }
 
-fn normalize_paragraph(n: &mut Node, base: u32, levels: &[u32; 9]) -> u32 {
+/// Normalizes the paragraph's text attributes; returns what its `pPr` inherits.
+fn normalize_paragraph(n: &mut Node, levels: &[Declared; 9]) -> Declared {
     let ppr = n.child(DML, "pPr");
     let level = ppr.and_then(|p| p.a("lvl")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    let inherited = base | levels.get(level).copied().unwrap_or(0);
-    let run = inherited | ppr.map_or(0, default_run);
+    let inherited = levels.get(level).unwrap_or(&levels[0]).clone();
+    let run = declared(&inherited, ppr.and_then(|p| p.child(DML, "defRPr")));
     for child in &mut n.kids {
         if child.is(DML, &["pPr"]) {
-            normalize_paragraph_props(child, inherited);
+            normalize_paragraph_props(child, &inherited);
         } else if child.is(DML, &["endParaRPr"]) {
-            normalize_text_attrs(child, run);
+            normalize_text_attrs(child, &run);
         } else if child.is(DML, &["r", "fld", "br"]) {
-            let field = child.child(DML, "pPr").map_or(0, default_run);
+            let field = declared(&run, child.child(DML, "pPr").and_then(|p| p.child(DML, "defRPr")));
             for props in &mut child.kids {
                 if props.is(DML, &["pPr"]) {
-                    normalize_paragraph_props(props, run);
+                    normalize_paragraph_props(props, &run);
                 }
                 if props.is(DML, &["rPr"]) {
-                    normalize_text_attrs(props, run | field);
+                    normalize_text_attrs(props, &field);
                 }
             }
         }
@@ -623,9 +611,8 @@ fn text_body(o: &mut Object, n: Node) {
     let mut runs = 0;
     let mut selected_formatting_run = false;
     let list = n.child(DML, "lstStyle");
-    let declarations = |p: &Node| specified(p) | default_run(p);
-    let base = list.and_then(|l| l.child(DML, "defPPr")).map_or(0, declarations);
-    let levels = LIST_LEVELS.map(|name| list.and_then(|l| l.child(DML, name)).map_or(0, declarations));
+    let base = declared(&Declared::new(), list.and_then(|l| l.child(DML, "defPPr")));
+    let levels = LIST_LEVELS.map(|name| declared(&base, list.and_then(|l| l.child(DML, name))));
     for mut c in n.kids {
         if c.is(DML, &["bodyPr"]) {
             for (ns, k, v) in c.attrs {
@@ -643,7 +630,7 @@ fn text_body(o: &mut Object, n: Node) {
             }
         } else if c.is(DML, &["p"]) {
             paragraphs += 1;
-            let inherited = normalize_paragraph(&mut c, base, &levels);
+            let inherited = normalize_paragraph(&mut c, &levels);
             let mut para_runs = 0;
             for mut x in std::mem::take(&mut c.kids) {
                 if x.is(DML, &["r", "fld", "br"]) {
@@ -666,7 +653,7 @@ fn text_body(o: &mut Object, n: Node) {
                     }
                 } else if x.is(DML, &["pPr"]) {
                     // Paragraph alignment is already represented in the model's first paragraph.
-                    if paragraphs == 1 && inherited & text_bit("algn") == 0 {
+                    if paragraphs == 1 && !overrides(&x, "algn", &inherited) {
                         x.attrs.retain(|(ns, k, _)| !(ns.is_empty() && k == "algn"));
                     }
                     for p in std::mem::take(&mut x.kids) {
@@ -690,9 +677,9 @@ fn text_body(o: &mut Object, n: Node) {
         } else if c.is(DML, &["lstStyle"]) {
             for props in &mut c.kids {
                 if props.is(DML, &["defPPr"]) {
-                    normalize_paragraph_props(props, 0);
+                    normalize_paragraph_props(props, &Declared::new());
                 } else if props.is(DML, &LIST_LEVELS) {
-                    normalize_paragraph_props(props, base);
+                    normalize_paragraph_props(props, &base);
                 }
             }
             if !c.kids.is_empty() || !c.attrs.is_empty() {
@@ -1119,6 +1106,27 @@ mod tests {
         changed(drawing("", &body("", "", r#"b="0" i="0""#), ""), drawing("", &body("", "", ""), ""), TEXT, "r");
         changed(drawing("", &body("", r#"b="0" u="none""#, ""), ""), drawing("", &body("", "", ""), ""), TEXT, "first run b");
         changed(drawing("", &body(r#"rtl="0""#, "", ""), ""), drawing("", &body("", "", ""), ""), OTHER, "pPr");
+    }
+
+    #[test]
+    fn x98_text_defaults_count_only_against_the_nearest_style_value() {
+        let body = |list: &str, ppr: &str, later: &str| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:lstStyle>{list}</a:lstStyle><a:p><a:pPr {ppr}/><a:r><a:t>a</a:t></a:r><a:r><a:rPr {later}/><a:t>b</a:t></a:r></a:p></x:txBody>"#
+            )
+        };
+        let same = |a: String, b: String| assert!(compare(drawing("", &a, ""), drawing("", &b, ""), 1).1.iter().all(|c| c.diffs == 0), "{a}");
+        // A style that itself says the default leaves an explicit default with nothing to override.
+        let office = r#"<a:lvl1pPr algn="l" rtl="0"><a:defRPr b="0" kern="0"/></a:lvl1pPr>"#;
+        same(body(office, r#"rtl="0""#, r#"b="0""#), body(office, "", ""));
+        // The level nearer the paragraph wins over the list default.
+        let nearer = r#"<a:defPPr><a:defRPr b="1"/></a:defPPr><a:lvl1pPr><a:defRPr b="0"/></a:lvl1pPr>"#;
+        same(body(nearer, "", r#"b="0""#), body(nearer, "", ""));
+        // The paragraph's level selects its list level.
+        let second = r#"<a:lvl2pPr><a:defRPr b="1"/></a:lvl2pPr>"#;
+        same(body(second, "", r#"b="0""#), body(second, "", ""));
+        // (The unformatted first run leaves this as the run the model's format comes from.)
+        changed(drawing("", &body(second, r#"lvl="1""#, r#"b="0""#), ""), drawing("", &body(second, r#"lvl="1""#, ""), ""), TEXT, "first run b");
     }
 
     #[test]
