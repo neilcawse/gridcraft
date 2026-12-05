@@ -1435,6 +1435,39 @@ fn write_imported_shared_attrs(s: &mut String, st: &gridcraft_model::PivotShared
     }
 }
 
+fn write_cached_options(s: &mut String, cached: &PivotCachedSource, has_records: bool) {
+    let o = &cached.options;
+    optional_bool(s, "refreshOnLoad", o.refresh_on_load);
+    optional_bool(s, "enableRefresh", o.enable_refresh);
+    optional_bool(s, "invalid", o.invalid);
+    optional_bool(s, "upgradeOnRefresh", o.upgrade_on_refresh);
+    if let Some(limit) = o.missing_items_limit {
+        let _ = write!(s, " missingItemsLimit=\"{limit}\"");
+    }
+    if has_records {
+        optional_bool(s, "saveData", o.save_data);
+    } else if let Some(count) = o.unsaved_record_count {
+        let _ = write!(s, " recordCount=\"{count}\"");
+    }
+}
+
+fn write_field_group(s: &mut String, g: &Group, sys: DateSystem) {
+    s.push_str("<fieldGroup");
+    if let Some(p) = g.par {
+        let _ = write!(s, " par=\"{p}\"");
+    }
+    let _ = write!(s, " base=\"{}\">", g.base);
+    let _ = write!(s, "<rangePr groupBy=\"{}\"", group_by_name(g.by));
+    if let (Some(a), Some(b)) = (iso(sys, g.start), iso(sys, g.end)) {
+        let _ = write!(s, " startDate=\"{a}\" endDate=\"{b}\"");
+    }
+    let _ = write!(s, "/><groupItems count=\"{}\">", g.items.len());
+    for it in &g.items {
+        let _ = write!(s, "<s v=\"{}\"/>", esc_attr(it));
+    }
+    s.push_str("</groupItems></fieldGroup>");
+}
+
 fn cache_xml(
     c: &Cache,
     records_rid: Option<&str>,
@@ -1453,19 +1486,7 @@ fn cache_xml(
         s.push_str(" refreshOnLoad=\"1\"");
     }
     if let Some((cached, _)) = &cached {
-        let o = &cached.options;
-        optional_bool(&mut s, "refreshOnLoad", o.refresh_on_load);
-        optional_bool(&mut s, "enableRefresh", o.enable_refresh);
-        optional_bool(&mut s, "invalid", o.invalid);
-        optional_bool(&mut s, "upgradeOnRefresh", o.upgrade_on_refresh);
-        if let Some(limit) = o.missing_items_limit {
-            let _ = write!(s, " missingItemsLimit=\"{limit}\"");
-        }
-        if records_rid.is_some() {
-            optional_bool(&mut s, "saveData", o.save_data);
-        } else if let Some(count) = o.unsaved_record_count {
-            let _ = write!(s, " recordCount=\"{count}\"");
-        }
+        write_cached_options(&mut s, cached, records_rid.is_some());
     }
     s.push_str(" refreshedBy=\"GridCraft\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">");
     if c.source_xml.is_empty() {
@@ -1553,20 +1574,7 @@ fn cache_xml(
             }
         }
         if let Some(g) = &f.group {
-            s.push_str("<fieldGroup");
-            if let Some(p) = g.par {
-                let _ = write!(s, " par=\"{p}\"");
-            }
-            let _ = write!(s, " base=\"{}\">", g.base);
-            let _ = write!(s, "<rangePr groupBy=\"{}\"", group_by_name(g.by));
-            if let (Some(a), Some(b)) = (iso(sys, g.start), iso(sys, g.end)) {
-                let _ = write!(s, " startDate=\"{a}\" endDate=\"{b}\"");
-            }
-            let _ = write!(s, "/><groupItems count=\"{}\">", g.items.len());
-            for it in &g.items {
-                let _ = write!(s, "<s v=\"{}\"/>", esc_attr(it));
-            }
-            s.push_str("</groupItems></fieldGroup>");
+            write_field_group(&mut s, g, sys);
         }
         s.push_str("</cacheField>");
     }

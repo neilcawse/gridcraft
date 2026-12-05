@@ -497,8 +497,9 @@ fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<Piv
 }
 
 type DateItems = BTreeMap<usize, BTreeMap<usize, Arc<str>>>;
+type SavedRecords = (Option<Arc<Vec<Vec<Value>>>>, DateItems);
 
-fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCacheField]) -> Option<(Option<Arc<Vec<Vec<Value>>>>, DateItems)> {
+fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCacheField]) -> Option<SavedRecords> {
     let save_data = x.attr_bool("saveData");
     let rid = x.attr("r:id").or_else(|| x.attr("id"));
     if save_data != Some(false)
