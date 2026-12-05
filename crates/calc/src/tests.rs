@@ -53,6 +53,70 @@ fn near_zero_at_the_end_of_an_arithmetic_formula() {
 }
 
 #[test]
+fn sum_zeroes_only_its_last_numeric_addition() {
+    let mut t = T::new();
+    // A public test workbook caches zero for SUM over this opposite-signed pair.
+    t.set("A1", "7.799999999999999");
+    t.set("B1", "-7.8");
+    t.set("C1", "text");
+    t.set("D1", "TRUE");
+    t.set("E1", "0");
+    t.set("A2", "=SUM(A1:D1)");
+    t.set("B2", "=SUM(A1:E1)");
+    // A trailing numeric zero makes the cancellation an intermediate addition.
+    assert_ne!(t.num("B2"), 0.0);
+    assert_eq!(t.num("A2"), 0.0);
+}
+
+#[test]
+fn sum_preserves_the_last_addition_across_reference_paths() {
+    let mut t = T::new();
+    t.set("A1", "7.799999999999999");
+    t.set("A2", "=-7.8");
+    t.set("C1", "TRUE");
+    t.set("D1", "=SUM(A1:A3)");
+    t.set("D2", "=SUM((A1,A2),C1:C2)");
+    t.set("D3", "=SUM(A1,A2,C1)");
+    assert_eq!([t.num("D1"), t.num("D2"), t.num("D3")], [0.0; 3]);
+}
+
+#[test]
+fn sum_zeroes_the_last_addition_in_an_array() {
+    let mut t = T::new();
+    t.set("A1", "=SUM({7.799999999999999,-7.8,TRUE,\"text\"})");
+    assert_eq!(t.num("A1"), 0.0);
+}
+
+#[test]
+fn sum_zeroes_the_last_addition_of_scalar_arguments() {
+    let mut t = T::new();
+    t.set("A1", "=SUM(7.799999999999999,-7.8,)");
+    t.set("A2", "=SUM(7.799999999999999,-7.8,FALSE)");
+    t.set("A3", "=SUM(7.799999999999999,{-7.8,TRUE})");
+    assert_eq!(t.num("A1"), 0.0);
+    assert_ne!(t.num("A2"), 0.0); // A direct FALSE contributes a numeric zero.
+    assert_eq!(t.num("A3"), 0.0); // An array is not summed independently of preceding inputs.
+}
+
+#[test]
+fn subtotal_nine_zeroes_the_last_numeric_addition() {
+    let mut t = T::new();
+    // Excel's cached SUBTOTAL(9,…) is zero over these four values in a public test workbook.
+    t.set("A1", "-4261663.0675");
+    t.set("A2", "-606136.6784");
+    t.set("A3", "-606136.6784");
+    t.set("A4", "5473936.4243");
+    t.set("B1", "=SUBTOTAL(9,A1:A4)");
+    t.set("B2", "=SUBTOTAL(109,A1:A4)");
+    t.set("B3", "=AGGREGATE(9,0,A1:A4)");
+    let raw = ((-4261663.0675 - 606136.6784) - 606136.6784) + 5473936.4243;
+    assert_ne!(raw, 0.0);
+    assert_eq!(t.num("B2"), 0.0);
+    assert_eq!(t.num("B3"), raw);
+    assert_eq!(t.num("B1"), 0.0);
+}
+
+#[test]
 fn power_operator_and_function_share_odd_reciprocal_exponents() {
     let mut t = T::new();
     // Excel's cached result in a public test workbook is approximately -2 for POWER(-8, 1/3) and (-8)^(1/3).

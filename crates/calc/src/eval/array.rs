@@ -19,21 +19,51 @@ impl Agg {
     }
 }
 
-/// What a folded aggregate carries from one value to the next.
-#[derive(Default)]
-pub(super) struct Acc {
-    pub(super) sum: f64,
-    pub(super) count: u64,
+/// An unrounded row-major sum, with the operands of its last numeric addition.
+#[derive(Clone, Copy, Default)]
+pub struct RangeSum {
+    pub(crate) sum: f64,
+    pub(crate) count: u64,
+    previous: f64,
+    last: f64,
 }
 
-impl Acc {
+impl RangeSum {
+    /// Adds a number to the block. Non-numeric cells are not passed in.
+    pub fn push(&mut self, n: f64) {
+        self.previous = self.sum;
+        self.last = n;
+        self.sum += n;
+        self.count = self.count.saturating_add(1);
+    }
+
+    pub(super) fn sum_value(&self) -> Value {
+        Value::number(zero_cancellation(self.sum, self.previous, self.last))
+    }
+}
+
+fn zero_cancellation(sum: f64, lhs: f64, rhs: f64) -> f64 {
+    if sum != 0.0 && lhs.is_sign_negative() != rhs.is_sign_negative() && sum.abs() <= lhs.abs().max(rhs.abs()) * (2.0 * f64::EPSILON) {
+        0.0
+    } else {
+        sum
+    }
+}
+
+impl RangeSum {
     /// Takes a value found inside a reference: only numbers count. `Err` is an error value that
     /// ends `SUM` and `AVERAGE`; `COUNT` skips errors.
     pub(super) fn add_cell(&mut self, kind: Agg, v: &Value) -> Result<(), CellError> {
         match v {
             Value::Number(n) => {
-                self.sum += n;
-                self.count = self.count.saturating_add(1);
+                if kind == Agg::Sum {
+                    self.push(*n);
+                } else {
+                    if kind == Agg::Average {
+                        self.sum += n;
+                    }
+                    self.count = self.count.saturating_add(1);
+                }
                 Ok(())
             }
             Value::Error(e) if kind != Agg::Count => Err(*e),
@@ -43,7 +73,7 @@ impl Acc {
 
     pub(super) fn finish(&self, kind: Agg) -> Value {
         match kind {
-            Agg::Sum => Value::number(self.sum),
+            Agg::Sum => self.sum_value(),
             Agg::Count => Value::number(self.count as f64),
             Agg::Average if self.count == 0 => Value::Error(CellError::Div0),
             Agg::Average => Value::number(self.sum / self.count as f64),
@@ -198,14 +228,9 @@ pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_c
                 }
                 Err(e) => return Value::Error(e),
             };
-            let sum = x + y;
             // Microsoft documents near-zero compensation, but not the threshold. Don't
             // quantize intermediate steps or independently small terms.
-            if sum != 0.0 && x.is_sign_negative() != y.is_sign_negative() && sum.abs() <= x.abs().max(y.abs()) * (2.0 * f64::EPSILON) {
-                Value::Number(0.0)
-            } else {
-                Value::number(sum)
-            }
+            Value::number(zero_cancellation(x + y, x, y))
         });
     }
     zip2(x, y, |a, b| binary_scalar(op, a, b, sys, transition))
