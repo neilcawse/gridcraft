@@ -246,11 +246,14 @@ fn replace_part(part: &str, edit: impl FnOnce(&str) -> String) -> Vec<u8> {
     replace_parts(&mut [(part, &mut |s: &str| edit.take().map_or_else(|| s.to_owned(), |f| f(s)))])
 }
 
-fn replace_parts(edits: &mut [(&str, &mut dyn FnMut(&str) -> String)]) -> Vec<u8> {
+/// A part's name and an edit of its XML.
+type PartEdit<'a> = (&'a str, &'a mut dyn FnMut(&str) -> String);
+
+fn replace_parts(edits: &mut [PartEdit<'_>]) -> Vec<u8> {
     replace_parts_adding(edits, &[])
 }
 
-fn replace_parts_adding(edits: &mut [(&str, &mut dyn FnMut(&str) -> String)], added: &[(String, String)]) -> Vec<u8> {
+fn replace_parts_adding(edits: &mut [PartEdit<'_>], added: &[(String, String)]) -> Vec<u8> {
     let bytes = package();
     let mut parts: Vec<(String, Vec<u8>)> = {
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
