@@ -19,7 +19,7 @@ const REBUILT_KIND: &str = "calcchain";
 /// worksheet), so fewer after a save means an object was dropped. Every other kind only has to be
 /// present at its owner: images and hyperlinks are shared when equal, pivot caches are merged,
 /// and the numbers differ without anything being lost. Worksheets are compared cell by cell.
-const COUNTED_KINDS: [&str; 7] = ["chart", "chartsheet", "dialogsheet", "pivottable", "table", "xlintlmacrosheet", "xlmacrosheet"];
+const COUNTED_KINDS: [&str; 8] = ["chart", "chartsheet", "diagramdrawing", "dialogsheet", "pivottable", "table", "xlintlmacrosheet", "xlmacrosheet"];
 
 /// What the relationship check of one package may spend before it gives up. A check that gave up
 /// has listed only the relationships it reached: what it lists can't be compared, as a
@@ -47,17 +47,9 @@ impl Default for Limits {
 
 /// Owners, by the folded kind that leads to them, whose every relationship is explicit: the
 /// DrawingML parts of a drawing and a chart name each part they use by its relationship id
-/// (`r:embed`, `r:link`, `r:id`). A relationship of theirs that their XML never names is
-/// nothing any reader shows (ECMA-376 Part 1, §9.2: an explicit relationship is used through the
-/// id the part's markup references), so a save may drop it.
+/// (`r:embed`, `r:link`, `r:id`), except where a specification delegates the reference to
+/// another part. An unnamed relationship may be dropped (ECMA-376 Part 1, §9.2).
 const EXPLICIT_OWNERS: [&str; 2] = ["drawing", "chart"];
-
-/// Every attribute value in the XML part `name`, or `None` when it can't be read as XML (then
-/// every relationship of it counts).
-fn attribute_values(zip: &mut Zip<'_>, (index, name): &(usize, String)) -> Option<HashSet<String>> {
-    let els = read_zip_part(zip, *index, name).and_then(|xml| xml_elements(&xml)).ok()?;
-    Some(els.into_iter().flat_map(|(_, attrs)| attrs.into_iter().map(|(_, v)| v)).collect())
-}
 
 /// The relationship kinds of the parts a workbook lists as its sheets.
 const SHEET_KINDS: [&str; 5] = ["worksheet", "chartsheet", "dialogsheet", "xlmacrosheet", "xlintlmacrosheet"];
@@ -89,12 +81,12 @@ pub(super) struct RelTree {
 }
 
 /// One relationship of a rels part.
-struct Rel {
-    id: String,
+pub(super) struct Rel {
+    pub(super) id: String,
     /// Last segment of the type URI as written.
-    kind: String,
-    target: String,
-    external: bool,
+    pub(super) kind: String,
+    pub(super) target: String,
+    pub(super) external: bool,
 }
 
 /// A part still to follow: its owner, its name, and the parts it was reached through.
@@ -105,7 +97,7 @@ struct Pending {
 }
 
 /// The key of the rels part of `source` (the package for ""), e.g. `xl/_rels/workbook.xml.rels`.
-fn rels_part_key(source: &str) -> String {
+pub(super) fn rels_part_key(source: &str) -> String {
     match source.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None if source.is_empty() => "_rels/.rels".to_string(),
@@ -124,8 +116,13 @@ fn rels_of(zip: &mut Zip<'_>, (index, name): &(usize, String)) -> Vec<Rel> {
 
 /// The relationships a rels part's XML lists.
 fn rels_in(xml: &[u8]) -> Vec<Rel> {
-    let Ok(els) = xml_elements(xml) else { return Vec::new() };
-    els.iter()
+    parse_rels(xml).unwrap_or_default()
+}
+
+pub(super) fn parse_rels(xml: &[u8]) -> Result<Vec<Rel>, String> {
+    let els = xml_elements(xml)?;
+    Ok(els
+        .iter()
         .filter(|(el, _)| el == "Relationship")
         .filter_map(|(_, attrs)| {
             let kind = attr(attrs, "Type").and_then(|t| t.rsplit('/').next())?;
@@ -137,7 +134,7 @@ fn rels_in(xml: &[u8]) -> Vec<Rel> {
             let external = attr(attrs, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
             Some(Rel { id: id.to_string(), kind: kind.to_string(), target: target.to_string(), external })
         })
-        .collect()
+        .collect())
 }
 
 /// `relationship id → sheet name` of the sheets the workbook part `name` lists.
@@ -282,12 +279,88 @@ fn target_content<'a>(
     Ok((nonempty, refreshing))
 }
 
-fn referenced_ids<'a>(zip: &mut Zip<'_>, entries: impl Iterator<Item = &'a (usize, String)>) -> Option<HashSet<String>> {
-    let mut refs = None::<HashSet<String>>;
-    for part in entries {
-        refs.get_or_insert_with(HashSet::new).extend(attribute_values(zip, part)?);
+#[derive(Default)]
+struct References {
+    all: HashSet<String>,
+    diagram_data: HashSet<String>,
+}
+
+fn referenced_ids<'a>(
+    zip: &mut Zip<'_>,
+    entries: impl Iterator<Item = &'a (usize, String)>,
+    budget: &mut u64,
+    scan_diagrams: bool,
+) -> Result<Option<References>, String> {
+    let mut refs = None::<References>;
+    for (index, name) in entries {
+        let xml = match read_zip_part_within(zip, *index, budget) {
+            Ok(xml) => xml,
+            Err(PartError::OverBudget) => return Err(over_budget(name)),
+            Err(PartError::Unreadable) => return Ok(None),
+        };
+        let Ok(els) = xml_elements(&xml) else { return Ok(None) };
+        let refs = refs.get_or_insert_with(References::default);
+        refs.all.extend(els.into_iter().flat_map(|(_, a)| a.into_iter().map(|(_, v)| v)));
+        if scan_diagrams {
+            refs.diagram_data.extend(named_diagram_data(&xml).unwrap_or_default());
+        }
     }
-    refs
+    Ok(refs)
+}
+
+fn named_diagram_data(xml: &[u8]) -> Result<HashSet<String>, quick_xml::Error> {
+    use quick_xml::{NsReader, events::Event, name::ResolveResult};
+    let mut reader = NsReader::from_reader(xml);
+    let mut ids = HashSet::new();
+    loop {
+        let (ns, event) = reader.read_resolved_event()?;
+        match event {
+            Event::Start(e) | Event::Empty(e)
+                if e.local_name().as_ref() == b"relIds"
+                    && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
+                    b"http://schemas.openxmlformats.org/drawingml/2006/diagram" | b"http://purl.oclc.org/ooxml/drawingml/diagram")) =>
+            {
+                for a in e.attributes() {
+                    let a = a?;
+                    let (ns, local) = reader.resolver().resolve_attribute(a.key);
+                    if local.as_ref() == b"dm"
+                        && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
+                        b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                    {
+                        ids.insert(a.normalized_value(quick_xml::XmlVersion::Explicit1_0)?.into_owned());
+                    }
+                }
+            }
+            Event::Eof => return Ok(ids),
+            _ => {}
+        }
+    }
+}
+
+/// [MS-ODRAWXML] CT_DataModelExtBlock names the Diagram Layout part; the Diagram Layout
+/// part enumeration puts that relationship on the SpreadsheetML drawing, not the data part.
+fn diagram_backlinks(xml: &[u8]) -> Result<HashSet<String>, quick_xml::Error> {
+    use quick_xml::{NsReader, events::Event, name::ResolveResult};
+    let mut reader = NsReader::from_reader(xml);
+    let mut ids = HashSet::new();
+    loop {
+        let (ns, event) = reader.read_resolved_event()?;
+        match event {
+            Event::Start(e) | Event::Empty(e)
+                if e.local_name().as_ref() == b"dataModelExt"
+                    && matches!(ns, ResolveResult::Bound(ns) if ns.as_ref() == b"http://schemas.microsoft.com/office/drawing/2008/diagram") =>
+            {
+                for a in e.attributes() {
+                    let a = a?;
+                    if a.key.as_ref() == b"relId" {
+                        ids.insert(a.normalized_value(quick_xml::XmlVersion::Explicit1_0)?.into_owned());
+                    }
+                }
+            }
+            Event::Eof => return Ok(ids),
+            _ => {}
+        }
+    }
 }
 
 /// Groups the relationships of the package by owner, following them from the package root, so the
@@ -330,6 +403,7 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
     let mut verdicts: HashMap<(usize, &'static str), bool> = HashMap::new();
     let mut work = limits.relationships;
     let mut parsed: HashMap<String, Vec<Rel>> = HashMap::new();
+    let mut backlink_cache = HashMap::<usize, HashSet<String>>::new();
     let mut tree = RelTree::default();
     let mut expanded: HashSet<(Vec<String>, String)> = HashSet::new();
     // Workbook pivot caches (owner, target), counted at the end when a pivot table uses them.
@@ -377,14 +451,35 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
         let mut sheet_ids = None;
         let src_dir = part_dir(&source).to_string();
         let explicit_only = path.last().is_some_and(|seg| EXPLICIT_OWNERS.contains(&seg.as_str()));
-        let referenced = explicit_only.then(|| referenced_ids(&mut zip, entries(&source))).flatten();
+        let has_diagram_cache =
+            path.last().is_some_and(|s| s == "drawing") && rels.iter().any(|r| !r.external && r.kind.eq_ignore_ascii_case("diagramDrawing"));
+        let referenced = if explicit_only { referenced_ids(&mut zip, entries(&source), &mut budget, has_diagram_cache)? } else { None };
+        let mut diagram_ids = HashSet::new();
+        if has_diagram_cache && let Some(named) = &referenced {
+            for r in rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("diagramData") && named.diagram_data.contains(&r.id)) {
+                let target = part_key(&resolve_target(&src_dir, &r.target));
+                for (index, name) in entries(&target) {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = backlink_cache.entry(*index) {
+                        let ids = match read_zip_part_within(&mut zip, *index, &mut budget) {
+                            Ok(xml) => diagram_backlinks(&xml).unwrap_or_default(),
+                            Err(PartError::OverBudget) => return Err(over_budget(name)),
+                            Err(PartError::Unreadable) => HashSet::new(),
+                        };
+                        slot.insert(ids);
+                    }
+                    diagram_ids.extend(backlink_cache[index].iter().cloned());
+                }
+            }
+        }
         let from_pivot_table = path.last().is_some_and(|seg| seg == "pivottable");
         chain.push(source);
         for rel in rels {
             if rel.kind.eq_ignore_ascii_case("hyperlink") && rel.target.starts_with('#') {
                 continue;
             }
-            if referenced.as_ref().is_some_and(|ids| !ids.contains(&rel.id)) {
+            if referenced.as_ref().is_some_and(|ids| !ids.all.contains(&rel.id))
+                && !(rel.kind.eq_ignore_ascii_case("diagramDrawing") && !rel.external && diagram_ids.contains(&rel.id))
+            {
                 continue;
             }
             // A sheet relationship the workbook doesn't list in `<sheets>` is no sheet of it.

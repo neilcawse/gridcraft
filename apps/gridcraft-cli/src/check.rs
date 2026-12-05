@@ -29,6 +29,10 @@ use serde_json::{Value as Json, json};
 use super::{Args, USAGE, number_text, pretty};
 
 mod calc;
+mod drawing_color;
+mod drawing_model;
+mod drawing_vocab;
+mod drawing_xml;
 mod fidelity;
 mod filtering;
 mod foreign;
@@ -358,6 +362,7 @@ pub struct RoundTrip {
     /// AutoFilter and table filter criteria. `slicers`: each slicer's binding and selection.
     /// `hiddenLines`: hidden rows and columns, their outline level and collapsed state.
     pub non_gating: Vec<Category>,
+    drawing_audit: drawing_xml::Audit,
 }
 
 impl RoundTrip {

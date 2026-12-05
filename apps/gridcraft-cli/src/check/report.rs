@@ -192,6 +192,13 @@ pub fn report_json(reports: &[FileReport], opts: &Options) -> Json {
                     "categories": categories_json(&r.round_trip.categories), "nonGating": categories_json(&r.round_trip.non_gating),
                 },
             });
+            let audit = &r.round_trip.drawing_audit;
+            if audit.model_present || audit.objects != 0 || audit.skipped.is_some() {
+                file["roundTrip"]["drawingAudit"] = json!({
+                    "modelPresent": audit.model_present, "xmlObjects": audit.objects,
+                    "xmlNotCompared": audit.skipped.map(drawing_xml::Status::label), "propertyLosses": audit.loss_json(),
+                });
+            }
             if opts.cells {
                 let cells: serde_json::Map<String, Json> = c.cells.iter().map(|(cell, bucket)| (cell.clone(), Json::from(bucket.as_str()))).collect();
                 file["calc"]["cells"] = Json::Object(cells);
@@ -350,6 +357,9 @@ fn print_round_trip(rt: &RoundTrip) {
     }
     for cat in rt.non_gating.iter().filter(|c| c.diffs > 0) {
         print_category(cat, " (listed, not gating)");
+    }
+    if let Some(why) = rt.drawing_audit.skipped {
+        outln!("  round trip drawing XML not compared: {}", why.label());
     }
 }
 

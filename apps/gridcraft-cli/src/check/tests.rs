@@ -2127,6 +2127,37 @@ fn smartart_with_made_up() -> Vec<u8> {
     ])
 }
 
+#[test]
+fn check_compares_the_diagram_cache_relationship_after_saving() {
+    let source = smartart_with_made_up();
+    let limits = Options::default().relationship_limits;
+    let before = relationship_tree(&source, limits).unwrap();
+    let workbook = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    let saved = gridcraft_engine::io::save_bytes(&workbook, "t.xlsx").unwrap();
+    let after = relationship_tree(&saved, limits).unwrap();
+    assert_eq!(lost_relationships(&before, &after), ["lost relationship madeUp in workbook"]);
+
+    // Remove only the cache edge from the written archive; its part still exists.
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+    let mut parts = Vec::new();
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).unwrap();
+        let mut xml = String::new();
+        file.read_to_string(&mut xml).unwrap();
+        let name = file.name().unwrap().into_owned();
+        if name.starts_with("xl/drawings/_rels/") {
+            let marker = xml.find("/relationships/diagramDrawing").unwrap();
+            let start = xml[..marker].rfind("<Relationship ").unwrap();
+            let end = marker + xml[marker..].find("/>").unwrap() + 2;
+            xml.replace_range(start..end, "");
+        }
+        parts.push((name, xml));
+    }
+    let without = relationship_tree(&zip_owned(&parts), limits).unwrap();
+    assert!(lost_relationships(&before, &without).iter().any(|line| line == "lost relationship diagramDrawing in sheet \"Data\" > drawing"));
+}
+
 /// The relationship audit inside a default-password XLSX sees the kept SmartArt exactly as it
 /// does in the clear package: its diagram relationships survive, the dropped kind is reported.
 #[test]
