@@ -642,7 +642,7 @@ fn xlsb_external_book_formulas_and_names_decode_and_roundtrip_through_xlsx() {
 #[test]
 fn xlsb_rejects_a_real_external_reference_that_aliases_a_stored_sheet_name() {
     let err = read_xlsb(&xlsb_with_external_book("[1]Data")).unwrap_err().to_string();
-    assert!(err.contains("ambiguous sheet qualifier") && err.contains("[1]Data"), "{err}");
+    assert!(err.contains(r#"A formula refers to "[1]Data", which could mean the sheet named "[1]Data" or the sheet "Data" in another workbook, so the file can't be opened without changing what the formula means."#), "{err}");
 }
 
 fn xlsb_with_external_book(second_name: &str) -> Vec<u8> {

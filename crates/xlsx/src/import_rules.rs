@@ -211,7 +211,6 @@ impl<'a> AmbiguousQualifiers<'a> {
         if self.is_empty() || !text.contains('!') {
             return Ok(());
         }
-        let error = |name: &str| format!("ambiguous sheet qualifier {name:?}: a stored sheet name cannot be distinguished from another reference");
         let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\' | '?' | ':');
         let mut rest = text;
         let mut previous_sheet: Option<&str> = None;
@@ -229,10 +228,9 @@ impl<'a> AmbiguousQualifiers<'a> {
                         continue;
                     }
                     if c == '\'' && tail.starts_with('!') {
-                        let mut body = after[..after.len() - tail.len() - 1].replace("''", "'");
-                        body.make_ascii_lowercase();
-                        if let Some(name) = self.match_qualifier(&body) {
-                            return Err(error(name));
+                        let written = after[..after.len() - tail.len() - 1].replace("''", "'");
+                        if let Some(name) = self.match_qualifier(&written.to_ascii_lowercase()) {
+                            return Err(ambiguous_reference(&written, name));
                         }
                     }
                     rest = tail;
@@ -247,7 +245,7 @@ impl<'a> AmbiguousQualifiers<'a> {
                     if sheet[end..].starts_with('!') {
                         let qualifier = &rest[..rest.len() - sheet.len() + end];
                         if let Some(name) = self.match_qualifier(&qualifier.to_ascii_lowercase()) {
-                            return Err(error(name));
+                            return Err(ambiguous_reference(qualifier, name));
                         }
                     }
                     rest = if sheet[end..].starts_with('!') { &sheet[end + 1..] } else { sheet };
@@ -283,7 +281,7 @@ impl<'a> AmbiguousQualifiers<'a> {
                 if tail.starts_with('!')
                     && let Some(name) = self.match_qualifier(&qualifier.to_ascii_lowercase())
                 {
-                    return Err(error(name));
+                    return Err(ambiguous_reference(qualifier, name));
                 }
                 previous_sheet = tail.starts_with('!').then_some(qualifier);
                 rest = tail.strip_prefix('!').unwrap_or(tail);
@@ -305,12 +303,39 @@ impl<'a> AmbiguousQualifiers<'a> {
     }
 }
 
+/// Why a binary workbook is refused when a formula's sheet part (`written`, as the formula spells
+/// it) could mean the stored sheet `sheet` or another reference, in words a spreadsheet user
+/// knows.
+fn ambiguous_reference(written: &str, sheet: &str) -> String {
+    const REFUSED: &str = "so the file can't be opened without changing what the formula means";
+    if written.is_empty() {
+        return format!(
+            "A formula refers to a sheet with no name, which could mean the sheet stored without a name or another reference, {REFUSED}."
+        );
+    }
+    let other = match written.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((_, name)) => format!("the sheet \"{name}\" in another workbook"),
+        None => match written.split_once(':') {
+            Some((first, last)) if !last.contains(':') => format!("the sheets from {first} to {last}"),
+            _ => "a range of sheets".to_owned(),
+        },
+    };
+    format!("A formula refers to \"{written}\", which could mean the sheet named \"{sheet}\" or {other}, {REFUSED}.")
+}
+
 #[cfg(test)]
 #[test]
 fn binary_qualifier_guard_distinguishes_formulas_from_literals_and_ranges() {
     let guard = AmbiguousQualifiers::new(["A1:Data", "a:b", "[1]Data", "O'Brien:a", "", ".csv]Name[1]"].into_iter());
-    for text in ["SUM(A:B!A1)", "'[1]DATA'!A1", "[1]Data!A1", "'O''Brien:a:c'!A1", "''!A1"] {
-        assert!(guard.check(text).is_err(), "{text}");
+    let refused = ", so the file can't be opened without changing what the formula means.";
+    for (text, message) in [
+        ("SUM(A:B!A1)", r#"A formula refers to "A:B", which could mean the sheet named "a:b" or the sheets from A to B"#),
+        ("'[1]DATA'!A1", r#"A formula refers to "[1]DATA", which could mean the sheet named "[1]Data" or the sheet "DATA" in another workbook"#),
+        ("[1]Data!A1", r#"A formula refers to "[1]Data", which could mean the sheet named "[1]Data" or the sheet "Data" in another workbook"#),
+        ("'O''Brien:a:c'!A1", r#"A formula refers to "O'Brien:a:c", which could mean the sheet named "O'Brien:a" or a range of sheets"#),
+        ("''!A1", "A formula refers to a sheet with no name, which could mean the sheet stored without a name or another reference"),
+    ] {
+        assert_eq!(guard.check(text), Err(format!("{message}{refused}")), "{text}");
     }
     for text in ["\"a:b!A1\"", "Table[[a:b!A1],[Q4]]", "[2]Data!A1", "Data!A1:Data!A2", "#REF!", "'.csv]Name[1]'!A1"] {
         assert!(guard.check(text).is_ok(), "{text}");

@@ -234,7 +234,9 @@ fn sheet_name_limit_counts_utf16_units_and_repairs_at_a_scalar_boundary() {
 fn sheet_qualifier_3d_collision_is_unresolved() {
     let (wb, report) = sheet_qualifier_fixture(&["Jan", "Feb", "Jan:Feb"], &["SUM('Jan:Feb'!A1)"]);
     assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(#REF!)"));
-    assert!(report.warnings.iter().any(|w| w.contains("ambiguous sheet qualifier") && w.contains("jan:feb")));
+    let warning = r#"A formula refers to "Jan:Feb", which could mean the sheet named "Jan:Feb" (now "JanFeb") or the sheets from Jan to Feb, so it now shows #REF!."#;
+    assert_eq!(report.warnings.iter().filter(|w| *w == warning).count(), 1, "{:?}", report.warnings);
+    assert!(!report.warnings.iter().any(|w| w.contains("qualifier") || w.contains("3-D")), "{:?}", report.warnings);
 }
 
 #[test]
@@ -243,7 +245,7 @@ fn sheet_qualifier_3d_single_resolution_follows() {
     assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(JanFeb!A1)"));
     let (wb, report) = sheet_qualifier_fixture(&["J_x0061_n", "Feb"], &["SUM('J_x0061_n:Feb'!A1)"]);
     assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(Jan:Feb!A1)"));
-    assert!(!report.warnings.iter().any(|w| w.contains("ambiguous sheet qualifier")));
+    assert!(!report.warnings.iter().any(|w| w.contains("could mean")), "{:?}", report.warnings);
 }
 
 /// A workbook whose names are all allowed reads with no rename and no warning, `History`

@@ -19,7 +19,9 @@ use crate::{IoError, ReadReport};
 struct SheetQualifiers<'a> {
     logical: HashMap<String, &'a str>,
     raw: HashMap<String, &'a str>,
-    ambiguous: std::cell::RefCell<HashSet<String>>,
+    /// A plain-language warning for each reference that names both a sheet and a 3-D span, by
+    /// its lower-cased spelling.
+    ambiguous: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl<'a> SheetQualifiers<'a> {
@@ -51,7 +53,13 @@ impl<'a> SheetQualifiers<'a> {
                         let ends = self.resolve(a).zip(self.resolve(b));
                         if let Some(local) = local {
                             if ends.is_some() {
-                                self.ambiguous.borrow_mut().insert(full.to_ascii_lowercase());
+                                // One warning per reference, as the first formula spells it.
+                                self.ambiguous.borrow_mut().entry(full.to_ascii_lowercase()).or_insert_with(|| {
+                                    let now = if local.eq_ignore_ascii_case(&full) { String::new() } else { format!(" (now \"{local}\")") };
+                                    format!(
+                                        "A formula refers to \"{full}\", which could mean the sheet named \"{full}\"{now} or the sheets from {a} to {b}, so it now shows #REF!."
+                                    )
+                                });
                                 return Expr::Error(gridcraft_core::CellError::Ref);
                             }
                             r.sheet = SheetSel::Named(local.to_owned());
@@ -982,8 +990,8 @@ impl SheetQualifiers<'_> {
         }
         let mut ambiguous: Vec<_> = self.ambiguous.borrow_mut().drain().collect();
         ambiguous.sort_unstable();
-        for name in ambiguous {
-            cx.warn(format!("ambiguous sheet qualifier {name:?}: both a sheet and a 3-D span match; reference left unresolved"));
+        for (_, warning) in ambiguous {
+            cx.warn(warning);
         }
     }
 }

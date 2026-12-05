@@ -1034,10 +1034,10 @@ fn xls_rejects_a_real_3d_span_that_aliases_a_stored_sheet_name() {
     let text = ftext(&wb, "A1").unwrap();
     assert_eq!(text.trim_start_matches('@'), "a:b!$A$1");
     let err = read_xls(&make("a:b", &span)).unwrap_err().to_string();
-    assert!(err.contains("ambiguous sheet qualifier") && err.contains("a:b"), "{err}");
+    assert!(err.contains(r#"A formula refers to "a:b", which could mean the sheet named "a:b" or the sheets from a to b, so the file can't be opened without changing what the formula means."#), "{err}");
     let local = [0x3A, 2, 0, 0, 0, 0, 0]; // XTI 2 really points to the local [1]Data.
     let err = read_xls(&make("[1]Data", &local)).unwrap_err().to_string();
-    assert!(err.contains("ambiguous sheet qualifier") && err.contains("[1]Data"), "{err}");
+    assert!(err.contains(r#"A formula refers to "[1]Data", which could mean the sheet named "[1]Data" or the sheet "Data" in another workbook, so the file can't be opened without changing what the formula means."#), "{err}");
     let external = [0x3A, 1, 0, 0, 0, 0, 0]; // XTI 1 is an unrelated external reference.
     let literal = [0x17, 5, 0, b'a', b':', b'b', b'!', b'A'];
     for tokens in [external.as_slice(), &literal] {
@@ -1091,10 +1091,13 @@ fn xls_owner_local_print_names_do_not_trigger_the_qualifier_guard() {
             assert_eq!(w.sheets[0].print.title_rows, Some((1, 2)), "{stored}");
         }
     }
-    for stored in ["[1]Data", "a:b"] {
+    for (stored, other) in [("[1]Data", r#"the sheet "Data" in another workbook"#), ("a:b", "the sheets from a to b")] {
+        let expected = format!(
+            r#"A formula refers to "{stored}", which could mean the sheet named "{stored}" or {other}, so the file can't be opened without changing what the formula means."#
+        );
         for bytes in [make(stored, None, true), make("Host", Some(stored), false)] {
             let err = read_xls(&bytes).unwrap_err().to_string();
-            assert!(err.contains("ambiguous sheet qualifier") && err.contains(stored), "{err}");
+            assert!(err.contains(&expected) && !err.contains("qualifier"), "{err}");
         }
     }
 }
