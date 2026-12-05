@@ -363,6 +363,36 @@ fn diagram_backlinks(xml: &[u8]) -> Result<HashSet<String>, quick_xml::Error> {
     }
 }
 
+fn diagram_cache_ids<'a, I>(
+    zip: &mut Zip<'_>,
+    rels: &[Rel],
+    named: &HashSet<String>,
+    dir: &str,
+    entries: impl Fn(&str) -> I,
+    budget: &mut u64,
+    cache: &mut HashMap<usize, HashSet<String>>,
+) -> Result<HashSet<String>, String>
+where
+    I: Iterator<Item = &'a (usize, String)>,
+{
+    let mut ids = HashSet::new();
+    for r in rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("diagramData") && named.contains(&r.id)) {
+        let target = part_key(&resolve_target(dir, &r.target));
+        for (index, name) in entries(&target) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(*index) {
+                let ids = match read_zip_part_within(zip, *index, budget) {
+                    Ok(xml) => diagram_backlinks(&xml).unwrap_or_default(),
+                    Err(PartError::OverBudget) => return Err(over_budget(name)),
+                    Err(PartError::Unreadable) => HashSet::new(),
+                };
+                slot.insert(ids);
+            }
+            ids.extend(cache[index].iter().cloned());
+        }
+    }
+    Ok(ids)
+}
+
 /// Groups the relationships of the package by owner, following them from the package root, so the
 /// relationships of parts nothing leads to (orphans, which Excel drops on save too) are not
 /// counted. Relationships that carry nothing are left out, as a save may rightly drop them: a
@@ -454,23 +484,11 @@ pub(super) fn relationship_tree(bytes: &[u8], limits: Limits) -> Result<RelTree,
         let has_diagram_cache =
             path.last().is_some_and(|s| s == "drawing") && rels.iter().any(|r| !r.external && r.kind.eq_ignore_ascii_case("diagramDrawing"));
         let referenced = if explicit_only { referenced_ids(&mut zip, entries(&source), &mut budget, has_diagram_cache)? } else { None };
-        let mut diagram_ids = HashSet::new();
-        if has_diagram_cache && let Some(named) = &referenced {
-            for r in rels.iter().filter(|r| !r.external && r.kind.eq_ignore_ascii_case("diagramData") && named.diagram_data.contains(&r.id)) {
-                let target = part_key(&resolve_target(&src_dir, &r.target));
-                for (index, name) in entries(&target) {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = backlink_cache.entry(*index) {
-                        let ids = match read_zip_part_within(&mut zip, *index, &mut budget) {
-                            Ok(xml) => diagram_backlinks(&xml).unwrap_or_default(),
-                            Err(PartError::OverBudget) => return Err(over_budget(name)),
-                            Err(PartError::Unreadable) => HashSet::new(),
-                        };
-                        slot.insert(ids);
-                    }
-                    diagram_ids.extend(backlink_cache[index].iter().cloned());
-                }
-            }
-        }
+        let diagram_ids = if has_diagram_cache && let Some(named) = &referenced {
+            diagram_cache_ids(&mut zip, rels, &named.diagram_data, &src_dir, entries, &mut budget, &mut backlink_cache)?
+        } else {
+            HashSet::new()
+        };
         let from_pivot_table = path.last().is_some_and(|seg| seg == "pivottable");
         chain.push(source);
         for rel in rels {
