@@ -21,6 +21,7 @@ const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// identify an object (its legacy shape and its creation), like `cNvPr@id`.
 const A14: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
 const A16: &str = "http://schemas.microsoft.com/office/drawing/2014/main";
+const CREATION_ID_URI: &str = "{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}";
 const MAX_DEPTH: usize = 256;
 const MAX_NODES: usize = 1_000_000;
 const NAMES: [&str; 6] = ["drawingGeometry", "drawingFill", "drawingLine", "drawingEffects", "drawingText", "drawingOther"];
@@ -111,7 +112,7 @@ impl Node {
                 continue;
             }
             let value = a.normalized_value(XmlVersion::Explicit1_0).map_err(|_| Status::Unreadable)?;
-            if !ns.is_empty() || !default_attr(&node, name, &value) {
+            if !ns.is_empty() || text_property(&node) || !default_attr(&node, name, &value) {
                 node.attrs.push((ns.into(), name.into(), value.into_owned()));
             }
         }
@@ -142,8 +143,17 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
         ("sp" | "cxnSp" | "pic" | "graphicFrame", "fPublished") => "false",
         ("pic", "macro") | ("cNvPr", "descr" | "title") => "",
         ("sp", "fLocksText") => "true",
-        // Every locking attribute of CT_*Locking defaults to false (Annex A.4.1).
-        ("spLocks" | "cxnSpLocks" | "picLocks" | "grpSpLocks" | "graphicFrameLocks", _) => "false",
+        // Only the schema's attributes of each lock type default to false (Annex A.4.1).
+        (
+            "spLocks" | "cxnSpLocks" | "picLocks" | "grpSpLocks" | "graphicFrameLocks",
+            "noGrp" | "noSelect" | "noChangeAspect" | "noMove" | "noResize",
+        )
+        | ("spLocks" | "cxnSpLocks" | "picLocks" | "grpSpLocks", "noRot")
+        | ("spLocks" | "cxnSpLocks" | "picLocks", "noEditPoints" | "noAdjustHandles" | "noChangeArrowheads" | "noChangeShapeType")
+        | ("spLocks", "noTextEdit")
+        | ("picLocks", "noCrop")
+        | ("grpSpLocks", "noUngrp")
+        | ("graphicFrameLocks", "noDrilldown") => "false",
         // Part 1 §20.1.2.2.24 defines these even though the XSD makes them optional.
         ("ln", "cap") => "sq",
         ("ln", "cmpd") => "sng",
@@ -164,9 +174,9 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
         ("outerShdw", "algn") => "b",
         ("outerShdw", "sx" | "sy") => "100%",
         ("headEnd" | "tailEnd", "type") => "none",
-        ("pPr", "rtl") => "false",
-        ("pPr", "algn") => "l",
-        ("pPr", "marR") => "0",
+        (_, "rtl") if paragraph_property(n) => "false",
+        (_, "algn") if paragraph_property(n) => "l",
+        (_, "marR") if paragraph_property(n) => "0",
         ("rPr" | "defRPr" | "endParaRPr", "b" | "i" | "kumimoji" | "noProof" | "normalizeH") => "false",
         ("rPr" | "defRPr" | "endParaRPr", "kern" | "spc") => "0",
         ("rPr" | "defRPr" | "endParaRPr", "u") => "none",
@@ -185,6 +195,87 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
         "0" | "1" | "45720" | "91440" => v.parse::<i64>().ok() == default.parse::<i64>().ok(),
         _ => v == default,
     }
+}
+
+const LIST_LEVELS: [&str; 9] = ["lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr", "lvl9pPr"];
+
+fn paragraph_property(n: &Node) -> bool {
+    n.is(DML, &["pPr", "defPPr"]) || n.is(DML, &LIST_LEVELS)
+}
+
+fn text_property(n: &Node) -> bool {
+    paragraph_property(n) || n.is(DML, &["rPr", "defRPr", "endParaRPr"])
+}
+
+fn text_bit(name: &str) -> u32 {
+    const ATTRS: [&str; 17] = [
+        "rtl",
+        "algn",
+        "marR",
+        "b",
+        "i",
+        "kumimoji",
+        "noProof",
+        "normalizeH",
+        "kern",
+        "spc",
+        "u",
+        "strike",
+        "cap",
+        "dirty",
+        "smtClean",
+        "err",
+        "smtId",
+    ];
+    ATTRS.iter().position(|&attr| attr == name).map_or(0, |i| 1 << i)
+}
+
+fn specified(n: &Node) -> u32 {
+    n.attrs.iter().filter(|(ns, _, _)| ns.is_empty()).fold(0, |bits, (_, k, _)| bits | text_bit(k))
+}
+
+fn default_run(n: &Node) -> u32 {
+    n.child(DML, "defRPr").map_or(0, specified)
+}
+
+fn normalize_text_attrs(n: &mut Node, inherited: u32) {
+    // Inspect the raw style declarations before normalizing them: an explicit default can
+    // disable a declaration at the next lower priority, even if the reader ignores both.
+    let mut attrs = std::mem::take(&mut n.attrs);
+    attrs.retain(|(ns, k, v)| !ns.is_empty() || inherited & text_bit(k) != 0 || !default_attr(n, k, v));
+    n.attrs = attrs;
+}
+
+fn normalize_paragraph_props(n: &mut Node, inherited: u32) {
+    normalize_text_attrs(n, inherited);
+    if let Some(run) = n.kids.iter_mut().find(|r| r.is(DML, &["defRPr"])) {
+        normalize_text_attrs(run, inherited);
+    }
+}
+
+fn normalize_paragraph(n: &mut Node, base: u32, levels: &[u32; 9]) -> u32 {
+    let ppr = n.child(DML, "pPr");
+    let level = ppr.and_then(|p| p.a("lvl")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let inherited = base | levels.get(level).copied().unwrap_or(0);
+    let run = inherited | ppr.map_or(0, default_run);
+    for child in &mut n.kids {
+        if child.is(DML, &["pPr"]) {
+            normalize_paragraph_props(child, inherited);
+        } else if child.is(DML, &["endParaRPr"]) {
+            normalize_text_attrs(child, run);
+        } else if child.is(DML, &["r", "fld", "br"]) {
+            let field = child.child(DML, "pPr").map_or(0, default_run);
+            for props in &mut child.kids {
+                if props.is(DML, &["pPr"]) {
+                    normalize_paragraph_props(props, run);
+                }
+                if props.is(DML, &["rPr"]) {
+                    normalize_text_attrs(props, run | field);
+                }
+            }
+        }
+    }
+    inherited
 }
 
 fn parse(xml: &[u8], nodes: &mut usize) -> Result<Node, Status> {
@@ -307,6 +398,15 @@ pub(super) fn pct(s: &str) -> Option<f64> {
     p.is_finite().then_some(p)
 }
 
+fn creation_id_extension(n: &Node) -> bool {
+    n.is(DML, &["ext"])
+        && n.attrs.len() == 1
+        && n.a("uri").is_some_and(|uri| uri.eq_ignore_ascii_case(CREATION_ID_URI))
+        && n.text.trim().is_empty()
+        && matches!(n.kids.as_slice(), [id] if id.is(A16, &["creationId"]) && id.kids.is_empty()
+            && id.text.trim().is_empty() && id.attrs.iter().all(|(ns, k, _)| ns.is_empty() && k == "id"))
+}
+
 fn normalized(mut n: Node) -> Node {
     if !n.is(DML, &["t"]) && n.text.trim().is_empty() {
         n.text.clear();
@@ -318,9 +418,7 @@ fn normalized(mut n: Node) -> Node {
             let child = normalized(child);
             let empty = child.attrs.is_empty() && child.kids.is_empty() && child.text.is_empty();
             let containers = ["extLst", "avLst", "lstStyle", "effectLst", "spLocks", "cxnSpLocks", "picLocks", "grpSpLocks", "graphicFrameLocks"];
-            // An extension that holds only the object's creation ID is an object ID.
-            let creation_id = child.is(DML, &["ext"]) && child.kids.len() == 1 && child.kids[0].is(A16, &["creationId"]);
-            if (empty && child.is(DML, &containers)) || creation_id { None } else { Some(child) }
+            if (empty && child.is(DML, &containers)) || creation_id_extension(&child) { None } else { Some(child) }
         })
         .collect();
     n
@@ -472,6 +570,9 @@ fn effects(o: &mut Object, n: Node) {
 fn other(o: &mut Object, key: &'static str, n: Node) {
     if n.name == "extLst" && (n.ns == DML || n.ns == XDR) {
         for c in n.kids {
+            if creation_id_extension(&c) {
+                continue;
+            }
             if c.name == "ext"
                 && let Some(uri) = c.a("uri")
             {
@@ -495,7 +596,9 @@ fn n_label(n: &Node) -> String {
 /// typeface, solid text fill, outline and shadow); the rest of it is measured here.
 fn first_run(o: &mut Object, rpr: Node) {
     for (ns, k, v) in rpr.attrs {
-        if ns.is_empty() && matches!(k.as_str(), "sz" | "b" | "i") {
+        // A remaining explicit false differs from inheriting the local default, although
+        // the reader's model stores false in both cases.
+        if ns.is_empty() && (k == "sz" || (matches!(k.as_str(), "b" | "i") && !matches!(v.as_str(), "0" | "false"))) {
             continue;
         }
         let label = if ns.is_empty() { token(&k, DML_ATTRIBUTES) } else { "(other)" };
@@ -518,6 +621,11 @@ fn first_run(o: &mut Object, rpr: Node) {
 fn text_body(o: &mut Object, n: Node) {
     let mut paragraphs = 0;
     let mut runs = 0;
+    let mut selected_formatting_run = false;
+    let list = n.child(DML, "lstStyle");
+    let declarations = |p: &Node| specified(p) | default_run(p);
+    let base = list.and_then(|l| l.child(DML, "defPPr")).map_or(0, declarations);
+    let levels = LIST_LEVELS.map(|name| list.and_then(|l| l.child(DML, name)).map_or(0, declarations));
     for mut c in n.kids {
         if c.is(DML, &["bodyPr"]) {
             for (ns, k, v) in c.attrs {
@@ -535,6 +643,7 @@ fn text_body(o: &mut Object, n: Node) {
             }
         } else if c.is(DML, &["p"]) {
             paragraphs += 1;
+            let inherited = normalize_paragraph(&mut c, base, &levels);
             let mut para_runs = 0;
             for mut x in std::mem::take(&mut c.kids) {
                 if x.is(DML, &["r", "fld", "br"]) {
@@ -542,10 +651,11 @@ fn text_body(o: &mut Object, n: Node) {
                         runs += 1;
                         para_runs += 1;
                     }
-                    if runs == 1
-                        && x.name == "r"
+                    if !selected_formatting_run
+                        && x.name != "br"
                         && let Some(i) = x.kids.iter().position(|k| k.is(DML, &["rPr"]))
                     {
+                        selected_formatting_run = true;
                         first_run(o, x.kids.remove(i));
                     }
                     x.kids.retain(|k| !k.is(DML, &["t"]));
@@ -556,7 +666,7 @@ fn text_body(o: &mut Object, n: Node) {
                     }
                 } else if x.is(DML, &["pPr"]) {
                     // Paragraph alignment is already represented in the model's first paragraph.
-                    if paragraphs == 1 {
+                    if paragraphs == 1 && inherited & text_bit("algn") == 0 {
                         x.attrs.retain(|(ns, k, _)| !(ns.is_empty() && k == "algn"));
                     }
                     for p in std::mem::take(&mut x.kids) {
@@ -577,7 +687,18 @@ fn text_body(o: &mut Object, n: Node) {
                 }
             }
             o.add(TEXT, "runs per paragraph", "run count".into(), Value::Number(para_runs));
-        } else if !(c.is(DML, &["lstStyle"]) && c.kids.is_empty() && c.attrs.is_empty()) {
+        } else if c.is(DML, &["lstStyle"]) {
+            for props in &mut c.kids {
+                if props.is(DML, &["defPPr"]) {
+                    normalize_paragraph_props(props, 0);
+                } else if props.is(DML, &LIST_LEVELS) {
+                    normalize_paragraph_props(props, base);
+                }
+            }
+            if !c.kids.is_empty() || !c.attrs.is_empty() {
+                other(o, "text-body child", c);
+            }
+        } else {
             other(o, "text-body child", c);
         }
     }
@@ -986,6 +1107,40 @@ mod tests {
         changed(source(), drawing("", &body("", ""), &nv("", "")), OTHER, "nvSpPr");
         let locked = drawing("", &body("", ""), &nv(&compat("_x0000_s9"), r#"<a:spLocks noGrp="1"/>"#));
         changed(locked, drawing("", &body("", ""), &nv(&compat("_x0000_s9"), "")), OTHER, "nvSpPr");
+    }
+
+    #[test]
+    fn x98_text_defaults_do_not_hide_local_overrides() {
+        let body = |ppr, first, later| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:lstStyle><a:defPPr rtl="1"><a:defRPr b="1"/></a:defPPr></a:lstStyle><a:p><a:pPr {ppr}><a:defRPr i="1" u="sng"/></a:pPr><a:r><a:rPr {first}/><a:t>a</a:t></a:r><a:r><a:rPr {later}/><a:t>b</a:t></a:r></a:p></x:txBody>"#
+            )
+        };
+        changed(drawing("", &body("", "", r#"b="0" i="0""#), ""), drawing("", &body("", "", ""), ""), TEXT, "r");
+        changed(drawing("", &body("", r#"b="0" u="none""#, ""), ""), drawing("", &body("", "", ""), ""), TEXT, "first run b");
+        changed(drawing("", &body(r#"rtl="0""#, "", ""), ""), drawing("", &body("", "", ""), ""), OTHER, "pPr");
+    }
+
+    #[test]
+    fn x98_first_formatting_run_can_follow_unformatted_runs_and_be_a_field() {
+        let body = |attrs| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:p><a:r><a:t>a</a:t></a:r></a:p><a:p><a:fld id="{{6A}}"><a:rPr {attrs}/><a:t>b</a:t></a:fld></a:p></x:txBody>"#
+            )
+        };
+        let a = || drawing("", &body(r#"sz="1200" u="sng""#), "");
+        assert!(compare(a(), drawing("", &body(r#"sz="1400" u="sng""#), ""), 1).1.iter().all(|c| c.diffs == 0));
+        changed(a(), drawing("", &body(r#"sz="1200""#), ""), TEXT, "first run u");
+    }
+
+    #[test]
+    fn x98_id_only_extensions_do_not_hide_other_metadata() {
+        let creation = |uri: &str| format!(r#"<a:ext uri="{uri}"><a16:creationId xmlns:a16="{A16}" id="{{6A}}"/></a:ext>"#);
+        let direct = |ext: &str| drawing("", "", &format!("<x:extLst>{ext}</x:extLst>"));
+        assert!(compare(direct(&creation("{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}")), drawing("", "", ""), 1).1.iter().all(|c| c.diffs == 0));
+        let nested = |ext: &str, lock: &str| drawing("", "", &format!("<x:nvSpPr><a:extLst>{ext}</a:extLst>{lock}</x:nvSpPr>"));
+        changed(nested(&creation("other-extension"), ""), nested("", ""), OTHER, "nvSpPr");
+        changed(nested("", r#"<a:spLocks opaque="0"/>"#), nested("", ""), OTHER, "nvSpPr");
     }
 
     #[test]
