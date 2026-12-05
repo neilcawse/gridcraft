@@ -134,7 +134,8 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
         ("xfrm", "rot") | ("glow" | "outerShdw" | "innerShdw" | "blur", "rad" | "blurRad" | "dist" | "dir" | "kx" | "ky") => "0",
         ("xfrm", "flipH" | "flipV") | ("cNvPr", "hidden") | ("cNvSpPr", "txBox") | ("bodyPr", "upright") => "false",
         ("sp" | "cxnSp" | "pic" | "graphicFrame", "fPublished") => "false",
-        ("sp" | "graphicFrame", "macro") | ("cNvPr", "descr" | "title") => "",
+        ("pic", "macro") | ("cNvPr", "descr" | "title") => "",
+        ("sp", "fLocksText") => "true",
         // Part 1 §20.1.2.2.24 defines these even though the XSD makes them optional.
         ("ln", "cap") => "sq",
         ("ln", "cmpd") => "sng",
@@ -171,16 +172,15 @@ fn default_attr(n: &Node, k: &str, v: &str) -> bool {
     }
 }
 
-fn parse(xml: &[u8]) -> Result<Node, Status> {
+fn parse(xml: &[u8], nodes: &mut usize) -> Result<Node, Status> {
     let mut r = NsReader::from_reader(xml);
     let mut stack = vec![Node::default()];
-    let mut count = 0;
     loop {
         let event = r.read_event().map_err(|_| Status::Unreadable)?;
         match &event {
             Event::Start(e) | Event::Empty(e) => {
-                count += 1;
-                if count > MAX_NODES || stack.len() > MAX_DEPTH {
+                *nodes = nodes.checked_sub(1).ok_or(Status::Limit)?;
+                if stack.len() > MAX_DEPTH {
                     return Err(Status::Limit);
                 }
                 let node = Node::read(&r, e)?;
@@ -282,7 +282,8 @@ fn is_object(n: &Node) -> bool {
 }
 
 pub(super) fn proxy_anchor(xml: &str) -> Option<AnchorKey> {
-    let n = parse(xml.as_bytes()).ok()?;
+    let mut nodes = MAX_NODES;
+    let n = parse(xml.as_bytes(), &mut nodes).ok()?;
     if is_anchor(&n) { Some(AnchorKey::read(&n)) } else { active(&n).find(|e| is_anchor(e)).map(AnchorKey::read) }
 }
 
@@ -623,6 +624,7 @@ pub(super) fn collect(bytes: &[u8], theme: &Theme, limits: rels::Limits) -> Resu
     let labels = references(&wb_xml, "sheet")?;
     let mut out = Vec::new();
     let mut owners = sheets_map.len();
+    let mut nodes = MAX_NODES;
     for (id, name) in labels {
         let Some((key, draws)) = sheets_map.remove(id.as_str()) else { continue };
         let Some(i) = by_key.get(&key) else { return Err(Status::Unreadable) };
@@ -638,7 +640,7 @@ pub(super) fn collect(bytes: &[u8], theme: &Theme, limits: rels::Limits) -> Resu
                 return Err(Status::Limit);
             }
             let data = part_read(&mut z, *i, &mut budget)?;
-            objects.extend(drawing_objects(&data, theme)?);
+            objects.extend(drawing_objects_within(&data, theme, &mut nodes)?);
         }
         if !objects.is_empty() {
             out.push((name, objects));
@@ -687,8 +689,8 @@ fn references(xml: &[u8], tag: &str) -> Result<Vec<(String, String)>, Status> {
     }
 }
 
-fn drawing_objects(xml: &[u8], theme: &Theme) -> Result<Vec<Object>, Status> {
-    let root = parse(xml)?;
+fn drawing_objects_within(xml: &[u8], theme: &Theme, nodes: &mut usize) -> Result<Vec<Object>, Status> {
+    let root = parse(xml, nodes)?;
     if !root.is(XDR, &["wsDr"]) {
         return Err(Status::Unreadable);
     }
@@ -713,6 +715,12 @@ fn drawing_objects(xml: &[u8], theme: &Theme) -> Result<Vec<Object>, Status> {
         }
     }
     Ok(objects)
+}
+
+#[cfg(test)]
+fn drawing_objects(xml: &[u8], theme: &Theme) -> Result<Vec<Object>, Status> {
+    let mut nodes = MAX_NODES;
+    drawing_objects_within(xml, theme, &mut nodes)
 }
 
 pub(super) fn compare(a: DrawingPackage, b: DrawingPackage, max: usize) -> (Audit, Vec<Category>) {
@@ -917,6 +925,7 @@ mod tests {
         let read = |xml: String| DrawingPackage(vec![("Drawn".into(), drawing_objects(xml.as_bytes(), &Theme::default()).unwrap())]);
         assert!(compare(read(xml(1, "rId1", "x")), read(xml(30, "rId9", "d")), 1).1.iter().all(|c| c.diffs == 0));
         let nested = format!("{}{}", "<n>".repeat(MAX_DEPTH + 1), "</n>".repeat(MAX_DEPTH + 1));
-        assert_eq!(parse(nested.as_bytes()).unwrap_err(), Status::Limit);
+        let mut nodes = MAX_NODES;
+        assert_eq!(parse(nested.as_bytes(), &mut nodes).unwrap_err(), Status::Limit);
     }
 }

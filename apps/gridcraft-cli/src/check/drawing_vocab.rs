@@ -108,7 +108,7 @@ pub(super) const PRESET_COLORS: &[(&str, u32)] = &[
     ("ltBlue", 0xadd8e6),
     ("ltCoral", 0xf08080),
     ("ltCyan", 0xe0ffff),
-    ("ltGoldenrodYellow", 0xfafad2),
+    ("ltGoldenrodYellow", 0xfafa78),
     ("ltGray", 0xd3d3d3),
     ("ltGreen", 0x90ee90),
     ("ltGrey", 0xd3d3d3),
