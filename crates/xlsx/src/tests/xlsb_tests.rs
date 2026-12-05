@@ -579,11 +579,11 @@ fn xlsb_sheet_names_the_format_forbids_are_repaired_and_references_follow() {
     assert_eq!(span(&rt).as_deref(), Some("History:ab!$A$1"));
 }
 
-#[test]
-fn xlsb_repair_does_not_take_the_name_of_a_skipped_sheet() {
+/// A worksheet named `worksheet_name` and a skipped chart sheet named `skipped`, read from one XLSB.
+fn xlsb_with_skipped_tab(worksheet_name: &str, skipped: &str) -> (gridcraft_model::Workbook, crate::ReadReport) {
     let mut wb = record(131, &[]);
     wb.extend(record(143, &[]));
-    for (id, rel, name) in [(1u32, "one", "Macro\u{1}"), (2, "two", "Macro")] {
+    for (id, rel, name) in [(1u32, "one", worksheet_name), (2, "two", skipped)] {
         let mut data = 0u32.to_le_bytes().to_vec();
         data.extend(id.to_le_bytes());
         data.extend(wide(rel));
@@ -593,8 +593,25 @@ fn xlsb_repair_does_not_take_the_name_of_a_skipped_sheet() {
     wb.extend(record(144, &[]));
     wb.extend(record(132, &[]));
     let rels = RELS.replace("relationships/worksheet\" Target=\"../data/two.bin", "relationships/chartsheet\" Target=\"../data/two.bin");
-    let (wb, report) = read_xlsb(&package(&wb, &worksheet(&[], &[]), &sst(), ROOT, &rels, TYPES)).unwrap();
+    read_xlsb(&package(&wb, &worksheet(&[], &[]), &sst(), ROOT, &rels, TYPES)).unwrap()
+}
+
+#[test]
+fn xlsb_repair_does_not_take_the_name_of_a_skipped_sheet() {
+    let (wb, report) = xlsb_with_skipped_tab("Macro\u{1}", "Macro");
     assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Macro (2)"]);
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+}
+
+/// A repair that collides with a skipped tab named with supplementary characters gets its
+/// suffix by cutting whole characters, so the result still fits 31 UTF-16 code units.
+#[test]
+fn xlsb_astral_repair_colliding_with_a_skipped_tab_keeps_the_suffix_within_31_units() {
+    let skipped = "𝄞".repeat(15);
+    let (wb, report) = xlsb_with_skipped_tab(&format!("{skipped}\u{1}"), &skipped);
+    let expected = format!("{} (2)", "𝄞".repeat(12));
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [expected.as_str()]);
+    assert_eq!(gridcraft_model::sheet_name_fault(&wb.sheets[0].name), None);
     assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
 }
 
