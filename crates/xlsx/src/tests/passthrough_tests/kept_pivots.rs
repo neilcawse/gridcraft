@@ -513,6 +513,19 @@ fn a_sheet_names_source_is_bound_to_that_sheet() {
 }
 
 #[test]
+fn pivot_source_sheet_escape_follows_repair() {
+    let (wb, _) = read_xlsx(&scoped_package("D_x0001_ata", true)).unwrap();
+    assert_eq!(wb.sheet(1).unwrap().name, "Data");
+    let pt = &wb.sheet(0).unwrap().pivots[0];
+    assert_eq!(pt.source, "Data!rData");
+    assert!(matches!(wb.pivot_source(pt, 0).unwrap().source, gridcraft_model::PivotSource::Name { from: 1, .. }));
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let cache = report_cache(&u).expect("rebuilt");
+    assert!(cache.contains(r#"<worksheetSource name="rData" sheet="Data"/>"#), "{cache}");
+    assert!(!cache.contains("901"), "scope must not switch to Report's rData: {cache}");
+}
+
+#[test]
 fn an_options_edit_rebuilds_from_the_same_binding() {
     let (mut wb, _) = read_xlsx(&scoped_package("Data", true)).unwrap();
     let pt = &mut Arc::make_mut(&mut wb.sheets[0]).pivots[0];

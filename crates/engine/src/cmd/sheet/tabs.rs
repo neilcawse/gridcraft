@@ -111,7 +111,9 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other("The workbook is protected and cannot be changed.".into()));
     }
     let i = target_sheet(s, p)?;
-    let Some(name) = str_param(p, "name").map(|n| n.trim().to_string()) else { return Err(bad("sheet.rename", "missing `name`")) };
+    let Some(name) = str_param(p, "name").map(|n| n.trim_matches(|c: char| c.is_whitespace() && !c.is_ascii_control()).to_string()) else {
+        return Err(bad("sheet.rename", "missing `name`"));
+    };
     s.doc()?.wb.check_sheet_name(&name, Some(i)).map_err(EngineError::Other)?;
     edit(s, |cx| {
         let old = cx.wb.sheet(i).map(|s| s.name.clone()).unwrap_or_default();

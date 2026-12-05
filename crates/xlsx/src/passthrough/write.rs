@@ -316,7 +316,7 @@ impl WorkbookKept {
                 Visibility::Hidden => " state=\"hidden\"",
                 Visibility::VeryHidden => " state=\"veryHidden\"",
             };
-            let name: String = s.name.chars().take(31).collect();
+            let name = xml::encode_xstring(&s.name);
             let id = ids.take(s.sheet_id);
             let _ = write!(x, "<sheet name=\"{}\" sheetId=\"{id}\"{state} r:id=\"{}\"/>", esc_attr(&name), esc_attr(&s.rid));
         }
@@ -357,9 +357,9 @@ fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
     Some(formulas.iter().flat_map(|f| sheet_names_in(f)).collect())
 }
 
-/// Sheet names as Excel compares them: the first 31 characters, ignoring ASCII case.
+/// GridCraft's sheet-name comparison (validated length, ASCII case only).
 fn same_sheet(a: &str, b: &str) -> bool {
-    a.chars().take(31).collect::<String>().eq_ignore_ascii_case(&b.chars().take(31).collect::<String>())
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Every formula (`<c:f>`) of a chart part, depth first.

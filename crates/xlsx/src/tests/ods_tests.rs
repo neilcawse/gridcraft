@@ -369,6 +369,18 @@ fn ods_control_characters_in_a_table_name_are_dropped_and_formulas_follow() {
 }
 
 #[test]
+fn ods_sheet_name_repair_does_not_take_a_later_valid_name() {
+    let bytes = ods(
+        r#"<table:table table:name="Main"><table:table-row><table:table-cell table:formula="of:=[$'a/b'.A1]+[$ab.A1]" office:value-type="float" office:value="17"/></table:table-row></table:table><table:table table:name="a/b"/><table:table table:name="ab"/>"#,
+    );
+    let (wb, report) = read_ods(&bytes).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "ab (2)", "ab"]);
+    assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
+    let f = wb.sheets[0].cell(CellRef::new(0, 0)).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
+    assert_eq!(f.as_deref(), Some("'ab (2)'!A1+ab!A1"));
+}
+
+#[test]
 fn ods_error_cache_is_the_error_and_never_its_placeholder_zero() {
     let bytes = row(
         r#"<table:table-cell xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0" calcext:value-type="error" office:value-type="float" office:value="0" table:formula="of:=1/0"><text:p>#DIV/0!</text:p></table:table-cell>

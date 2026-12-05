@@ -29,7 +29,7 @@ fn unrepresentable_sheet_names_are_refused() {
 /// file formats allow, so it saves.
 #[test]
 fn the_writer_refuses_every_name_the_model_rule_forbids() {
-    for bad in ["'Quoted", "Quoted'", "a\u{3}b", "a\0b"] {
+    for bad in ["'Quoted", "Quoted'", "a\u{3}b", "a\0b", "a\u{1}b", "a\nb", "a\tb", "a\u{ffff}b"] {
         let fault = sheet_name_fault(bad).unwrap();
         match write_xlsx(&book(&["Data", bad])) {
             Err(IoError::Format(m)) => assert!(m.contains(fault), "{bad:?}: {m}"),
@@ -130,6 +130,98 @@ fn xlsx_sheet_names_the_formats_forbid_are_repaired_and_references_follow() {
     for (a1, text) in expected {
         assert_eq!(formula(&back, a1).as_deref(), Some(text), "{a1}");
     }
+}
+
+fn control_name_repair_keeps_reference(encoded: &str) {
+    let main = format!(r#"<row r="1"><c r="A1"><f>g{encoded}h!A1</f><v>7</v></c></row>"#);
+    let data = r#"<row r="1"><c r="A1"><v>7</v></c></row>"#;
+    let other = r#"<row r="1"><c r="A1"><v>99</v></c></row>"#;
+    let bytes = package(&[("Main", &main), (&format!("g{encoded}h"), data), ("gh", other)], "");
+    let (wb, report) = read_xlsx(&bytes).unwrap();
+    assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
+    let (back, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert!(!report.warnings.iter().any(|w| w == crate::import_rules::RENAMED), "{:?}", report.warnings);
+    for book in [&wb, &back] {
+        assert_eq!(book.sheets[1].name, "gh (2)");
+        assert_eq!(book.sheets[2].name, "gh");
+        assert_eq!(formula(book, "A1").as_deref(), Some("'gh (2)'!A1"));
+        assert_eq!(book.sheets[1].value(CellRef::new(0, 0)), gridcraft_core::Value::Number(7.0));
+        assert_eq!(book.sheets[2].value(CellRef::new(0, 0)), gridcraft_core::Value::Number(99.0));
+    }
+}
+
+#[test]
+fn sheet_name_c0_reference_follows() {
+    control_name_repair_keeps_reference("_x0001_");
+}
+
+#[test]
+fn sheet_name_lf_reference_follows() {
+    control_name_repair_keeps_reference("_x000A_");
+}
+
+#[test]
+fn sheet_name_tab_reference_follows() {
+    control_name_repair_keeps_reference("_x0009_");
+}
+
+#[test]
+fn sheet_name_noncharacters_reference_follows() {
+    for encoded in ["_xFFFE_", "_xFFFF_"] {
+        control_name_repair_keeps_reference(encoded);
+    }
+}
+
+fn sheet_qualifier_fixture(sheets: &[&str], refs: &[&str]) -> (Workbook, crate::ReadReport) {
+    let main: String = refs.iter().enumerate().map(|(i, f)| format!(r#"<row r="{n}"><c r="A{n}"><f>{f}</f><v>7</v></c></row>"#, n = i + 1)).collect();
+    let mut sheet_data = vec![("Main", main.as_str())];
+    sheet_data.extend(sheets.iter().copied().map(|n| (n, "")));
+    read_xlsx(&package(&sheet_data, "")).unwrap()
+}
+
+#[test]
+fn sheet_qualifier_prefers_logical_names_across_round_trip() {
+    let names = ["Main", "_x0042_", "_x005F_x0042_", "_x005F_x005F_x0042_"];
+    let mut wb = book(&names);
+    let refs = ["_x0042_!A1", "_x005F_x0042_!A1", "_x005F_x005F_x0042_!A1"];
+    for (i, text) in refs.iter().enumerate() {
+        wb.sheet_mut(0).unwrap().set_cell(CellRef::new(i as u32, 0), gridcraft_model::Cell::formula(gridcraft_model::Formula::new(*text)));
+    }
+    for _ in 0..2 {
+        let (back, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+        assert_eq!(back.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), names);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        for (a1, text) in ["A1", "A2", "A3"].into_iter().zip(refs) {
+            let (qualifier, _) = gridcraft_core::split_sheet(text);
+            assert_eq!(back.sheet_index(qualifier.as_deref().unwrap()), wb.sheet_index(qualifier.as_deref().unwrap()));
+            assert_eq!(formula(&back, a1).as_deref(), Some(text));
+        }
+        wb = back;
+    }
+}
+
+#[test]
+fn sheet_qualifier_uses_raw_fallback_when_no_logical_name_matches() {
+    let (wb, report) = sheet_qualifier_fixture(&["A_x0042_"], &["A_x0042_!A1", "AB!A1"]);
+    assert_eq!(formula(&wb, "A1").as_deref(), Some("AB!A1"));
+    assert_eq!(formula(&wb, "A2").as_deref(), Some("AB!A1"));
+    assert!(!report.warnings.iter().any(|w| w.contains("ambiguous sheet qualifier")));
+}
+
+#[test]
+fn sheet_qualifier_3d_collision_is_unresolved() {
+    let (wb, report) = sheet_qualifier_fixture(&["Jan", "Feb", "Jan:Feb"], &["SUM('Jan:Feb'!A1)"]);
+    assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(#REF!)"));
+    assert!(report.warnings.iter().any(|w| w.contains("ambiguous sheet qualifier") && w.contains("jan:feb")));
+}
+
+#[test]
+fn sheet_qualifier_3d_single_resolution_follows() {
+    let (wb, _) = sheet_qualifier_fixture(&["Jan:Feb"], &["SUM('Jan:Feb'!A1)"]);
+    assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(JanFeb!A1)"));
+    let (wb, report) = sheet_qualifier_fixture(&["J_x0061_n", "Feb"], &["SUM('J_x0061_n:Feb'!A1)"]);
+    assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(Jan:Feb!A1)"));
+    assert!(!report.warnings.iter().any(|w| w.contains("ambiguous sheet qualifier")));
 }
 
 /// A workbook whose names are all allowed reads with no rename and no warning, `History`

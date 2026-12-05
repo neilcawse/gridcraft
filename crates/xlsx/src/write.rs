@@ -296,17 +296,17 @@ pub fn abs_range(r: &RangeRef) -> String {
     format!("${}${}:${}${}", c(r.start.col), r.start.row + 1, c(r.end.col), r.end.row + 1)
 }
 
-/// Refuses sheet names an XLSX can't hold ([`gridcraft_model::sheet_name_fault`]: blank, over 31
-/// characters, U+0000, U+0003, `: \ / ? * [ ]`, an apostrophe at either end; [MS-OI29500]
-/// §18.2.19) and names another sheet already has (ASCII case folded, §18.2.19 d). Every reader and
-/// every command that names a sheet already keeps such names out; a workbook built otherwise
-/// fails here rather than saving a file whose references would turn into `#REF!` when read.
+/// Refuses sheet names the model rule cannot safely represent ([`gridcraft_model::sheet_name_fault`])
+/// and names another worksheet already has (ASCII case folded, [MS-OI29500] §18.2.19 d).
+/// A workbook built outside the readers and commands fails here rather than saving a file
+/// whose references would turn into `#REF!` or silently point at another sheet.
 fn check_sheet_names(wb: &Workbook) -> Result<(), IoError> {
     let mut seen = std::collections::HashSet::with_capacity(wb.sheets.len());
-    for sheet in &wb.sheets {
-        let name = &sheet.name;
+    let worksheets = wb.sheets.iter().map(|s| &s.name);
+    let kept = wb.preserved.iter().flat_map(|p| &p.sheets).map(|s| &s.name);
+    for (name, worksheet) in worksheets.map(|n| (n, true)).chain(kept.map(|n| (n, false))) {
         let fault = gridcraft_model::sheet_name_fault(name)
-            .or_else(|| (!seen.insert(name.to_ascii_lowercase())).then_some("Another sheet already has that name."));
+            .or_else(|| (worksheet && !seen.insert(name.to_ascii_lowercase())).then_some("Another sheet already has that name."));
         if let Some(fault) = fault {
             return Err(IoError::Format(format!("sheet name {name:?}: {fault} Rename the sheet before saving as XLSX.")));
         }

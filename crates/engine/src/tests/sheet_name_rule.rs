@@ -13,7 +13,8 @@ use crate::io::{open_bytes, save_bytes};
 
 /// What the model rule forbids when a person names a sheet: the formats' rule (controls,
 /// punctuation, end apostrophes, blank, too long) and the reserved `History`.
-const FORBIDDEN: [&str; 7] = ["a\u{3}b", "a\0b", "'Edge", "Edge'", "a:b", "History", "1234567890123456789012345678901x"];
+const FORBIDDEN: [&str; 12] =
+    ["a\u{3}b", "a\0b", "a\u{1}b", "a\t", "\na", "a\r", "a\u{ffff}b", "'Edge", "Edge'", "a:b", "History", "1234567890123456789012345678901x"];
 
 #[test]
 fn creating_or_renaming_a_sheet_refuses_what_the_rule_forbids_with_its_message() {
@@ -29,6 +30,17 @@ fn creating_or_renaming_a_sheet_refuses_what_the_rule_forbids_with_its_message()
     assert_eq!(wb.sheets.iter().map(|sh| sh.name.as_str()).collect::<Vec<_>>(), ["Sheet1"], "nothing was created or renamed");
     s.execute("home.insertSheet", json!({"name": "it's"})).unwrap();
     s.execute("sheet.rename", json!({"sheet": 0, "name": "Q1 2026"})).unwrap();
+}
+
+#[test]
+fn analysis_new_sheet_refuses_trailing_control() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[1], [2], [4], [7], [3], [5]]})).unwrap();
+    let bad = "Report\t";
+    let expected = s.doc().unwrap().wb.check_sheet_name(bad, None).unwrap_err();
+    let err = s.execute("data.analysisToolPak", json!({"tool": "histogram", "range": "Sheet1!A1:A6", "newSheet": bad})).unwrap_err().to_string();
+    assert!(err.contains(&expected), "{err}");
+    assert_eq!(s.doc().unwrap().wb.sheets.len(), 1);
 }
 
 /// A GridCraft JSON workbook written with names the formats forbid (by an older build, or by
@@ -59,9 +71,10 @@ fn a_json_workbook_with_forbidden_sheet_names_opens_repaired_with_references_fol
     assert_eq!([text("A1"), text("A2"), text("A3")].map(Option::unwrap_or_default), ["'Q1 (2)'!A1", "Edge!A1", "Data!A1"]);
     assert_eq!(wb.names[0].formula, "'Q1 (2)'!$A$1");
     save_bytes(&wb, "book.xlsx")?;
-    // Allowed names open as saved, with no warning.
-    let (wb, warnings) = open_bytes("book.json", &save_bytes(&Workbook::new(), "book.json")?)?;
-    assert_eq!(wb.sheets[0].name, "Sheet1");
+    // Re-saving the repaired workbook as JSON is idempotent.
+    let (back, warnings) = open_bytes("book.json", &save_bytes(&wb, "book.json")?)?;
+    assert_eq!(back.sheets.iter().map(|sh| sh.name.as_str()).collect::<Vec<_>>(), names);
+    assert_eq!(back.names[0].formula, wb.names[0].formula);
     assert!(warnings.is_empty(), "{warnings:?}");
     Ok(())
 }

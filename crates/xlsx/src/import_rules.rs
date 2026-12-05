@@ -14,9 +14,18 @@ use crate::ReadReport;
 /// Said once when any sheet was renamed.
 pub(crate) const RENAMED: &str = "Some sheet names were shortened or renamed to valid, unique sheet names.";
 
+pub(crate) fn warn_opaque_sheet_references(warnings: &mut [String]) {
+    append_rename_warning(warnings, " References inside kept dialog or macro sheets, VBA or Python code were not updated.");
+}
+
+pub(crate) fn append_rename_warning(warnings: &mut [String], sentence: &str) {
+    if let Some(warning) = warnings.iter_mut().find(|w| w.starts_with(RENAMED)) {
+        warning.push_str(sentence);
+    }
+}
+
 /// The name for the sheet a file calls `original`, as its `index`-th sheet, with previous names
-/// already recorded: the characters no sheet name may hold ([`forbidden_in_sheet_name`]: the
-/// controls U+0000 and U+0003 and `: \ / ? * [ ]`) are dropped, as are apostrophes at either end,
+/// already recorded: the characters [`forbidden_in_sheet_name`] rejects are dropped, as are apostrophes at either end,
 /// the rest is cut to 31 characters, an empty name becomes `Sheet<n>` (a name of spaces only is
 /// one Excel takes and is kept), and a name another sheet already has gets a ` (2)`, ` (3)`…
 /// suffix. `History` is a name the file formats allow, so a repair may give it.
@@ -113,8 +122,7 @@ pub(crate) enum Duplicates {
 /// The names a reader gives the worksheets a file stores as `stored` (each with its index among
 /// the file's sheets), in order, or `None` when every one is kept as stored. A name the file
 /// formats allow ([`sheet_name_fault`]) is kept as stored, `History` included. A name they forbid
-/// (blank, over 31 characters, holding U+0000, U+0003 or one of `: \ / ? * [ ]`, or beginning or
-/// ending with an apostrophe) is repaired using [`readable_sheet_name`], after every allowed name
+/// (see [`sheet_name_fault`]) is repaired using [`readable_sheet_name`], after every allowed name
 /// is taken, so a repaired name never takes a stored one; [`RENAMED`] is said once. A later
 /// stored name equal to an earlier one is refused or repaired as `duplicates` says.
 pub(crate) fn stored_sheet_names(stored: &[(usize, &str)], duplicates: Duplicates, report: &mut ReadReport) -> Result<Option<Vec<String>>, String> {

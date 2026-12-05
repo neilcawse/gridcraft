@@ -900,6 +900,22 @@ fn pivot_slicer_round_trips() {
     assert_eq!(again.sheet(1).unwrap().slicers, b.slicers);
 }
 
+#[test]
+fn slicer_on_sheet_with_repaired_name_keeps_its_pivot() {
+    let mut parts = unzip(&write_xlsx(&slicer_workbook()).unwrap());
+    let wb_xml = String::from_utf8(parts.remove("xl/workbook.xml").unwrap()).unwrap();
+    parts.insert("xl/workbook.xml".into(), wb_xml.replace("name=\"Report\"", "name=\"Re_x0001_port\"").into_bytes());
+    let refs: Vec<_> = parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let (wb, _) = read_xlsx(&super::make_zip(&refs)).unwrap();
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    for book in [&wb, &back] {
+        let sheet = book.sheet(1).unwrap();
+        assert_eq!(sheet.name, "Report");
+        let SlicerSource::Pivot { pivots, .. } = &sheet.slicers[0].source else { panic!("expected PivotTable slicer") };
+        assert_eq!(pivots, &[SlicerPivot { sheet: "Report".into(), name: "Sales by Region".into() }]);
+    }
+}
+
 /// A slicer grouped with a shape is still read: as before, it is attached on its own (slicers
 /// are not written inside groups), and the rest of the group stays grouped.
 #[test]

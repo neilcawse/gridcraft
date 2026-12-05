@@ -1792,10 +1792,12 @@ fn write_report(s: &mut Session, p: &Json, tool: &str, g: Grid) -> Result<Json> 
             if d.wb.protected_structure {
                 return Err(EngineError::Other("The workbook is protected and cannot be changed.".into()));
             }
-            let name = match p.get("newSheet") {
-                Some(Json::String(n)) if !n.trim().is_empty() => n.trim().to_string(),
-                _ => d.wb.next_sheet_name(),
-            };
+            let name = p
+                .get("newSheet")
+                .and_then(Json::as_str)
+                .map(|n| n.trim_matches(|c: char| c.is_whitespace() && !c.is_ascii_control()))
+                .filter(|n| !n.is_empty())
+                .map_or_else(|| d.wb.next_sheet_name(), str::to_owned);
             d.wb.check_sheet_name(&name, None).map_err(EngineError::Other)?;
             (d.wb.sheets.len(), CellRef::new(0, 0), Some(name))
         }

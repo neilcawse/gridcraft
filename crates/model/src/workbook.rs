@@ -827,12 +827,17 @@ fn rewrite_text(t: &mut String, f: &dyn Fn(Expr) -> Expr) -> bool {
 /// 2.4.316 BrtBundleSh `strName`, [MS-OI29500] §18.2.19 a for XLSX).
 pub const MAX_SHEET_NAME_CHARS: usize = 31;
 
-/// Whether no sheet name may hold `c`. BoundSheet8 and BrtBundleSh forbid U+0000, U+0003 and
-/// `: \ / * ? [ ]`; [MS-OI29500] §18.2.19 a holds an XLSX name to the sheet-name characters of
-/// ISO/IEC 29500-1 §18.17, which leave out `: \ / * ? [ ]`; and U+0000 is not an XML 1.0
-/// character (XML 1.0 §2.2 `Char`), so no XML format can hold it.
+/// Whether a sheet name contains a character that cannot safely be written. BoundSheet8 and
+/// BrtBundleSh forbid U+0000, U+0003 and `: \ / * ? [ ]`; the latter are also excluded by
+/// ISO/IEC 29500-1 §18.17 (as applied by [MS-OI29500] §18.2.19 a). GridCraft additionally
+/// rejects characters outside XML 1.0 §2.2 `Char` (Rust strings cannot hold surrogates), plus
+/// TAB, LF and CR: XML normalizes line endings (§2.11) and attribute whitespace (§3.3.3).
 pub fn forbidden_in_sheet_name(c: char) -> bool {
-    matches!(c, '\0' | '\u{3}' | ':' | '\\' | '/' | '?' | '*' | '[' | ']')
+    unsafe_xml_sheet_char(c) || matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')
+}
+
+fn unsafe_xml_sheet_char(c: char) -> bool {
+    matches!(c, '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
 }
 
 /// Why `name` can't be a sheet's name in any of the file formats, as one sentence, or `None`
@@ -848,8 +853,8 @@ pub fn sheet_name_fault(name: &str) -> Option<&'static str> {
         Some("A sheet name can't be blank.")
     } else if n > MAX_SHEET_NAME_CHARS {
         Some("A sheet name can't be longer than 31 characters.")
-    } else if name.contains(['\0', '\u{3}']) {
-        Some("A sheet name can't contain the control characters U+0000 or U+0003.")
+    } else if name.chars().any(unsafe_xml_sheet_char) {
+        Some("A sheet name can't contain control characters U+0000–U+001F or U+FFFE/U+FFFF.")
     } else if name.chars().any(forbidden_in_sheet_name) {
         Some("A sheet name can't contain any of these characters: : \\ / ? * [ ]")
     } else if name.starts_with('\'') || name.ends_with('\'') {
@@ -1717,10 +1722,14 @@ mod tests {
             assert_eq!(wb.check_sheet_name(bad, None).err().as_deref(), fault, "{bad:?}");
             assert_eq!(wb.check_read_sheet_name(bad, None).err().as_deref(), fault, "{bad:?}");
         }
-        for good in ["x".repeat(31).as_str(), " ", "it's", "a\u{1}b", "Ä"] {
+        for good in ["x".repeat(31).as_str(), " ", "it's", "Ä"] {
             assert_eq!(sheet_name_fault(good), None, "{good:?}");
         }
-        assert!(forbidden_in_sheet_name('\0') && forbidden_in_sheet_name('\u{3}') && !forbidden_in_sheet_name('\''));
+        for c in ('\0'..='\u{1f}').chain(['\u{fffe}', '\u{ffff}']) {
+            assert!(forbidden_in_sheet_name(c), "{c:?}");
+            assert!(sheet_name_fault(&format!("a{c}b")).is_some(), "{c:?}");
+        }
+        assert!(!forbidden_in_sheet_name('\''));
         assert!(wb.check_sheet_name("history", None).is_err());
         assert!(wb.check_read_sheet_name("History", None).is_ok());
         assert!(wb.check_read_sheet_name("SHEET1", None).is_err());

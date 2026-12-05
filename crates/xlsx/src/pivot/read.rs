@@ -275,7 +275,13 @@ fn item_label_val_el(e: &El, sys: DateSystem) -> (String, Value) {
     }
 }
 
-fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &HashMap<u32, bool>) -> Option<CacheIn> {
+fn read_cache(
+    cx: &mut Ctx<'_>,
+    part: &str,
+    sheet_name: &str,
+    connections: &HashMap<u32, bool>,
+    resolve_sheet: &dyn Fn(&str) -> String,
+) -> Option<CacheIn> {
     // A cache that can't be read loses its PivotTable: say so instead of dropping it silently.
     // An oversized cache is refused before it inflates, so warning and opening the rest is safe.
     let x = match cx.optional_xml(part) {
@@ -331,11 +337,13 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
     }
     let name = ws.and_then(|w| w.attr("name")).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let keep_parts = name.is_some();
+    // worksheetSource@sheet is ST_Xstring (ECMA-376 Part 1 §18.10.1.95).
+    let sheet = ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()).map(resolve_sheet);
     let source = match (ws, &name) {
         // A name with a sheet (`name sheet`) is `Data!rData`, the sheet's name exactly as the file
         // has it (` Data ` is another sheet than `Data`); what it stands for is settled once the
         // names and tables are read ([`bind_sources`]).
-        (Some(_), Some(n)) => match ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()) {
+        (Some(_), Some(n)) => match sheet.as_deref() {
             Some(s) => format!("{}!{n}", quote_sheet(s)),
             None => n.clone(),
         },
@@ -345,7 +353,7 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
                 cx.warn("a PivotTable's source reference is missing or invalid; kept as plain cells");
                 return None;
             };
-            let sheet = w.attr("sheet").filter(|s| !s.is_empty()).unwrap_or(sheet_name);
+            let sheet = sheet.as_deref().unwrap_or(sheet_name);
             format!("{}!{}", quote_sheet(sheet), abs_range(&r))
         }
         (None, _) => {
@@ -440,6 +448,7 @@ pub fn read_pivots(
     sheet_part: &str,
     sheet_name: &str,
     sources: &mut Vec<ReadPivotSource>,
+    resolve_sheet: &dyn Fn(&str) -> String,
 ) -> Result<SheetPivots, IoError> {
     let rels = cx.pkg.rels(sheet_part)?;
     let mut out = SheetPivots::default();
@@ -463,7 +472,7 @@ pub fn read_pivots(
         let cache = match caches.parsed.get(&cache_part) {
             Some(c) => c.clone(),
             None => {
-                let c = read_cache(cx, &cache_part, sheet_name, &caches.connections).map(|mut c| {
+                let c = read_cache(cx, &cache_part, sheet_name, &caches.connections, resolve_sheet).map(|mut c| {
                     let cid = caches.next_cache_id;
                     caches.next_cache_id = caches.next_cache_id.saturating_add(1);
                     c.id = cid;
