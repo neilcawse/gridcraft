@@ -126,6 +126,42 @@ fn overflowing_sums_remain_number_errors() {
 }
 
 #[test]
+fn subtotal_109_zeroes_the_last_visible_addition() {
+    let mut t = T::new();
+    t.set("A1", "7.799999999999999");
+    t.set("A2", "-7.8");
+    t.set("A3", "5");
+    // Row 3 is hidden by hand: 109 leaves it out, so its last addition is the cancellation.
+    t.wb.sheet_mut(0).unwrap().rows.insert(2, gridcraft_model::LineInfo { hidden: true, ..Default::default() });
+    t.set("B1", "=SUBTOTAL(109,A1:A3)");
+    t.set("B2", "=SUBTOTAL(9,A1:A3)");
+    assert_eq!(t.num("B1"), 0.0);
+    assert_eq!(t.num("B2"), (7.799999999999999 - 7.8) + 5.0);
+}
+
+/// Within one pass a running total extends the remembered sum of the shorter block of constants;
+/// the operands of the last addition must come along with it.
+#[test]
+fn sum_keeps_the_last_addition_when_a_remembered_block_grows() {
+    let mut t = T::new();
+    for (at, input) in [("A1", "7.799999999999999"), ("A2", "-7.8"), ("A3", "text"), ("A4", "TRUE")] {
+        let cell = Cell::value(gridcraft_core::parse::parse_input(input, t.wb.date_system).value);
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), cell);
+    }
+    for (at, formula) in [("B1", "=SUM(A1:A2)"), ("B2", "=SUM(A1:A3)"), ("B3", "=SUM(A1:A4)")] {
+        t.wb.sheet_mut(0).unwrap().cells.set(c(at), Cell::formula(Formula::new(formula)));
+    }
+    t.calc.rebuild(&t.wb);
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("B1"), t.num("B2"), t.num("B3")], [0.0; 3]);
+    // An edit starts a new pass: a numeric zero now ends B3's block, so its cancellation is no
+    // longer the last addition.
+    t.set("A4", "0");
+    assert_eq!([t.num("B1"), t.num("B2")], [0.0; 2]);
+    assert_eq!(t.num("B3"), 7.799999999999999 - 7.8);
+}
+
+#[test]
 fn power_operator_and_function_share_odd_reciprocal_exponents() {
     let mut t = T::new();
     // Excel's cached result in a public test workbook is approximately -2 for POWER(-8, 1/3) and (-8)^(1/3).
@@ -5106,7 +5142,8 @@ fn a_big_paste_on_one_sheet_and_one_cell_over_many_spills_on_another() {
 
 /// `SUM`, `COUNT` and `AVERAGE` over blocks of constants share one pass-wide answer per block, and a
 /// running total extends the shorter block's. Every result must equal the left-to-right sum of the
-/// cells, bit for bit, with text, blanks, errors, formulas and a nonzero start in the mix.
+/// cells, bit for bit (with SUM's last addition zeroed when it cancels to within 2ε of its
+/// operands), with text, blanks, errors, formulas and a nonzero start in the mix.
 #[test]
 fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
     struct Rng(u64);
@@ -5137,6 +5174,11 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
             let plain = !(r % 13 == 7 && col == 1);
             wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r, col), fresh(&mut rng, plain));
         }
+    }
+    // A cancelling pair at the top of column A, then text: the running totals over A1:A2 and A1:A3
+    // end in that cancellation, and the longer one extends the shorter one's remembered block.
+    for (r, v) in [(0, Value::Number(7.799999999999999)), (1, Value::Number(-7.8)), (2, Value::text("t"))] {
+        wb.sheet_mut(0).unwrap().cells.set(CellRef::new(r, 0), Cell::value(v));
     }
     // Formulas in column H and up: (function, optional leading number, blocks).
     type Oracle<'a> = (CellRef, &'a str, Option<f64>, Vec<(u32, u32, u32, u32)>);
@@ -5169,15 +5211,18 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
         let f = funcs[rng.next(3) as usize];
         add(&mut wb, f, lead, blocks);
     }
+    let zeroed = std::cell::Cell::new(0);
     let check = |wb: &Workbook, when: &str| {
         let sh = wb.sheet(0).unwrap();
         for (cell, f, lead, blocks) in &oracle {
             let (mut sum, mut count, mut error) = (lead.unwrap_or(0.0), u64::from(lead.is_some()), None);
+            let mut last = (0.0, sum);
             for &(r0, c0, r1, c1) in blocks {
                 for r in r0..=r1 {
                     for col in c0..=c1 {
                         match sh.value(CellRef::new(r, col)) {
                             Value::Number(n) => {
+                                last = (sum, n);
                                 sum += n;
                                 count += 1;
                             }
@@ -5187,8 +5232,17 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
                     }
                 }
             }
+            let (lhs, rhs) = last;
+            let cancels = sum.is_finite()
+                && sum != 0.0
+                && lhs.is_sign_negative() != rhs.is_sign_negative()
+                && sum.abs() <= lhs.abs().max(rhs.abs()) * (2.0 * f64::EPSILON);
+            if *f == "SUM" && cancels && error.is_none() {
+                zeroed.set(zeroed.get() + 1);
+            }
             let want = match (error, *f) {
                 (Some(e), _) => Value::Error(e),
+                (_, "SUM") if cancels => Value::Number(0.0),
                 (_, "SUM") => Value::number(sum),
                 (_, "COUNT") => Value::number(count as f64),
                 (_, _) if count == 0 => Value::Error(CellError::Div0),
@@ -5216,6 +5270,8 @@ fn aggregates_over_ranges_match_a_plain_fold_bit_for_bit() {
         calc.cells_changed(&mut wb, &changed);
         check(&wb, &format!("edit round {round}"));
     }
+    // The data must reach the zeroing rule, or the fold above only checks plain sums.
+    assert!(zeroed.get() > 0, "no SUM in the data ends with a cancelling addition");
 }
 
 /// `rebuild` and `cells_changed` read formulas through `Formula::with_expr`, which borrows the
