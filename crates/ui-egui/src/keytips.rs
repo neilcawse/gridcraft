@@ -33,6 +33,9 @@ pub struct KeyTips {
     alt_held: bool,
     // Keep consuming a held mnemonic after its action closes keytips.
     held: Vec<Key>,
+    // Up or Down pressed this frame while a sequence was under way, for a menu that key tips
+    // opened to take (`take_menu_arrow`).
+    menu_arrow: Option<Key>,
 }
 
 impl KeyTips {
@@ -45,6 +48,13 @@ impl KeyTips {
         self.alt_armed = false;
         self.alt_held = false;
         self.held.clear();
+        self.menu_arrow = None;
+    }
+
+    /// Up or Down pressed this frame during a sequence: a menu that key tips opened (Alt, H, V)
+    /// takes it to move keyboard focus onto its items. Unclaimed, it is dropped next frame.
+    pub fn take_menu_arrow(&mut self) -> Option<Key> {
+        self.menu_arrow.take()
     }
 
     fn toggle(&mut self) {
@@ -52,12 +62,20 @@ impl KeyTips {
         self.alt_armed = false;
     }
 
-    /// Remove only handled events before any text editors or the grid see them.
-    pub fn process(&mut self, ctx: &Context, enabled: bool) -> Vec<Action> {
+    /// Remove only handled events before any text editors or the grid see them. `visible` filters
+    /// out complete routes for ribbon tabs that are not available in the current selection.
+    pub fn process(&mut self, ctx: &Context, enabled: bool, visible: impl Fn(&str) -> bool) -> Vec<Action> {
+        self.menu_arrow = None;
         if !enabled || !ctx.input(|i| i.focused) {
             self.clear();
             return Vec::new();
         }
+        if self.prefix().is_some_and(|p| !visible(p)) {
+            self.clear();
+        }
+        let lookup = |seq: &str| if visible(seq) { keytip_table::lookup(seq) } else { None };
+        let has_deeper =
+            |prefix: &str| keytip_table::SEQUENCES.iter().any(|(seq, _)| seq.len() > prefix.len() && seq.starts_with(prefix) && visible(seq));
         let mac = ctx.os() == OperatingSystem::Mac;
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let pairs = text_pairs(&events);
@@ -97,7 +115,7 @@ impl KeyTips {
                     let alt_letter =
                         self.alt_held && modifiers.alt && !modifiers.shift && !command_modifier(*modifiers) && key.name().len() == 1 && {
                             let next = format!("{}{}", self.prefix.as_deref().unwrap_or_default(), key.name());
-                            keytip_table::lookup(&next).is_some() || keytip_table::has_deeper(&next)
+                            lookup(&next).is_some() || has_deeper(&next)
                         };
                     if alt_letter && *pressed && self.prefix.is_none() {
                         self.prefix = Some(String::new());
@@ -121,21 +139,23 @@ impl KeyTips {
                         handled = true;
                         if *key == Key::Escape {
                             self.back();
+                        } else if matches!(key, Key::ArrowDown | Key::ArrowUp) {
+                            self.menu_arrow = Some(*key);
                         } else if key.name().len() == 1 {
                             let next = format!("{}{key_name}", self.prefix.as_deref().unwrap_or_default(), key_name = key.name());
-                            match keytip_table::lookup(&next) {
+                            match lookup(&next) {
                                 Some(keytip_table::Entry::Tab(tab)) => {
                                     // A tab with deeper sequences stays as an active level
                                     // (its group badges show); a terminal unit like "JI"
                                     // finishes and clears the prefix.
-                                    self.prefix = keytip_table::has_deeper(&next).then_some(next);
+                                    self.prefix = has_deeper(&next).then_some(next);
                                     actions.push(Action::Tab(tab));
                                 }
                                 Some(keytip_table::Entry::Continue) => self.prefix = Some(next),
                                 Some(keytip_table::Entry::Finish(action)) => self.finish(action, &mut actions),
                                 // No complete sequence, but deeper ones start here: wait for
                                 // more input (Excel's two-letter units like Draw's "JI").
-                                None if keytip_table::has_deeper(&next) => self.prefix = Some(next),
+                                None if has_deeper(&next) => self.prefix = Some(next),
                                 // Unknown letters are consumed while a prefix is active but
                                 // leave it unchanged, as Excel does.
                                 None => {}
@@ -234,7 +254,7 @@ mod tests {
             let events = vec![Event::Text(text.into()), key(letter, true, modifiers)];
             let mut remaining = Vec::new();
             let mut output = ctx.run_ui(egui::RawInput { events: events.clone(), ..Default::default() }, |ui| {
-                assert!(tips.process(ui.ctx(), true).is_empty());
+                assert!(tips.process(ui.ctx(), true, |_| true).is_empty());
                 remaining = ui.input(|i| i.events.clone());
             });
             output.textures_delta.clear();
@@ -251,7 +271,7 @@ mod tests {
         let events =
             vec![key(Key::AltLeft, true, Modifiers::ALT), key(Key::ShiftLeft, true, Modifiers::NONE), key(Key::AltLeft, false, Modifiers::NONE)];
         let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            assert!(tips.process(ui.ctx(), true).is_empty());
+            assert!(tips.process(ui.ctx(), true, |_| true).is_empty());
         });
         output.textures_delta.clear();
         assert_eq!(tips.prefix(), None);

@@ -1,6 +1,5 @@
 //! The PivotTable Fields task pane: shown on the right when the active cell is in a pivot
-//! report. Ticking a field adds it (text → Rows, numbers → Values); each area lists its fields
-//! with move/remove menus. Everything runs `pivot.*` commands.
+//! report. Fields can be dragged or placed using menus. Everything runs `pivot.*` commands.
 
 use egui::{Ui, vec2};
 use serde_json::{Value as Json, json};
@@ -8,6 +7,9 @@ use serde_json::{Value as Json, json};
 use crate::SheetApp;
 use crate::i18n;
 use crate::theme::{self, Tokens};
+
+mod field_layout;
+use field_layout::FieldLayout;
 
 /// Whether the active cell is inside a pivot report (so the pane should show).
 pub fn active_pivot(app: &SheetApp) -> Option<String> {
@@ -31,19 +33,29 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         app.grid.pivot_fields = Some((key, info));
     }
     let Some((_, info)) = app.grid.pivot_fields.clone() else { return };
+    let Some(pivot_id) = info["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else { return };
+    let Some(d) = app.session.active() else { return };
+    let layout = FieldLayout::new(&name, &info, egui::Id::unique(("pivot_fields_drag", d.uid, d.revision, d.wb.active_sheet(), pivot_id)));
     egui::Panel::right("pivot_pane").default_size(280.0).resizable(true).frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(10)).show(ui, |ui| {
         ui.label(egui::RichText::new(lang.tr("PivotTable Fields")).font(theme::ui_bold(15.0)));
         ui.label(egui::RichText::new(lang.tr("Choose fields to add to report:")).small().color(t.text_dim));
         ui.add_space(4.0);
-        let fields = info["fields"].as_array().cloned().unwrap_or_default();
         egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).id_salt("pv_fields").show(ui, |ui| {
-            for f in &fields {
-                let fname = f["name"].as_str().unwrap_or("").to_string();
-                let areas: Vec<String> =
-                    f["areas"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                let mut on = !areas.is_empty();
+            for f in layout.fields() {
+                let Some(fname) = f["name"].as_str() else { continue };
+                let mut on = f["areas"].as_array().is_some_and(|a| !a.is_empty());
                 let numeric = f["numeric"].as_bool().unwrap_or(false);
-                let r = ui.checkbox(&mut on, egui::RichText::new(&fname).font(theme::ui_font(13.0)));
+                let calculated = f["calculated"].as_bool() == Some(true);
+                let r = ui
+                    .horizontal(|ui| {
+                        if !calculated {
+                            field_filter_button(app, ui, pivot_id, fname, &info["filters"]);
+                        }
+                        layout.add_menu(app, ui, fname, calculated);
+                        ui.checkbox(&mut on, egui::RichText::new(fname).font(theme::ui_font(13.0)))
+                    })
+                    .inner;
+                layout.drag_list_field(ui, &r, fname, calculated);
                 if r.changed() {
                     let res = if on {
                         app.run("pivot.addField", json!({"pivot": name, "field": fname, "area": if numeric { "values" } else { "rows" }}))
@@ -54,125 +66,13 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         app.message = Some(("PivotTable".into(), crate::clean_error(&e)));
                     }
                 }
-                let samples: Vec<String> =
-                    f["samples"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let samples: Vec<&str> = f["samples"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
                 r.on_hover_text(samples.join(", "));
             }
         });
         ui.separator();
-        ui.label(egui::RichText::new(lang.tr("Use a field's menu to move it between areas:")).small().color(t.text_dim));
-        let area = |key: &str| -> Vec<String> {
-            info["pivot"][key]
-                .as_array()
-                .or(info[key].as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x["name"].as_str().or(x["field"].as_str()).or(x["sourceCol"].as_str()).or(x.as_str()).map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        // Σ Values (two or more value fields) sits in Rows or Columns; it moves only between them.
-        const VALUES_FIELD: &str = "Σ Values";
-        let values_key = if info["valuesOnRows"].as_bool().unwrap_or(false) { "rows" } else { "columns" };
-        let values_at = info["valuesPosition"].as_u64().map(|p| p as usize);
-        let area_with_values = |key: &str| -> Vec<String> {
-            let mut v = area(key);
-            if key == values_key && area("values").len() > 1 {
-                let at = values_at.unwrap_or(v.len()).min(v.len());
-                v.insert(at, VALUES_FIELD.to_string());
-            }
-            v
-        };
-        ui.columns(2, |cols| {
-            for (i, (key, label)) in [("filters", "Filters"), ("columns", "Columns"), ("rows", "Rows"), ("values", "Values")].iter().enumerate() {
-                let ui = &mut cols[i % 2];
-                ui.label(egui::RichText::new(lang.tr(label)).strong());
-                egui::Frame::NONE.fill(t.window).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
-                    ui.set_min_size(vec2(ui.available_width(), 60.0));
-                    for f in area_with_values(key) {
-                        let is_values = f == VALUES_FIELD;
-                        let b = ui.add(
-                            egui::Button::new(egui::RichText::new(format!("{f} ▾")).font(theme::ui_font(12.0)))
-                                .fill(t.ribbon)
-                                .min_size(vec2(ui.available_width(), 20.0)),
-                        );
-                        egui::Popup::menu(&b).show(|ui| {
-                            for (to, l) in [
-                                ("rows", "Move to Row Labels"),
-                                ("columns", "Move to Column Labels"),
-                                ("filters", "Move to Report Filter"),
-                                ("values", "Move to Values"),
-                            ] {
-                                if to != *key && (!is_values || matches!(to, "rows" | "columns")) && ui.button(lang.tr(l)).clicked() {
-                                    app.run_or_alert("pivot.moveField", json!({"pivot": name, "field": f, "from": key, "to": to}));
-                                }
-                            }
-                            if is_values {
-                                return;
-                            }
-                            if *key == "values" {
-                                ui.separator();
-                                // A calculated field is evaluated on the summed fields, so it has no Distinct Count.
-                                let calculated = info["values"]
-                                    .as_array()
-                                    .and_then(|vs| vs.iter().find(|x| x["name"].as_str() == Some(f.as_str())))
-                                    .and_then(|x| x["field"].as_str())
-                                    .is_some_and(|src| {
-                                        fields.iter().any(|c| c["calculated"].as_bool() == Some(true) && c["name"].as_str() == Some(src))
-                                    });
-                                for (func, l) in [
-                                    ("sum", "Summarize by Sum"),
-                                    ("count", "Summarize by Count"),
-                                    ("distinctCount", "Summarize by Distinct Count"),
-                                    ("average", "Summarize by Average"),
-                                    ("max", "Summarize by Max"),
-                                    ("min", "Summarize by Min"),
-                                ] {
-                                    if calculated && func == "distinctCount" {
-                                        continue;
-                                    }
-                                    if ui.button(lang.tr(l)).clicked() {
-                                        app.run_or_alert("pivot.valueSettings", json!({"pivot": name, "field": f, "func": func}));
-                                    }
-                                }
-                                for (sa, l) in [
-                                    ("normal", "Show as No Calculation"),
-                                    ("percentOfGrandTotal", "Show as % of Grand Total"),
-                                    ("runningTotal", "Show as Running Total"),
-                                    ("rank", "Show as Rank"),
-                                ] {
-                                    if ui.button(lang.tr(l)).clicked() {
-                                        app.run_or_alert("pivot.valueSettings", json!({"pivot": name, "field": f, "showAs": sa}));
-                                    }
-                                }
-                            } else {
-                                ui.separator();
-                                for (o, l) in [("asc", "Sort A to Z"), ("desc", "Sort Z to A")] {
-                                    if ui.button(lang.tr(l)).clicked() {
-                                        app.run_or_alert("pivot.sort", json!({"pivot": name, "field": f, "order": o}));
-                                    }
-                                }
-                                for (g, l) in [
-                                    ("years", "Group by Years"),
-                                    ("quarters", "Group by Quarters"),
-                                    ("months", "Group by Months"),
-                                    ("none", "Ungroup"),
-                                ] {
-                                    if ui.button(lang.tr(l)).clicked() {
-                                        app.run_or_alert("pivot.group", json!({"pivot": name, "field": f, "by": g}));
-                                    }
-                                }
-                            }
-                            ui.separator();
-                            if ui.button(lang.tr("Remove Field")).clicked() {
-                                app.run_or_alert("pivot.removeField", json!({"pivot": name, "field": f, "area": key}));
-                            }
-                        });
-                    }
-                });
-            }
-        });
+        ui.label(egui::RichText::new(lang.tr("Drag fields or use their menus to arrange the report:")).small().color(t.text_dim));
+        layout.show_wells(app, ui);
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button(lang.tr("Refresh")).clicked() {
@@ -193,6 +93,20 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 .response
                 .accessible_name(lang.tr("Report Layout"));
         });
-        let _: Option<Json> = None;
     });
+}
+
+fn field_filter_button(app: &mut SheetApp, ui: &mut Ui, pivot: u32, field: &str, filters: &Json) {
+    let lang = i18n::current(ui.ctx());
+    let active = filters.as_array().is_some_and(|filters| {
+        filters.iter().any(|f| f["field"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(field)) && f["selected"].is_array())
+    });
+    let label = format!("{}: {field}", lang.tr(if active { "Filtered" } else { "Filter" }));
+    let button = ui.add_sized(vec2(20.0, 20.0), egui::Button::new(()).selected(active));
+    let icon = if active { crate::icons::Icon::Filter } else { crate::icons::Icon::Chevron };
+    crate::icons::paint(ui.painter(), button.rect.shrink(3.0), icon, ui.visuals().text_color());
+    let button = button.on_hover_text(&label).accessible_name(label);
+    if button.clicked() {
+        crate::pivot_filter::open(app, pivot, vec![field.to_owned()], button.rect);
+    }
 }

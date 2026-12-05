@@ -511,14 +511,13 @@ fn read_dxf<'a>(x: &'a El, palette: &[u32], fmts: &HashMap<u32, NumFmt>, inline_
     if let Some(n) = x.child("numFmt") {
         let id = n.attr_u32("numFmtId");
         let code = n.attr("formatCode");
-        // A differential format carries its code inline, even beside an id. Keep a stated
-        // custom code (some producers use 14 for percentages) rather than treating the id
-        // alone as proof. An id-only reference, or the canonical built-in code, keeps identity.
-        let builtin = id.and_then(NumFmt::from_builtin_id).filter(|fmt| code.is_none_or(|c| c == fmt.as_str()));
-        if let Some(builtin) = builtin {
-            s.num_fmt = builtin;
-        } else if let Some(code) = code {
-            s.num_fmt = inline_fmts.entry(code).or_insert_with(|| NumFmt::new(&decode_xstring(code))).clone();
+        // An inline code is authoritative, even beside a built-in id. An id alone can
+        // refer to a custom code in the style table; otherwise it retains built-in identity.
+        if let Some(code) = code {
+            s.num_fmt = id
+                .and_then(NumFmt::from_builtin_id)
+                .filter(|fmt| code == fmt.as_str())
+                .unwrap_or_else(|| inline_fmts.entry(code).or_insert_with(|| NumFmt::new(&decode_xstring(code))).clone());
         } else if let Some(id) = id {
             s.num_fmt = num_fmt_code(id, fmts);
         }

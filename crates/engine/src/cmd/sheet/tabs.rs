@@ -133,14 +133,6 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     ch.pivot = Some(crate::pivot::chart_link(&name, &pivot));
                 }
             }
-            // So does a slicer.
-            for sl in sh.slicers.iter_mut() {
-                if let gridcraft_model::SlicerSource::Pivot { pivots, .. } = &mut sl.source {
-                    for p in pivots.iter_mut().filter(|p| p.sheet.eq_ignore_ascii_case(&old)) {
-                        p.sheet = name.clone();
-                    }
-                }
-            }
             // A PivotTable's source names the sheet (`Data!$A$1:$C$9`, `Data!rData`): it follows,
             // still bound to what it was.
             for pt in sh.pivots.iter_mut() {
@@ -159,6 +151,11 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             if gridcraft_formula::parse_name(&n.formula).is_ok() {
                 // The same cells, under the sheet's new name.
                 cx.moved_names.push(n.name.to_lowercase());
+            }
+        }
+        for sh in &mut cx.wb.sheets {
+            if sh.slicers.iter().any(|sl| crate::cmd::slicer::follows_report_sheet(sl, &old)) {
+                crate::cmd::slicer::rename_report_sheet(&mut Arc::make_mut(sh).slicers, &old, &name);
             }
         }
         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name))?;
@@ -212,6 +209,7 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             // A copied sheet's charts plot the copy's own data, as Excel's do (its formulas keep
             // what they name).
             let copy_name = sh.name.clone();
+            crate::cmd::slicer::rename_report_sheet(&mut sh.slicers, &base, &copy_name);
             retarget_copied_charts(&mut sh, &base, &copy_name);
             // The tables come along under names of their own (table names are unique).
             let renames = copied_table_names(&cx.wb, &sh.tables);

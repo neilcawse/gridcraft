@@ -4,8 +4,55 @@ use super::rels::{lost_relationships, relationship_tree};
 use super::{
     BTreeMap, BTreeSet, Category, Cell, CellError, CellRef, Diffs, HashMap, Options, RoundTrip, Sheet, Value, Workbook, number_text, quote_sheet,
 };
-use gridcraft_engine::model::Formula;
+use gridcraft_engine::{formula::Expr, model::Formula};
 use std::sync::Arc;
+
+const MAX_CACHED_PAIRS: usize = 65_536;
+
+#[derive(Default)]
+struct FormulaPairs {
+    equivalent_bases: HashMap<(usize, usize), bool>,
+    left: String,
+    right: String,
+}
+
+impl FormulaPairs {
+    fn same_text(&mut self, a: &Formula, b: &Formula) -> bool {
+        use gridcraft_engine::formula::printer::write_shifted_into;
+
+        if !a.is_shared() || !b.is_shared() {
+            return a.text() == b.text();
+        }
+        let (Some((ba, dra, dca)), Some((bb, drb, dcb))) = (a.expr_shifted(), b.expr_shifted()) else {
+            return a.text() == b.text();
+        };
+        // Identical templates produce identical text under the same actual shift. Render all
+        // other pairs: an equal relative delta alone does not preserve text near a grid edge.
+        if (dra, dca) == (drb, dcb) && self.same_base(ba, bb) {
+            return true;
+        }
+        self.left.clear();
+        self.right.clear();
+        write_shifted_into(&mut self.left, ba, i64::from(dra), i64::from(dca));
+        write_shifted_into(&mut self.right, bb, i64::from(drb), i64::from(dcb));
+        self.left == self.right
+    }
+
+    fn same_base(&mut self, a: &Arc<Expr>, b: &Arc<Expr>) -> bool {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        let key = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+        if let Some(&same) = self.equivalent_bases.get(&key) {
+            return same;
+        }
+        let same = a == b;
+        if self.equivalent_bases.len() < MAX_CACHED_PAIRS {
+            self.equivalent_bases.insert(key, same);
+        }
+        same
+    }
+}
 
 // ---------------------------------------------------------------- round trip
 
@@ -410,7 +457,8 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
     for (sa, partner) in a.sheets.into_iter().zip(pairs) {
         let Some(j) = partner else { continue };
         let Some(sb_arc) = sheets_b.get_mut(j).and_then(Option::take) else { continue };
-        let mut pair_cache = HashMap::new();
+        // Sheet pairs are freed after comparison; cached template addresses cannot outlive them.
+        let mut pair_cache = FormulaPairs::default();
         let sb = std::sync::Arc::unwrap_or_clone(sb_arc);
         let headers = table_headers(&sb);
         let name = quote_sheet(&sa.raw_name);
@@ -423,19 +471,7 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
             let fb = cb.and_then(|x| x.formula.as_ref());
             if fa.is_some() || fb.is_some() {
                 let same = match (fa, fb) {
-                    (Some(a_f), Some(b_f)) if a_f.array == b_f.array => {
-                        // An out-of-grid shift may change the printed expression. Only
-                        // identical templates with identical shifts can skip formatting.
-                        let same_template = if a_f.is_shared()
-                            && b_f.is_shared()
-                            && let (Some((ba, dra, dca)), Some((bb, drb, dcb))) = (a_f.expr_shifted(), b_f.expr_shifted())
-                        {
-                            (dra, dca) == (drb, dcb) && *pair_cache.entry((Arc::as_ptr(ba), Arc::as_ptr(bb))).or_insert_with(|| ba == bb)
-                        } else {
-                            false
-                        };
-                        same_template || a_f.text() == b_f.text()
-                    }
+                    (Some(a_f), Some(b_f)) if a_f.array == b_f.array => pair_cache.same_text(a_f, b_f),
                     _ => false,
                 };
                 let same = same || {

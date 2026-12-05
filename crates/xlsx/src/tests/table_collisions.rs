@@ -226,7 +226,15 @@ fn table(name: &str, col: u32) -> Table {
         totals_row: false,
         columns: ["Label", "Value"]
             .into_iter()
-            .map(|name| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None })
+            .map(|name| TableColumn {
+                name: name.into(),
+                totals: TotalsFn::None,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            })
             .collect(),
         style: String::new(),
         banded_rows: false,
@@ -238,6 +246,7 @@ fn table(name: &str, col: u32) -> Table {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     }
 }
 

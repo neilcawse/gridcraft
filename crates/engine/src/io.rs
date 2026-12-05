@@ -134,7 +134,7 @@ fn open_with_source(name: &str, bytes: &[u8], password: Option<&str>, csv_as_tex
 /// a saved automatic height cannot shrink. Manual heights are left alone in both cases.
 /// Floating objects are then placed over the fitted rows: the reader placed them over the
 /// heights the file saved.
-fn fit_imported_rows(wb: &mut Workbook) {
+pub(crate) fn fit_imported_rows(wb: &mut Workbook) {
     // Fast path: without rich text or a style with a large font or wrapping, fitting a Legacy
     // sheet is a no-op. Mac-geometry sheets still fit: row styles, saved heights and thick edges
     // affect their automatic heights.
@@ -162,12 +162,8 @@ fn fit_imported_rows(wb: &mut Workbook) {
         let mut sweep = crate::cmd::MergeSweep::new(left);
         let mut cf = crate::cf::CfCache::new();
         for row in rows {
-            if mac {
-                crate::cmd::fit_row_height_with_cf(wb, si, row, &mut sweep, &mut cf);
-                continue;
-            }
-            let before = wb.sheet(si).and_then(|sh| sh.rows.get(&row)).map(|i| (i.size, i.saved_size));
-            crate::cmd::fit_row_height_with_cf(wb, si, row, &mut sweep, &mut cf);
+            let before = if mac { None } else { wb.sheet(si).and_then(|sh| sh.rows.get(&row)).map(|i| (i.size, i.saved_size)) };
+            crate::cmd::fit_row_height(wb, si, row, &mut sweep, &mut cf);
             let Some((before, saved)) = before else { continue };
             let after = wb.sheet(si).and_then(|sh| sh.rows.get(&row)).and_then(|i| i.size);
             let keep_before = before.is_some_and(|b| after.is_none_or(|a| b > a + 0.5));
@@ -325,14 +321,55 @@ pub fn enforce_python_limits(wb: &mut Workbook) -> Vec<String> {
 /// A Python result a file may hold: a scalar, or an array whose size matches its data and has at
 /// most [`gridcraft_model::python::MAX_RESULT_CELLS`] cells.
 fn sane_python_output(v: &gridcraft_core::Value) -> bool {
-    match v {
-        gridcraft_core::Value::Array(a) => {
-            a.rows >= 1
-                && a.cols >= 1
-                && a.rows.checked_mul(a.cols).is_some_and(|n| n == a.data.len() && n <= gridcraft_model::python::MAX_RESULT_CELLS)
+    v.is_well_formed()
+        && match v {
+            gridcraft_core::Value::Array(a) => a.data.len() <= gridcraft_model::python::MAX_RESULT_CELLS,
+            _ => true,
         }
-        _ => true,
+}
+
+/// A JSON workbook keeps cell values as written, and an array in one may not hold the
+/// `rows × cols` values that indexing assumes (#2160). Like Excel repairing a damaged file, the
+/// open goes on: such a value is dropped, so the cell is empty until its formula, if it has one,
+/// calculates again (opening recalculates). Python results are checked by
+/// [`enforce_python_limits`]. Runs before anything reads the cells. Returns the warnings.
+fn drop_damaged_values(wb: &mut Workbook) -> Vec<String> {
+    let mut damaged = Vec::new();
+    let mut with_formula = 0usize;
+    for si in 0..wb.sheets.len() {
+        let Some(sh) = wb.sheets.get(si) else { continue };
+        let cells: Vec<CellRef> = sh.cells.iter().filter(|(_, cell)| !cell.value.is_well_formed()).map(|(c, _)| c).collect();
+        if cells.is_empty() {
+            continue;
+        }
+        let name = sh.name.clone();
+        let Some(sh) = wb.sheet_mut(si) else { continue };
+        for c in cells {
+            if let Some(cell) = sh.cells.get_mut(c) {
+                cell.value = gridcraft_core::Value::Empty;
+                if cell.formula.is_some() {
+                    with_formula += 1;
+                }
+            }
+            damaged.push(format!("{name}!{}", c.a1()));
+        }
     }
+    let Some(first) = damaged.first() else { return vec![] };
+    let more = if damaged.len() > 1 { format!(" (and {} more)", damaged.len() - 1) } else { String::new() };
+    // Only a cell with a formula gets its value back; a constant's value is gone.
+    let tail = match with_formula {
+        0 => "",
+        n if n == damaged.len() => "; a formula there calculates it again",
+        _ => "; the cells with a formula calculate theirs again",
+    };
+    vec![format!("The value saved in {first}{more} was damaged, so it was dropped{tail}.")]
+}
+
+/// Resolves the number format used for OOXML PivotTable item labels when reading `.xlsx` files.
+/// Uses [`crate::display::parsed`] so overlong format codes fall back to `"General"` in O(1)
+/// without copying or caching them.
+pub(crate) fn pivot_item_number_format(code: &str) -> gridcraft_numfmt::NumberFormat {
+    crate::display::parsed(code)
 }
 
 /// Parses bytes that aren't encrypted, as they are.
@@ -384,13 +421,17 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
     // Text named `.xlsx` is read as text.
     if sniffed == gridcraft_xlsx::Format::Xlsx || (kind == Some(FileKind::Xlsx) && sniffed != gridcraft_xlsx::Format::Csv) {
         // Google Sheets' export wrapper is read as the formula inside when GridCraft calculates it (#2871).
-        let (wb, report) = gridcraft_xlsx::read_xlsx_with(bytes, (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool))
-            .map_err(|e| {
-                EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
-                    (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) => part_too_large_message(name, &part, size),
-                    _ => format!("We can't open '{name}': {e}"),
-                })
-            })?;
+        let opts = gridcraft_xlsx::ReadOptions {
+            functions: XLSX_FUNCTIONS,
+            known_function: Some(&gridcraft_calc::is_known_function),
+            format_value: Some(|v, code, sys| gridcraft_numfmt::format_value(v, &pivot_item_number_format(code), sys).text),
+        };
+        let (wb, report) = gridcraft_xlsx::read_xlsx_with(bytes, opts).map_err(|e| {
+            EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
+                (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) => part_too_large_message(name, &part, size),
+                _ => format!("We can't open '{name}': {e}"),
+            })
+        })?;
         return Ok((wb, report.warnings));
     }
     if let Some(read) = read_html_table(name, kind, bytes, csv_as_text) {
@@ -416,6 +457,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
             if dropped > 0 {
                 warnings.push(format!("{name}: {dropped} cells outside the 1,048,576 × 16,384 grid were dropped"));
             }
+            warnings.extend(drop_damaged_values(&mut wb));
             Ok((wb, warnings))
         }
         Some(FileKind::Sylk) => {
@@ -1314,3 +1356,9 @@ pub fn image_size(data: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests;
+
+/// The separator delimited text uses: comma, semicolon or tab, picked as the CSV reader picks it
+/// when none is given (consistent field counts over its first records; comma when none fits).
+pub fn guess_separator(text: &str) -> char {
+    char::from(craft_csv::sniff_delimiter(text, '"'))
+}

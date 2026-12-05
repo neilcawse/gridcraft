@@ -476,6 +476,11 @@ fn xsearch(x: &Value, arr: &Array, hay: &[Value], match_mode: i64, search_mode: 
         if match_mode >= 2 {
             return Err(CellError::Value);
         }
+        // A blank needle only matches a blank entry; approximate binary probes must not fall through
+        // to a numeric value (#4044).
+        if matches!(x, Value::Empty) {
+            return Ok(bsearch_x(x, hay, search_mode == -2, Ordering::Equal));
+        }
         let want = match match_mode {
             0 => Ordering::Equal,
             -1 => Ordering::Less,
@@ -824,6 +829,7 @@ pub(crate) fn specs() -> Vec<FnSpec> {
 mod tests {
     use gridcraft_core::{CellError, Value};
 
+    use crate::Arg;
     use crate::util::testutil::*;
 
     fn table() -> Value {
@@ -1158,6 +1164,50 @@ mod tests {
         close(ev("XMATCH", vec![t("a?c"), av(arr(vec![vec![tv("xyz"), tv("abc")]])), n(2.0)]), 2.0);
         let r = ev("XMATCH", vec![av(row(&[30.0, 10.0])), rf(v)]);
         assert_eq!(rows_of(&r), vec![vec![nv(3.0), nv(1.0)]]);
+    }
+
+    /// A reference to a blank cell is a blank lookup value, not numeric zero, for XMATCH and
+    /// XLOOKUP: it finds a blank entry and misses numbers. MATCH keeps Excel's zero coercion (#4044).
+    #[test]
+    fn xmatch_and_xlookup_treat_a_blank_reference_as_blank() {
+        let numbers = || av(row(&[0.0, 1.0, 3.0]));
+        let blank = || Arg::reference(Value::Empty);
+        is_err(ev("XMATCH", vec![blank(), numbers()]), CellError::NA);
+        close(ev("XMATCH", vec![blank(), rf(arr(vec![vec![Value::Empty], vec![nv(2.0)]]))]), 1.0);
+        let keys = || rf(col(&[0.0, 1.0, 3.0]));
+        let values = || av(col(&[10.0, 20.0, 30.0]));
+        close(ev("XLOOKUP", vec![blank(), keys(), values(), n(999.0), n(0.0)]), 999.0);
+        // Binary exact search (search mode 2 ascending, -2 descending) does not coerce the blank
+        // needle to zero either: {0} has no blank entry, {0;blank} has one last.
+        let zero = || rf(col(&[0.0]));
+        let zero_then_blank = || rf(arr(vec![vec![nv(0.0)], vec![Value::Empty]]));
+        let just_blank = || rf(arr(vec![vec![Value::Empty]]));
+        for mode in [2.0, -2.0] {
+            is_err(ev("XMATCH", vec![blank(), zero(), n(0.0), n(mode)]), CellError::NA);
+            close(ev("XMATCH", vec![blank(), zero_then_blank(), n(0.0), n(mode)]), 2.0);
+            close(ev("XMATCH", vec![blank(), just_blank(), n(0.0), n(mode)]), 1.0);
+            close(ev("XLOOKUP", vec![blank(), zero(), av(col(&[10.0])), n(999.0), n(0.0), n(mode)]), 999.0);
+            close(ev("XLOOKUP", vec![blank(), just_blank(), av(col(&[10.0])), n(999.0), n(0.0), n(mode)]), 10.0);
+            // The approximate binary modes (-1 next smaller, 1 next larger) still take a present
+            // exact blank before their fallback, in both search directions.
+            for mm in [-1.0, 1.0] {
+                close(ev("XMATCH", vec![blank(), just_blank(), n(mm), n(mode)]), 1.0);
+                close(ev("XMATCH", vec![blank(), zero_then_blank(), n(mm), n(mode)]), 2.0);
+                close(ev("XLOOKUP", vec![blank(), just_blank(), av(col(&[10.0])), n(999.0), n(mm), n(mode)]), 10.0);
+                close(ev("XLOOKUP", vec![blank(), zero_then_blank(), av(col(&[10.0, 20.0])), n(999.0), n(mm), n(mode)]), 20.0);
+                // Without a blank entry the approximate probes must not read the blank as zero.
+                is_err(ev("XMATCH", vec![blank(), zero(), n(mm), n(mode)]), CellError::NA);
+                close(ev("XLOOKUP", vec![blank(), zero(), av(col(&[10.0])), n(999.0), n(mm), n(mode)]), 999.0);
+            }
+        }
+        // Controls: numeric zero is still a key, and an omitted/written blank also looks for a
+        // blank entry (Excel's cached results: XLOOKUP(,L:L,M:M,,1,2)).
+        close(ev("XMATCH", vec![n(0.0), numbers()]), 1.0);
+        close(ev("XLOOKUP", vec![n(0.0), keys(), values(), n(999.0), n(0.0)]), 10.0);
+        is_err(ev("XMATCH", vec![n(0.0), just_blank(), n(0.0), n(2.0)]), CellError::NA);
+        is_err(ev("XMATCH", vec![empty(), zero(), n(0.0), n(2.0)]), CellError::NA);
+        close(ev("MATCH", vec![blank(), numbers(), n(0.0)]), 1.0);
+        is_err(ev("XMATCH", vec![empty(), numbers()]), CellError::NA);
     }
 
     /// Lookups compare numbers exactly, unlike `=` (15 significant digits). Observed in Excel 365.

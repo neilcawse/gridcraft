@@ -21,7 +21,7 @@ fn visit_matches(pairs: &[CriteriaPair<'_>], rows: usize, cols: usize, mut visit
         rows = rows.min(range.rows);
         cols = cols.min(range.cols);
         let indexed = if let Some(pat) = criterion.exact_text() {
-            range.text_positions(pat)
+            range.criteria_text_positions(pat)
         } else if let Some(n) = criterion.exact_number() {
             range.criteria_number_positions(n)
         } else {
@@ -149,7 +149,7 @@ pub(super) fn countif(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     let range = as_array(&range_arg.value);
     let c = Criterion::parse_arg(&crate::util::arg(a, 1)?.value.scalar())?;
     if let Some(pat) = c.exact_text()
-        && let Some(pos) = range.text_positions(pat)
+        && let Some(pos) = range.criteria_text_positions(pat)
     {
         return num_val(pos.len() as f64);
     }
@@ -177,7 +177,7 @@ fn if_numbers(a: &[Arg]) -> R<Vec<f64>> {
     let mut out = Vec::new();
     let indexed_positions = if range.cols != 0 {
         if let Some(pat) = c.exact_text() {
-            range.text_positions(pat)
+            range.criteria_text_positions(pat)
         } else if let Some(n) = c.exact_number() {
             range.criteria_number_positions(n)
         } else {

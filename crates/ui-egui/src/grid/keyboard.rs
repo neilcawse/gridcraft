@@ -3,6 +3,8 @@ use super::interact::object_key;
 use super::menus::is_checkbox;
 use super::selection::add_mode_move;
 use super::{CellRef, Drag, SelectionMode, Sheet, SheetApp, json};
+use gridcraft_engine::cmd::edit::pivot_edit_message;
+use gridcraft_engine::core::RangeRef;
 
 /// Whether something other than the grid owns the keyboard this frame: an editor, a dialog, a
 /// message, a menu or another focused widget. Kept out of [`keyboard`] to hold its complexity
@@ -23,6 +25,7 @@ fn keyboard_elsewhere(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response
         || other_focus
         || app.message.is_some()
         || app.grid.filter_menu.is_some()
+        || app.grid.pivot_filter.is_some()
         || app.grid.fill_menu.is_some()
         || matches!(app.grid.drag, Drag::Fill { menu: true, .. })
         || app.macros.question.is_some()
@@ -54,7 +57,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     for ev in events {
         // IME events are handled outside the match to keep this loop's complexity down. Any
         // non-commit IME event (preedit, delete-surrounding) falls through to `_ => {}` below.
-        if handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
+        if app.message.is_some() || handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
             return;
         }
         match ev {
@@ -136,13 +139,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
                     Key::Delete if app.delete_selected_object() => {}
                     Key::Delete => app.run_or_alert("edit.clearContents", json!({})),
                     Key::Backspace if app.delete_selected_object() => {}
-                    Key::Backspace => {
-                        // Excel for Mac: Delete clears the cell and starts editing it.
-                        app.run_or_alert("edit.clearContents", json!({}));
-                        if app.session.active().is_some_and(|d| d.selection.is_single_cell()) {
-                            app.begin_edit(Some(String::new()), false);
-                        }
-                    }
+                    Key::Backspace => clear_and_edit(app),
                     Key::Escape if app.selected_object.is_some() => app.selected_object = None,
                     Key::Escape => cancel_pending_and_selection_mode(app),
                     Key::Space if !cmd && !shift && is_checkbox(sh, app) => app.run_or_alert("cell.toggleCheckbox", json!({})),
@@ -180,6 +177,15 @@ fn paste_on_enter(app: &mut SheetApp, ctx: &egui::Context, m: egui::Modifiers, k
         }
     }
     app.grid.ensure_visible = true;
+}
+
+/// Excel for Mac: Delete clears the cell and starts editing it, but not if clearing was refused.
+fn clear_and_edit(app: &mut SheetApp) {
+    match app.run("edit.clearContents", json!({})) {
+        Ok(_) if app.session.active().is_some_and(|d| d.selection.is_single_cell()) => app.begin_edit(Some(String::new()), false),
+        Ok(_) => {}
+        Err(e) => app.alert(e),
+    }
 }
 
 /// Open the in-cell editor with typed or committed text and put the caret after it.
@@ -223,11 +229,10 @@ fn request_grid_ime(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response, 
     let Some(d) = app.session.active() else { return };
     let active = d.selection.active;
     let merged = sh.merge_at(active);
-    // `begin_edit` refuses a locked cell on a protected sheet. Publishing an IME request for
-    // one would let the user compose text that is then discarded, so skip it up front, using
-    // the same merged-cell anchor and protection check as `SheetApp::begin_edit`.
+    // Don't offer composition for cells that `begin_edit` would refuse. Check the same
+    // merged-cell anchor and prevent users from composing text that would be discarded.
     let anchor = merged.map(|m| m.start).unwrap_or(active);
-    if app.session.locked_cell_message(d.wb.active_sheet(), anchor).is_some() {
+    if pivot_edit_message(sh, RangeRef::cell(anchor)).is_some() || app.session.locked_cell_message(d.wb.active_sheet(), anchor).is_some() {
         return;
     }
     // `cell_rect`/`range_rect` are logical coordinates, but `IMEOutput` needs screen ones.
@@ -362,5 +367,92 @@ fn cancel_pending(app: &mut SheetApp) {
     if app.grid.quick_analysis.open.take().is_none() {
         app.session.clipboard = None;
         app.session.format_painter = None;
+    }
+}
+
+#[cfg(test)]
+mod pivot_keyboard_tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton};
+    use egui_kittest::kittest::Queryable as _;
+    use gridcraft_engine::Session;
+    use gridcraft_engine::core::Value;
+
+    fn click_cell(h: &mut egui_kittest::Harness<'static, SheetApp>, at: &str) {
+        let app = h.state();
+        let sh = app.session.active().unwrap().wb.active().unwrap();
+        let geo = Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
+        let pos = geo.cell_rect(sh, CellRef::parse(at).unwrap()).center();
+        h.input_mut().events.extend([
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn pivot_keyboard_refusals_show_the_alert_and_allow_a_pending_cut_to_be_retried() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 4], ["West", 3]]})).unwrap();
+        s.execute("insert.pivotTable", json!({"source": "A1:B3", "destination": "E4", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+        s.execute("cell.set", json!({"cell": "D5", "input": "keep"})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(
+                |ui, app: &mut SheetApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                SheetApp::new(s, Default::default()),
+            );
+        h.run_steps(4);
+        let value = |app: &SheetApp, at: &str| app.session.active().unwrap().wb.active().unwrap().value(CellRef::parse(at).unwrap());
+        let undo = h.state().session.active().unwrap().undo.len();
+
+        for range in ["F5", "E5", "D5:E5", "D5"] {
+            // Click the grid to regain focus after each modal. Focus Paste on a different cell
+            // from the preceding Delete click so the pair is not interpreted as a double-click.
+            let focus_at = match range {
+                "D5:E5" => "D5",
+                "D5" => "C5",
+                at => at,
+            };
+            click_cell(&mut h, focus_at);
+            h.state_mut().run("selection.set", json!({"range": range})).unwrap();
+            match range {
+                "F5" => h.input_mut().events.push(Event::Text("9".into())),
+                "E5" => h.key_press(Key::Backspace),
+                "D5:E5" => h.key_press(Key::Delete),
+                _ => h.input_mut().events.push(Event::Paste("outside\tinside".into())),
+            }
+            h.run_steps(2);
+            let (_, message) = h.state().message.as_ref().unwrap_or_else(|| panic!("the grid shows a refusal for {range}"));
+            assert!(message.contains("affect a PivotTable"));
+            h.get_by_label(message);
+            assert!(h.state().editor.is_none());
+            assert_eq!(value(h.state(), "D5"), Value::text("keep"));
+            assert_eq!(value(h.state(), "F5"), Value::number(4.0));
+            assert_eq!(h.state().session.active().unwrap().undo.len(), undo);
+            h.key_press(Key::Escape);
+            h.run_steps(2);
+            assert!(h.state().message.is_none(), "Escape dismisses the alert");
+        }
+
+        h.state_mut().run("edit.cut", json!({"range": "D5"})).unwrap();
+        click_cell(&mut h, "F5");
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        let (_, message) = h.state().message.as_ref().expect("the Enter that pasted does not dismiss its own alert");
+        h.get_by_label(message);
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        click_cell(&mut h, "G5");
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        assert_eq!(value(h.state(), "D5"), Value::Empty);
+        assert_eq!(value(h.state(), "G5"), Value::text("keep"));
     }
 }

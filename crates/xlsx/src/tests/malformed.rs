@@ -534,8 +534,8 @@ fn conditional_format_range_copies_are_bounded() {
     let body = format!(r#"<sheetData/><conditionalFormatting sqref="{sq}">{rules}</conditionalFormatting>"#);
     let (wb, rep) = read_xlsx(&minimal(&body, &[], "", "")).unwrap();
     let cfs = &wb.sheets[0].cond_formats;
-    // 10 rules of 10,000 distinct one-cell ranges reach the 100,000 kept-range-entry cap.
-    assert_eq!(cfs.len(), 10);
+    // 400 rules of 10,000 distinct one-cell ranges reach the 4,000,000 kept-range-entry cap.
+    assert_eq!(cfs.len(), 400);
     assert!(cfs.iter().all(|c| c.ranges.len() == 10_000));
     assert!(rep.warnings.iter().any(|w| w.contains("kept range entries")), "{:?}", rep.warnings);
 }
@@ -551,7 +551,7 @@ fn conditional_format_cap_holds_across_blocks() {
     let body = format!("<sheetData/>{}{}", block(&sq, 400), block("E1", 1));
     let (wb, rep) = read_xlsx(&minimal(&body, &[], "", "")).unwrap();
     let cfs = &wb.sheets[0].cond_formats;
-    assert_eq!(cfs.len(), 10, "100,000 range entries fill the cap; the extra block would exceed it");
+    assert_eq!(cfs.len(), 400, "4,000,000 range entries fill the cap; the extra block would exceed it");
     assert!(rep.warnings.iter().any(|w| w.contains("kept range entries")), "{:?}", rep.warnings);
 }
 

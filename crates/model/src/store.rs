@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use gridcraft_core::{CellRef, MAX_COLS, RangeRef};
@@ -16,10 +16,11 @@ use crate::cell::Cell;
 const BAND: u32 = 64;
 const COL_BITS: u32 = 14;
 const COL_MASK: u32 = (1 << COL_BITS) - 1;
-/// Random mid-band insert threshold above which a flat band promotes to a `BTreeMap` so worst-case
-/// random edits in very wide sheets stay O(log n). Sequential loads (XLSX import) always append
-/// in O(1) and remain flat at any width.
-const FLAT_MAX_RANDOM: usize = 4096;
+/// Non-tail mid-band insert or single-cell removal threshold at or above which a flat band
+/// promotes to a `BTreeMap` so reverse, interleaved, or scattered single-cell mutations stay
+/// O(n log n) instead of O(n²). Sequential appends (XLSX import) always push in O(1) and remain
+/// flat at any width.
+const FLAT_MAX_MUTATE: usize = 256;
 
 #[inline]
 fn pack_key(row: u32, col: u32) -> u32 {
@@ -36,6 +37,24 @@ fn unpack_col(k: u32) -> u32 {
     k & COL_MASK
 }
 
+#[inline]
+fn next_row_key(k: u32) -> u32 {
+    // This boundary is allowed to be one past the final packed key of a band.
+    (unpack_local_row(k) + 1) << COL_BITS
+}
+
+#[inline]
+fn flat_lower_bound(keys: &[u32], target: u32) -> usize {
+    if keys.first().is_some_and(|&k| k < target) { keys.partition_point(|&k| k < target) } else { 0 }
+}
+
+/// Contiguous span bounded by the inclusive packed keys `lo` and `hi`.
+fn flat_key_span(keys: &[u32], lo: u32, hi: u32) -> Range<usize> {
+    let start = flat_lower_bound(keys, lo);
+    let end = if keys.last().is_some_and(|&k| k > hi) { start + flat_lower_bound(&keys[start..], hi + 1) } else { keys.len() };
+    start..end
+}
+
 fn has_value(cell: &Cell) -> bool {
     cell.has_content()
 }
@@ -44,8 +63,8 @@ fn has_value(cell: &Cell) -> bool {
 ///
 /// Ordinary bands use a compact Structure-of-Arrays flat layout (`keys` + `cells`, 4 bytes per key,
 /// zero per-row heap allocations or B-tree slack). Bands that hold off-grid columns (`>= MAX_COLS`,
-/// before `rebuild`) or receive mid-band random inserts past [`FLAT_MAX_RANDOM`] cells promote to
-/// a nested `BTreeMap`.
+/// before `rebuild`) or receive non-tail mid-band inserts or single-cell removals at or above
+/// [`FLAT_MAX_MUTATE`] cells promote to a nested `BTreeMap`.
 #[derive(Clone, Debug)]
 enum Band {
     Flat { keys: Vec<u32>, cells: Vec<Cell> },
@@ -161,7 +180,7 @@ impl Band {
                         false
                     }
                     Err(i) => {
-                        if keys.len() >= FLAT_MAX_RANDOM {
+                        if keys.len() >= FLAT_MAX_MUTATE {
                             self.promote_to_tree(band_key);
                             if let Band::Tree(rows) = self { rows.entry(c.row).or_default().insert(c.col, cell).is_none() } else { false }
                         } else {
@@ -176,16 +195,20 @@ impl Band {
         }
     }
 
-    fn remove(&mut self, c: CellRef) -> Option<Cell> {
-        match self {
-            Band::Flat { keys, cells } => {
-                if c.col >= MAX_COLS {
-                    return None;
-                }
-                let i = keys.binary_search(&pack_key(c.row, c.col)).ok()?;
-                keys.remove(i);
-                Some(cells.remove(i))
+    fn remove(&mut self, band_key: u32, c: CellRef) -> Option<Cell> {
+        if let Band::Flat { keys, cells } = self {
+            if c.col >= MAX_COLS {
+                return None;
             }
+            let i = keys.binary_search(&pack_key(c.row, c.col)).ok()?;
+            if i + 1 < keys.len() && keys.len() >= FLAT_MAX_MUTATE {
+                self.promote_to_tree(band_key);
+            } else {
+                keys.remove(i);
+                return Some(cells.remove(i));
+            }
+        }
+        match self {
             Band::Tree(rows) => {
                 let row = rows.get_mut(&c.row)?;
                 let old = row.remove(&c.col);
@@ -194,6 +217,7 @@ impl Band {
                 }
                 old
             }
+            Band::Flat { .. } => None,
         }
     }
 
@@ -214,15 +238,20 @@ impl Band {
     fn col_bounds(&self) -> Option<(u32, u32)> {
         match self {
             Band::Flat { keys, .. } => {
-                if keys.is_empty() {
-                    return None;
-                }
-                let mut lo = u32::MAX;
-                let mut hi = 0u32;
-                for &k in keys {
-                    let c = unpack_col(k);
-                    lo = lo.min(c);
-                    hi = hi.max(c);
+                let mut remaining = keys.as_slice();
+                let last = *remaining.last()?;
+                let mut lo = COL_MASK;
+                let mut hi = unpack_col(last);
+                // Columns are sorted within each populated row; jump to its last key.
+                while let Some((&first, tail)) = remaining.split_first() {
+                    lo = lo.min(unpack_col(first));
+                    let next_row = next_row_key(first);
+                    if last < next_row || (lo == 0 && hi == COL_MASK) {
+                        break;
+                    }
+                    let (row_tail, later_rows) = tail.split_at(flat_lower_bound(tail, next_row));
+                    hi = hi.max(unpack_col(row_tail.last().copied().unwrap_or(first)));
+                    remaining = later_rows;
                 }
                 Some((lo, hi))
             }
@@ -241,35 +270,8 @@ impl Band {
         }
     }
 
-    fn has_any_in(&self, band_key: u32, r0: u32, r1: u32, c0: u32, c1: u32) -> bool {
-        match self {
-            Band::Flat { keys, .. } => {
-                if c0 >= MAX_COLS || keys.is_empty() {
-                    return false;
-                }
-                let br0 = band_key.saturating_mul(BAND);
-                let br1 = br0.saturating_add(BAND - 1);
-                let lo_r = r0.max(br0);
-                let hi_r = r1.min(br1);
-                if lo_r > hi_r {
-                    return false;
-                }
-                let hi_c = c1.min(MAX_COLS - 1);
-                let start = keys.partition_point(|&k| k < pack_key(lo_r, c0));
-                let end_k = pack_key(hi_r, hi_c);
-                for &k in &keys[start..] {
-                    if k > end_k {
-                        break;
-                    }
-                    let col = unpack_col(k);
-                    if col >= c0 && col <= hi_c {
-                        return true;
-                    }
-                }
-                false
-            }
-            Band::Tree(rows) => rows.range(r0..=r1).any(|(_, row)| row.range(c0..=c1).next().is_some()),
-        }
+    fn has_any_in(&self, band_key: u32, r: RangeRef) -> bool {
+        self.iter_range(band_key, r).next().is_some()
     }
 
     fn into_rows(self, band_key: u32) -> BTreeMap<u32, BTreeMap<u32, Cell>> {
@@ -288,7 +290,9 @@ impl Band {
 
     fn iter_all(&self, band_key: u32) -> BandIter<'_> {
         match self {
-            Band::Flat { keys, cells } => BandIter::Flat { base_row: band_key.saturating_mul(BAND), keys, cells, idx: 0, c0: 0, c1: MAX_COLS - 1 },
+            Band::Flat { keys, cells } => {
+                BandIter::Flat { base_row: band_key.saturating_mul(BAND), keys, cells, idx: 0, c0: 0, c1: MAX_COLS - 1, seek: false }
+            }
             Band::Tree(rows) => BandIter::Tree { rows: rows.range(0..=u32::MAX), cur_row: 0, cols: None, c0: 0, c1: u32::MAX },
         }
     }
@@ -299,15 +303,15 @@ impl Band {
                 let base_row = band_key.saturating_mul(BAND);
                 let r0 = r.start.row.max(base_row);
                 let r1 = r.end.row.min(base_row.saturating_add(BAND - 1));
-                if r0 > r1 || r.start.col >= MAX_COLS || keys.is_empty() {
-                    return BandIter::Flat { base_row, keys: &[], cells: &[], idx: 0, c0: 0, c1: 0 };
-                }
+                let c0 = r.start.col;
                 let c1 = r.end.col.min(MAX_COLS - 1);
-                let lo = pack_key(r0, r.start.col);
-                let hi = pack_key(r1, c1);
-                let start = keys.partition_point(|&k| k < lo);
-                let end = start + keys[start..].partition_point(|&k| k <= hi);
-                BandIter::Flat { base_row, keys: &keys[start..end], cells: &cells[start..end], idx: 0, c0: r.start.col, c1 }
+                if r0 > r1 || c0 > c1 {
+                    return BandIter::Flat { base_row, keys: &[], cells: &[], idx: 0, c0: 0, c1: 0, seek: false };
+                }
+                let span = flat_key_span(keys, pack_key(r0, c0), pack_key(r1, c1));
+                // Broad selections keep a linear scan; narrow ones seek only on a miss.
+                let seek = c1 - c0 < MAX_COLS / 2;
+                BandIter::Flat { base_row, keys: &keys[span.clone()], cells: &cells[span], idx: 0, c0, c1, seek }
             }
             Band::Tree(rows) => BandIter::Tree { rows: rows.range(r.start.row..=r.end.row), cur_row: 0, cols: None, c0: r.start.col, c1: r.end.col },
         }
@@ -319,12 +323,8 @@ impl Band {
                 if c0 > c1 || c0 >= MAX_COLS || keys.is_empty() {
                     return RowIter::Flat { keys: &[], cells: &[], idx: 0 };
                 }
-                let hi_c = c1.min(MAX_COLS - 1);
-                let lo = pack_key(row, c0);
-                let hi = pack_key(row, hi_c);
-                let start = keys.partition_point(|&k| k < lo);
-                let end = start + keys[start..].partition_point(|&k| k <= hi);
-                RowIter::Flat { keys: &keys[start..end], cells: &cells[start..end], idx: 0 }
+                let span = flat_key_span(keys, pack_key(row, c0), pack_key(row, c1.min(MAX_COLS - 1)));
+                RowIter::Flat { keys: &keys[span.clone()], cells: &cells[span], idx: 0 }
             }
             Band::Tree(rows) => match rows.get(&row) {
                 Some(cols) => RowIter::Tree(cols.range(c0..=c1)),
@@ -408,6 +408,7 @@ enum BandIter<'a> {
         idx: usize,
         c0: u32,
         c1: u32,
+        seek: bool,
     },
     Tree {
         rows: std::collections::btree_map::Range<'a, u32, BTreeMap<u32, Cell>>,
@@ -423,14 +424,17 @@ impl<'a> Iterator for BandIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            BandIter::Flat { base_row, keys, cells, idx, c0, c1 } => {
-                while *idx < keys.len() {
+            BandIter::Flat { base_row, keys, cells, idx, c0, c1, seek } => {
+                while let Some(&k) = keys.get(*idx) {
                     let i = *idx;
-                    *idx = i + 1;
-                    let k = keys[i];
+                    *idx += 1;
                     let col = unpack_col(k);
                     if col >= *c0 && col <= *c1 {
                         return cells.get(i).map(|cell| (CellRef::new(*base_row + unpack_local_row(k), col), cell));
+                    }
+                    if *seek {
+                        let target = if col < *c0 { k - col + *c0 } else { next_row_key(k) + *c0 };
+                        *idx += flat_lower_bound(&keys[*idx..], target);
                     }
                 }
                 None
@@ -628,7 +632,7 @@ impl CellStore {
             return None;
         }
         let b = Arc::make_mut(band);
-        let old = b.remove(c);
+        let old = b.remove(key, c);
         if b.is_empty() {
             self.bands.remove(&key);
         }
@@ -786,7 +790,11 @@ impl CellStore {
             }
             bytes = bytes.saturating_add(size_of::<Band>());
             let per_cell_overhead = match band.as_ref() {
-                Band::Flat { .. } => size_of::<u32>() + size_of::<Cell>(),
+                Band::Flat { keys, cells } => {
+                    bytes = bytes.saturating_add(keys.capacity().saturating_mul(size_of::<u32>()));
+                    bytes = bytes.saturating_add(cells.capacity().saturating_mul(size_of::<Cell>()));
+                    0
+                }
                 Band::Tree(_) => size_of::<u32>() + size_of::<Cell>() + 3 * size_of::<usize>(),
             };
             for (at, cell) in band.iter_all(key) {
@@ -825,7 +833,7 @@ impl CellStore {
         let (r0, r1, c0, c1) = (r.start.row, r.end.row, r.start.col, r.end.col);
         let mut out = Vec::new();
         let keys: Vec<u32> =
-            self.bands.range(r0 / BAND..=r1 / BAND).filter(|&(&band_key, band)| band.has_any_in(band_key, r0, r1, c0, c1)).map(|(k, _)| *k).collect();
+            self.bands.range(r0 / BAND..=r1 / BAND).filter(|&(&band_key, band)| band.has_any_in(band_key, r)).map(|(&k, _)| k).collect();
         for key in keys {
             let Some(band) = self.bands.get_mut(&key) else { continue };
             let inside_rows = |row: Option<u32>| row.is_some_and(|row| (r0..=r1).contains(&row));
@@ -857,6 +865,11 @@ impl CellStore {
             }
             let band = Arc::make_mut(band);
             match band {
+                Band::Flat { keys: bkeys, cells: bcells } if r0 == r1 => {
+                    let span = flat_key_span(bkeys, pack_key(r0, c0), pack_key(r0, c1.min(MAX_COLS - 1)));
+                    self.len -= span.len();
+                    out.extend(bkeys.drain(span.clone()).zip(bcells.drain(span)).map(|(k, cell)| (CellRef::new(r0, unpack_col(k)), cell)));
+                }
                 Band::Flat { keys: bkeys, cells: bcells } => {
                     let base = key.saturating_mul(BAND);
                     let old_keys = std::mem::take(bkeys);
@@ -1007,12 +1020,9 @@ impl CellStore {
         }
         let first_band = first / BAND;
         let last_band = (gridcraft_core::MAX_ROWS - 1) / BAND;
-        let src_keys: Vec<u32> = self
-            .bands
-            .range(first_band..=last_band)
-            .filter(|&(&bk, band)| band.has_any_in(bk, first, gridcraft_core::MAX_ROWS - 1, 0, MAX_COLS - 1))
-            .map(|(&k, _)| k)
-            .collect();
+        let range = RangeRef::rows(first, gridcraft_core::MAX_ROWS - 1);
+        let src_keys: Vec<u32> =
+            self.bands.range(first_band..=last_band).filter(|&(&bk, band)| band.has_any_in(bk, range)).map(|(&k, _)| k).collect();
         if src_keys.is_empty() {
             return;
         }
@@ -1182,8 +1192,9 @@ impl CellStore {
             return out;
         }
         let whole_rows = c0 == 0 && c1 == u32::MAX;
+        let range = RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1));
         let keys: Vec<u32> =
-            self.bands.range(r0 / BAND..=r1 / BAND).filter(|&(&band_key, band)| band.has_any_in(band_key, r0, r1, c0, c1)).map(|(k, _)| *k).collect();
+            self.bands.range(r0 / BAND..=r1 / BAND).filter(|&(&band_key, band)| band.has_any_in(band_key, range)).map(|(&k, _)| k).collect();
         for key in keys {
             let Some(band) = self.bands.get_mut(&key) else { continue };
             let inside = |row: Option<u32>| row.is_some_and(|r| (r0..=r1).contains(&r));
@@ -1637,7 +1648,7 @@ mod tests {
     #[test]
     fn dense_flat_bands_stay_flat_across_delete_take_and_shift_ops() {
         let mut base = CellStore::new();
-        // 192 rows (3 bands) x 80 cols = 5120 cells per band (> FLAT_MAX_RANDOM = 4096).
+        // 192 rows (3 bands) x 80 cols = 5120 cells per band (> FLAT_MAX_MUTATE = 256).
         for r in 0..192u32 {
             for col in 0..80u32 {
                 base.set(c(r, col), Cell::value(((r * 100 + col) as f64).into()));
@@ -1739,6 +1750,194 @@ mod tests {
         let mut s = CellStore::new();
         s.set(c(0, u32::MAX), Cell::value(1.0.into()));
         assert_eq!(s.used_range(), Some(RangeRef::cell(c(0, u32::MAX))));
-        assert!(s.bands[&0].has_any_in(0, 0, 10, u32::MAX, u32::MAX));
+        assert!(s.bands[&0].has_any_in(0, RangeRef::new(c(0, u32::MAX), c(10, u32::MAX))));
+    }
+
+    #[test]
+    fn used_range_finds_flat_column_extrema_on_interior_rows() {
+        let mut s = CellStore::new();
+        for (row, cols) in [(2, 9..520), (7, 0..320), (21, MAX_COLS - 300..MAX_COLS), (63, 7..800)] {
+            for col in cols {
+                s.set(c(row, col), Cell::value(1.0.into()));
+            }
+        }
+        assert_eq!(s.used_range(), Some(RangeRef::new(c(2, 0), c(63, MAX_COLS - 1))));
+        s.take_range(RangeRef::rows(7, 7));
+        s.take_range(RangeRef::cell(c(21, MAX_COLS - 1)));
+        assert_eq!(s.used_range(), Some(RangeRef::new(c(2, 7), c(63, MAX_COLS - 2))));
+    }
+
+    #[test]
+    fn flat_range_iteration_matches_linear_filter_across_rows_and_bands() {
+        let mut s = CellStore::new();
+        let last_band = u32::MAX - (BAND - 1);
+        for row in [0, 1, 3, 7, 63, 64, 65, last_band, last_band + 1, u32::MAX] {
+            for col in (0..256).chain([MAX_COLS - 1]) {
+                if col == 128 && (row == 3 || row == 64) {
+                    continue;
+                }
+                s.set(c(row, col), Cell::value((f64::from(row) + f64::from(col)).into()));
+            }
+        }
+        for r in [
+            RangeRef::new(c(1, 128), c(65, 128)),
+            RangeRef::new(c(1, 0), c(64, 2)),
+            RangeRef::new(c(63, 100), c(65, MAX_COLS - 2)),
+            RangeRef::new(c(0, 0), c(u32::MAX, u32::MAX)),
+            RangeRef::new(c(last_band, MAX_COLS - 1), c(u32::MAX, u32::MAX)),
+            RangeRef::new(c(last_band, MAX_COLS), c(u32::MAX, u32::MAX)),
+        ] {
+            assert!(s.iter_range(r).eq(s.iter().filter(|&(at, _)| r.contains(at))), "{r:?}");
+        }
+
+        let snap = s.clone();
+        assert!(s.take_range(RangeRef::new(c(1, 1024), c(63, 1024))).is_empty());
+        assert!(Arc::ptr_eq(&s.bands[&0], &snap.bands[&0]));
+    }
+
+    #[test]
+    fn flat_single_row_take_reuses_unique_storage_and_preserves_snapshots() {
+        let mut s = CellStore::new();
+        let value = |row, col| Cell::value((f64::from(row * 128 + col)).into());
+        for row in 0..4u32 {
+            for col in 0..128 {
+                s.set(c(row, col), value(row, col));
+            }
+        }
+        let allocations = |s: &CellStore| {
+            let Band::Flat { keys, cells } = s.bands[&0].as_ref() else { panic!("expected a flat band") };
+            (keys.as_ptr(), cells.as_ptr())
+        };
+        let before = allocations(&s);
+        let at = c(1, 64);
+        assert_eq!(s.take_range(RangeRef::cell(at)), [(at, value(1, 64))]);
+        assert_eq!(allocations(&s), before);
+        assert_eq!(s.len(), 4 * 128 - 1);
+        assert!(s.get(at).is_none());
+
+        let snap = s.clone();
+        let r = RangeRef::new(c(2, 125), c(2, u32::MAX));
+        let expected: Vec<_> = (125..128).map(|col| (c(2, col), value(2, col))).collect();
+        assert_eq!(s.take_range(r), expected);
+        assert_eq!(s.len(), snap.len() - expected.len());
+        assert_eq!(snap.diff(&s), [c(2, 125), c(2, 126), c(2, 127)]);
+        assert!(snap.iter_range(r).eq(expected.iter().map(|(at, cell)| (*at, cell))));
+    }
+
+    #[test]
+    fn flat_single_row_take_drops_empty_band_at_coordinate_limits() {
+        let mut s = CellStore::new();
+        let at = c(u32::MAX, MAX_COLS - 1);
+        let cell = Cell::value(1.0.into());
+        s.set(at, cell.clone());
+        let r = RangeRef::new(at, c(u32::MAX, u32::MAX));
+        assert_eq!(s.take_range(r), [(at, cell)]);
+        assert!(s.is_empty());
+        assert!(s.bands.is_empty());
+    }
+
+    #[test]
+    fn undo_retention_charges_both_flat_capacities_only_when_unshared() {
+        use std::mem::size_of;
+
+        let mut snap = CellStore::new();
+        let text = "retained text";
+        snap.set(c(0, 0), Cell::value(text.into()));
+        let band = Arc::get_mut(snap.bands.get_mut(&0).unwrap()).unwrap();
+        let Band::Flat { keys, cells } = band else { panic!("expected a flat band") };
+        keys.reserve_exact(16_000);
+        cells.reserve_exact(7_000);
+        let backing_bytes = size_of::<Band>() + keys.capacity() * size_of::<u32>() + cells.capacity() * size_of::<Cell>();
+
+        let mut newer = snap.clone();
+        assert_eq!(snap.retained_bytes_against(&newer), 0);
+        newer.set(c(0, 1), Cell::value(1.0.into()));
+        assert_eq!(snap.retained_bytes_against(&newer), backing_bytes);
+        newer.set(c(0, 0), Cell::value(2.0.into()));
+        assert_eq!(snap.retained_bytes_against(&newer), backing_bytes + text.len());
+    }
+
+    #[test]
+    fn flat_band_front_to_back_remove_promotes_and_empties_band() {
+        let mut s = CellStore::new();
+        // Single 64x64 band = 4,096 cells, built sequentially so it stays Flat.
+        for r in 0..64u32 {
+            for col in 0..64u32 {
+                s.set(c(r, col), Cell::value(((r * 100 + col) as f64).into()));
+            }
+        }
+        assert_eq!(s.len(), 4096);
+        assert!(matches!(s.bands[&0].as_ref(), Band::Flat { .. }));
+
+        // Tail removal stays Flat.
+        let tail = s.remove(c(63, 63)).unwrap();
+        assert_eq!(tail.value, Value::Number(6363.0));
+        assert!(matches!(s.bands[&0].as_ref(), Band::Flat { .. }));
+        s.set(c(63, 63), tail);
+        assert!(matches!(s.bands[&0].as_ref(), Band::Flat { .. }));
+
+        // Bulk take_range on a clone clears an interior block while keeping the band Flat.
+        let mut bulk = s.clone();
+        let taken = bulk.take_range(RangeRef::new(c(8, 8), c(55, 55)));
+        assert_eq!(taken.len(), 48 * 48);
+        assert_eq!(bulk.len(), 4096 - 48 * 48);
+        assert!(matches!(bulk.bands[&0].as_ref(), Band::Flat { .. }));
+
+        // Front-to-back single-cell removal promotes on the first non-tail remove (>= 256)
+        // and empties the entire band in O(n log n).
+        for r in 0..64u32 {
+            for col in 0..64u32 {
+                let removed = s.remove(c(r, col)).expect("cell should exist");
+                assert_eq!(removed.value, Value::Number((r * 100 + col) as f64));
+                if r == 0 && col == 0 {
+                    assert!(matches!(s.bands[&0].as_ref(), Band::Tree(_)), "non-tail remove on dense Flat band must promote to Tree");
+                }
+            }
+        }
+        assert!(s.is_empty());
+        assert_eq!(s.len(), 0);
+        assert!(s.bands.is_empty());
+    }
+
+    #[test]
+    fn flat_band_reverse_and_interleaved_inserts_promote_at_threshold() {
+        // Reverse insertion of 1,000 cells into a single band (20 rows x 50 cols).
+        let mut rev = CellStore::new();
+        for (step, idx) in (0..1000u32).rev().enumerate() {
+            let r = idx / 50;
+            let col = idx % 50;
+            rev.set(c(r, col), Cell::value((idx as f64).into()));
+            if step + 1 == FLAT_MAX_MUTATE {
+                assert!(matches!(rev.bands[&0].as_ref(), Band::Flat { .. }), "band should remain Flat up to FLAT_MAX_MUTATE cells");
+            } else if step == FLAT_MAX_MUTATE {
+                assert!(matches!(rev.bands[&0].as_ref(), Band::Tree(_)), "non-tail insert at >= FLAT_MAX_MUTATE must promote to Tree");
+            }
+        }
+        assert_eq!(rev.len(), 1000);
+        assert!(matches!(rev.bands[&0].as_ref(), Band::Tree(_)));
+        for idx in 0..1000u32 {
+            let r = idx / 50;
+            let col = idx % 50;
+            assert_eq!(rev.get(c(r, col)).map(|cell| &cell.value), Some(&Value::Number(idx as f64)));
+        }
+
+        // Interleaved insertion of 1,000 cells (even columns then odd columns) into one band.
+        let mut interleaved = CellStore::new();
+        let mut sequential = CellStore::new();
+        for r in 0..20u32 {
+            for col in 0..50u32 {
+                sequential.set(c(r, col), Cell::value(((r * 50 + col) as f64).into()));
+            }
+        }
+        for parity in 0..2u32 {
+            for r in 0..20u32 {
+                for col in (parity..50u32).step_by(2) {
+                    interleaved.set(c(r, col), Cell::value(((r * 50 + col) as f64).into()));
+                }
+            }
+        }
+        assert!(matches!(sequential.bands[&0].as_ref(), Band::Flat { .. }));
+        assert!(matches!(interleaved.bands[&0].as_ref(), Band::Tree(_)));
+        assert_eq!(interleaved, sequential);
     }
 }

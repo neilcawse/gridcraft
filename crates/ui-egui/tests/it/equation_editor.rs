@@ -15,7 +15,9 @@ fn harness(s: Session) -> Harness {
     let mut h = egui_kittest::Harness::builder()
         .with_context_setup(gridcraft_ui_egui::framework::install_headless)
         .with_os(OperatingSystem::Mac)
-        .with_size(vec2(1400.0, 900.0))
+        // The Equation split button is at the far end of the Insert ribbon. These tests
+        // exercise its actions, not the ribbon's overflow and scrolling behavior.
+        .with_size(vec2(2000.0, 900.0))
         .with_step_dt(1.0 / 60.0)
         .build_ui_state(
             |ui, app: &mut SheetApp| {

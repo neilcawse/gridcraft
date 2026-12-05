@@ -4,6 +4,7 @@ use super::cell_paint::{
     paint_cell_galley, paint_cf_icon, painted_halign, rotated_text_pos, wrapped_cell_text_y,
 };
 use super::geo::Geo;
+use super::pivot_buttons::{self, Buttons};
 use super::tables::{filter_button_rect, paint_filter_button};
 use super::{
     CellRef, CfCache, CfLook, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, StrokeKind, Tokens, Underline, VAlign,
@@ -104,6 +105,7 @@ pub(crate) struct QuadrantPaint<'a> {
     pub(crate) cols: (u32, u32),
     pub(crate) cf: &'a mut CfCache,
     pub(crate) tokens: &'a Tokens,
+    pub(crate) pivot_buttons: &'a Buttons<'a>,
     /// The row to tint, when "Highlight the active cell's row" is on.
     pub(crate) active_row: Option<u32>,
 }
@@ -515,6 +517,15 @@ impl CellText {
     }
 }
 
+fn filter_text_inset(q: &QuadrantPaint<'_>, cell: CellRef, rect: Rect) -> f32 {
+    let z = q.geo.z;
+    if q.pivot_buttons.contains_key(&cell) {
+        pivot_buttons::rect(q.geo, q.sheet, cell).map_or(0.0, |button| rect.right() - button.left() + 2.0 * z)
+    } else {
+        q.sheet.filter_button_space(cell) * z
+    }
+}
+
 /// Paint one worksheet cell using its computed appearance and visible geometry.
 ///
 /// Handles text layout, wrapping, alignment, overflow into neighbouring cells,
@@ -550,7 +561,7 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
         return;
     }
     // Align and clip header text inside the content area, away from the dropdown.
-    let filter_space = sh.filter_button_space(c) * z;
+    let filter_space = filter_text_inset(q, c, *rect);
     let text_rect = Rect::from_min_max(rect.min, pos2((rect.right() - filter_space).max(rect.left()), rect.bottom()));
     let rect = &text_rect;
     let st = &lk.style;
@@ -865,6 +876,13 @@ fn paint_filter_buttons(q: &QuadrantPaint<'_>, range: RangeRef) {
         }
         paint_filter_button(p, filter_button_rect(geo, sh, c), active);
     }
+    for (&c, button) in q.pivot_buttons {
+        if range.contains(c)
+            && let Some(rect) = pivot_buttons::rect(geo, sh, c)
+        {
+            paint_filter_button(p, rect, button.active);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -902,6 +920,7 @@ mod tests {
                 cols: (0, 0),
                 cf: &mut CfCache::new(),
                 tokens: &Tokens::get(ui.ctx()),
+                pivot_buttons: &Buttons::default(),
                 active_row: None,
             };
             paint_cell(&q, &(at, rect, cell, cf), &[], false);

@@ -326,6 +326,7 @@ fn sample() -> Workbook {
         hf_scale_with_doc: false,
         hf_align_with_margins: true,
         page_order: PageOrder::OverThenDown,
+        excluded: false,
         first_page_number: Some(7),
     };
     s.sparklines.push(Sparkline { cell: at("J2"), source: "B2:B3".into(), kind: SparklineKind::WinLoss, color: Color::Rgb(0x112233), markers: true });
@@ -343,15 +344,25 @@ fn sample() -> Workbook {
                 totals_label: Some("Total".into()),
                 formula: None,
                 unique_name: None,
+                query_field_id: None,
                 xml: None,
             },
-            TableColumn { name: "Amount".into(), totals: TotalsFn::Sum, totals_label: None, formula: None, unique_name: None, xml: None },
+            TableColumn {
+                name: "Amount".into(),
+                totals: TotalsFn::Sum,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            },
             TableColumn {
                 name: "Tax".into(),
                 totals: TotalsFn::Custom,
                 totals_label: Some("SUM(R2:R4)".into()),
                 formula: Some("Q2*0.1".into()),
                 unique_name: None,
+                query_field_id: None,
                 xml: None,
             },
         ],
@@ -368,6 +379,7 @@ fn sample() -> Workbook {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     let png = b"\x89PNG\r\n\x1a\n0000IHDRfake".to_vec();
     s.images.push(Image {
@@ -497,6 +509,7 @@ fn sample() -> Workbook {
     });
     s.charts.push(combo);
     s.charts.push(Chart { kind: ChartKind::Waterfall, legend: LegendPos::None, title: None, ..base_chart.clone() });
+    s.charts.push(Chart { kind: ChartKind::Pareto, ..base_chart.clone() });
     let mut doughnut = Chart { kind: ChartKind::Doughnut, hole_size: 25, first_slice_angle: 180, legend: LegendPos::Right, ..base_chart.clone() };
     doughnut.series.push(base_chart.series[0].clone());
     s.charts.push(doughnut);
@@ -1228,8 +1241,24 @@ fn writing_repairs_invalid_models() {
         header_row: true,
         totals_row: false,
         columns: vec![
-            TableColumn { name: "X".into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None },
-            TableColumn { name: "x".into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None },
+            TableColumn {
+                name: "X".into(),
+                totals: TotalsFn::None,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            },
+            TableColumn {
+                name: "x".into(),
+                totals: TotalsFn::None,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            },
         ],
         style: String::new(),
         banded_rows: true,
@@ -1241,6 +1270,7 @@ fn writing_repairs_invalid_models() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     s.cells.set(at("B2"), Cell { value: Value::Number(1.0), formula: None, style: StyleId(9999), rich: Default::default(), py: None });
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
@@ -2042,7 +2072,15 @@ fn table_newline_column_and_backslash_name_survive() {
     s.set_value(at("A1"), Value::text("Handle\nBars"));
     s.set_value(at("B1"), Value::text("Name"));
     s.set_value(at("B2"), Value::text("x"));
-    let col = |n: &str| TableColumn { name: n.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    let col = |n: &str| TableColumn {
+        name: n.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
     s.tables.push(Table {
         id: 1,
         name: "\\_Prime.1".into(),
@@ -2061,6 +2099,7 @@ fn table_newline_column_and_backslash_name_survive() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     s.cells.set(at("D1"), Cell::formula(Formula::new("COUNTA(\\_Prime.1[Name])")));
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
@@ -2086,7 +2125,15 @@ fn table_save_repairs_the_workbook_namespace() {
         legacy_grid: false,
     });
     wb.sheets.push(Arc::new(Sheet::new("Two")));
-    let col = |n: &str| TableColumn { name: n.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    let col = |n: &str| TableColumn {
+        name: n.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
     let table = |name: &str, r: &str| Table {
         id: 1,
         name: name.into(),
@@ -2105,6 +2152,7 @@ fn table_save_repairs_the_workbook_namespace() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     };
     let s = wb.sheet_mut(0).unwrap();
     for (c, v) in [("A1", "V"), ("C1", "V"), ("E1", "V")] {
@@ -2149,6 +2197,7 @@ fn hidden_total_row_keeps_its_calculations() {
         totals_label: label.map(str::to_string),
         formula: None,
         unique_name: None,
+        query_field_id: None,
         xml: None,
     };
     let mut wb = Workbook::new();
@@ -2175,6 +2224,7 @@ fn hidden_total_row_keeps_its_calculations() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     let bytes = write_xlsx(&wb).unwrap();
     let mut xml = String::new();
@@ -2231,9 +2281,18 @@ fn header_and_totals_table_without_data_row_survives() {
                 totals_label: Some("Total".into()),
                 formula: None,
                 unique_name: None,
+                query_field_id: None,
                 xml: None,
             },
-            TableColumn { name: "Amount".into(), totals: TotalsFn::Sum, totals_label: None, formula: None, unique_name: None, xml: None },
+            TableColumn {
+                name: "Amount".into(),
+                totals: TotalsFn::Sum,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            },
         ],
         style: "TableStyleMedium2".into(),
         banded_rows: true,
@@ -2245,6 +2304,7 @@ fn header_and_totals_table_without_data_row_survives() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     let (back, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
@@ -2463,9 +2523,8 @@ fn doc_props_keep_boundary_whitespace() {
 }
 
 /// Japanese paper sizes survive an XLSX save and reopen. IDs 12/13 are the JIS B4/B5; the
-/// Japanese postcards and envelopes have their own IDs, and `B4 (ISO)` keeps ISO B4. The ISO B5/B6
-/// names only exist in the engine: ECMA-376 has no `paperSize` id for them (only ISO B4), so they
-/// are not part of the round-trip.
+/// Japanese postcards and envelopes have their own IDs, `B4 (ISO)` keeps ISO B4 and A2 is 66.
+/// Papers without a `paperSize` id round-trip through custom dimensions.
 #[test]
 fn japanese_paper_sizes_round_trip() {
     for paper in [
@@ -2473,6 +2532,10 @@ fn japanese_paper_sizes_round_trip() {
         "B5",
         "B6",
         "B4 (ISO)",
+        "A2",
+        "A1",
+        "A0",
+        "B6 (ISO)",
         "A6",
         "Japanese Postcard",
         "Japanese Double Postcard",
@@ -2531,7 +2594,15 @@ fn a_table_filter_criteria_survive_a_round_trip() {
         range: rr("A1:A4"),
         header_row: true,
         totals_row: false,
-        columns: vec![TableColumn { name: "Region".into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None }],
+        columns: vec![TableColumn {
+            name: "Region".into(),
+            totals: TotalsFn::None,
+            totals_label: None,
+            formula: None,
+            unique_name: None,
+            query_field_id: None,
+            xml: None,
+        }],
         style: "TableStyleMedium2".into(),
         banded_rows: true,
         banded_cols: false,
@@ -2542,6 +2613,7 @@ fn a_table_filter_criteria_survive_a_round_trip() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     // The dropdown of a table's header cell installs the sheet AutoFilter over the table's
     // range, and `data.filterBy` stores its criteria there.
@@ -2571,8 +2643,15 @@ fn a_partial_sheet_filter_is_not_folded_into_a_table() {
     for (a, v) in [("A1", "Id"), ("B1", "Region"), ("A2", "1"), ("B2", "East"), ("A3", "2"), ("B3", "West")] {
         s.set_value(at(a), Value::text(v));
     }
-    let column =
-        |name: &str| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    let column = |name: &str| TableColumn {
+        name: name.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
     s.tables.push(Table {
         id: 1,
         name: "Sales".into(),
@@ -2591,6 +2670,7 @@ fn a_partial_sheet_filter_is_not_folded_into_a_table() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     s.autofilter = Some(AutoFilter {
         range: rr("B1:B3"),
@@ -3224,20 +3304,19 @@ fn shared_formula_export_assigns_monotonic_deterministic_si_and_skips_struct_spi
     let mut follower_count = 0usize;
     loop {
         match reader.read_event().unwrap() {
-            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"f" => {
-                let mut t = None;
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "f" => {
+                let mut shared = false;
                 let mut r = None;
                 let mut si = None;
                 for attr in e.attributes().flatten() {
-                    let val = std::str::from_utf8(&attr.value).unwrap().to_string();
                     match attr.key.as_ref() {
-                        b"t" => t = Some(val),
-                        b"ref" => r = Some(val),
-                        b"si" => si = Some(val.parse::<u32>().unwrap()),
+                        "t" => shared = attr.value == "shared",
+                        "ref" => r = Some(attr.value.into_owned()),
+                        "si" => si = Some(attr.value.parse::<u32>().unwrap()),
                         _ => {}
                     }
                 }
-                if t.as_deref() == Some("shared") {
+                if shared {
                     let id = si.expect("shared formula must have si");
                     if let Some(ref_attr) = r {
                         assert!(seen_masters.insert(id), "duplicate shared master si={id}");
@@ -3335,4 +3414,92 @@ fn shared_formula_export_skips_cross_sheet_and_disallowed_shared_ptgs() {
     assert_eq!(sh.cell(at("K70")).unwrap().formula.as_ref().unwrap().text(), "SUM(A70:B71 B70:C71)");
     assert_eq!(sh.cell(at("L70")).unwrap().formula.as_ref().unwrap().text(), "SUM(A70:INDEX(A:A,3))");
     assert_eq!(sh.cell(at("M70")).unwrap().formula.as_ref().unwrap().text(), "LAMBDA(x,x+1)(A70)");
+}
+
+#[test]
+fn shared_formula_export_stays_within_workbook_expansion_budget() {
+    use crate::fmla::to_file_shifted;
+    use crate::sheet_read::{MAX_SHARED_FORMULA_BYTES, shared_master_extra_cost};
+
+    let mut wb = Workbook::new();
+    wb.sheets.push(Arc::new(Sheet::new("More")));
+    // A large parsed AST, with LET parameter and function spelling different on disk.
+    let sum = vec![format!("SUM({}1)", "1,".repeat(199)); 12].join("+");
+    let long = Arc::new(gridcraft_formula::parse(&format!("LET(item,A1,{sum}+item)")).unwrap());
+    let short = Arc::new(gridcraft_formula::parse("A1+1").unwrap());
+    let charge = |dr| shared_master_extra_cost(&to_file_shifted(&long, dr, 0), &long, dr, 0).unwrap();
+    let first_cost = charge(0);
+    let first_rows = (MAX_SHARED_FORMULA_BYTES / first_cost / 2) as u32 + 1;
+    let remaining = MAX_SHARED_FORMULA_BYTES - first_cost * u64::from(first_rows - 1);
+    let second_start = 9;
+    let second_shared_rows = (remaining / charge(second_start as i32)) as u32 + 1;
+    assert!(first_rows >= 64 && second_shared_rows >= 64);
+    let second_rows = second_shared_rows + 3;
+    let late = second_start + second_rows;
+    let runs = [(0, 1, 0, first_rows, &long), (1, 1, second_start, second_rows, &long), (1, 2, late, 64, &long), (1, 3, late, 80, &short)];
+    for (index, col, start, rows, base) in runs {
+        let sheet = wb.sheet_mut(index).unwrap();
+        for row in start..start + rows {
+            sheet.cells.set(CellRef::new(row, col), Cell::formula(Formula::from_shared(Arc::clone(base), row as i32, 0)));
+        }
+    }
+
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(xml.contains(&format!(r#"t="shared" ref="B1:B{first_rows}" si="0""#)));
+    let mut pkg = Package::open(&bytes).unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet2.xml").unwrap().unwrap();
+    let f = |address: &str| {
+        sheet.child("sheetData").unwrap().kids("row").flat_map(|r| r.kids("c")).find(|c| c.attr("r") == Some(address)).unwrap().child("f").unwrap()
+    };
+    let master = f("B10");
+    assert_eq!(master.attr("si"), Some("0"));
+    assert!(master.text.starts_with("_xlfn.LET(_xlpm.item,A10,"));
+    let shared = rr(master.attr("ref").unwrap());
+    assert_eq!(shared.height(), second_shared_rows, "the second sheet's run is partially admitted");
+    assert_eq!(f(&shared.end.a1()).attr("si"), Some("0"));
+    let after = CellRef::new(shared.end.row + 1, 1);
+    assert_eq!(f(&after.a1()).attr("t"), None, "the suffix is written as ordinary formulas");
+    assert_eq!(f(&format!("C{}", late + 1)).attr("t"), None, "a later run cannot fit the minimum number of dependents");
+    let free = f(&format!("D{}", late + 1));
+    assert_eq!(free.attr("si"), Some("1"));
+    assert_eq!(free.attr("ref").map(rr).map(|range| range.height()), Some(80), "zero-cost runs can still be shared");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    for (index, source) in wb.sheets.iter().enumerate() {
+        let reopened = back.sheet(index).unwrap();
+        for (pos, cell) in source.cells.iter() {
+            let want = cell.formula.as_ref().unwrap();
+            let got = reopened.cell(pos).unwrap().formula.as_ref().unwrap();
+            assert_eq!(got.text(), want.text(), "sheet {index} cell {pos:?}");
+        }
+    }
+}
+
+#[test]
+fn shared_formula_export_requires_reconstructible_masters() {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    let limit = gridcraft_formula::MAX_FORMULA_LEN;
+    // Valid model text; Excel's LET spelling and parameter prefixes take it over the reader limit.
+    let long = format!(r#"LET(item,A1,"{}"&item)"#, "x".repeat(limit - 20));
+    let wrapper = r#"IFERROR(__XLUDF.DUMMYFUNCTION("A1+1"),0)"#;
+    for (col, text) in [(1, long.as_str()), (2, "_xlpm.A1"), (3, wrapper)] {
+        let base = Arc::new(gridcraft_formula::parse(text).unwrap());
+        for row in 0..64 {
+            sh.cells.set(CellRef::new(row, col), Cell::formula(Formula::from_shared(Arc::clone(&base), row as i32, 0)));
+        }
+    }
+    let bytes = write_xlsx(&wb).unwrap();
+    let (xml, _) = sheet1_xml(&bytes);
+    assert!(!xml.contains(r#"t="shared""#));
+    assert!(xml.contains(r#"<c r="B64"><f>_xlfn.LET(_xlpm.item,A64,"#));
+    let (back, report) = crate::read_xlsx_with(&bytes, &crate::fmla::test_known_function).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let sh = back.sheet(0).unwrap();
+    let text = |address| sh.cell(at(address)).unwrap().formula.as_ref().unwrap().text();
+    assert!(text("B64").contains("A64"));
+    assert_eq!(text("C64"), "A1", "file normalization introduces a relative reference that must not shift");
+    assert_eq!(text("D64"), "A1+1", "optional unwrapping does not shift the embedded reference");
 }

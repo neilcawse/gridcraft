@@ -4,10 +4,10 @@ use gridcraft_model::{LineInfo, Sheet, Workbook};
 
 use crate::cmd::Ctx;
 
-use super::clipboard::What;
+use super::clipboard::{What, paste_source};
 use super::{
-    Cell, CellRef, EngineError, Formula, Json, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, drop_linked_books, edit,
-    json, shared_links, str_param, target_sheet,
+    Cell, CellRef, EngineError, Formula, Json, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, check_pivot_writes,
+    drop_linked_books, edit, json, shared_links, str_param, target_sheet,
 };
 
 #[derive(Clone, Copy)]
@@ -23,7 +23,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
 
 #[allow(clippy::cognitive_complexity)] // The command applies the selected paste mode in one atomic edit.
 pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Result<Json> {
-    let Some(clip) = s.clipboard.clone() else { return Err(EngineError::Other("Nothing to paste.".into())) };
+    let Some(clip) = s.clipboard.as_ref() else { return Err(EngineError::Other("Nothing to paste.".into())) };
     let what = match str_param(p, "what").unwrap_or("all") {
         "all" => What::All,
         "formulas" => What::Formulas,
@@ -50,8 +50,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
     // Whole columns or rows paste whole (the copy keeps only their used part as its text), so
     // what the destination columns hold further down is replaced too, as in Excel. The cells are
     // visited sparsely below, so this costs what the columns hold, not 1,048,576 rows.
-    let whole = clip.areas.is_empty() && (clip.selected.is_full_cols() || clip.selected.is_full_rows()) && clip.selected.contains_range(&clip.range);
-    let src = if whole { clip.selected } else { clip.range };
+    let src = paste_source(clip);
     let (h, w) = if transpose { (src.width(), src.height()) } else { (src.height(), src.width()) };
     // Tile the copy over a larger destination that is a multiple of its size. A selection
     // narrower than the copy but a multiple of its height takes it down every row, at the copy's
@@ -83,8 +82,14 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
     };
     // Excel refuses a paste that would run off the sheet (whole columns pasted below row 1, whole
     // rows right of column A, a whole column transposed) instead of pasting part of it.
-    if at.offset(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1).is_none() {
+    let Some(end) = at.offset(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1) else {
         return Err(EngineError::Other("The copied cells don't fit here: paste them where the whole copied area fits on the sheet.".into()));
+    };
+    let pasted = RangeRef::new(at, end);
+    let d = s.doc()?;
+    let writes_content = what.writes_content(link);
+    if writes_content {
+        check_pivot_writes(d.wb.sheet(dest_sheet), [pasted])?;
     }
     // Paste Link writes a formula into every cell, blank ones included, so it is the one paste
     // whose work grows with the area rather than with what the source holds.
@@ -101,6 +106,8 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
     // cut stays pending.
     let cut_move = clip.cut && same_doc;
     if cut_move {
+        // A report may have been created or grown into the pending cut since Cut was pressed.
+        check_pivot_writes(d.wb.sheet(clip.sheet), [src])?;
         let plain = what == What::All && !link && !skip_blanks && !transpose && op == "none";
         if !plain {
             return Err(EngineError::Other("Cut cells can only be pasted with Paste. To use Paste Special, copy them instead.".into()));
@@ -146,7 +153,8 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
         && !skip_blanks
         && !transpose
         && !link
-        && whole
+        && clip.areas.is_empty()
+        && src == clip.selected
         && !clip.filtered
         && !tile
     {
@@ -158,7 +166,11 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
     } else {
         None
     };
+    let clip = clip.clone();
     edit(s, |cx| {
+        // Notes and column widths write no cell, formats and validation none unless linked (a linked
+        // paste writes a formula into every cell): only the rest is an entry that grows a table.
+        cx.entry = !(matches!(what, What::Comments | What::ColumnWidths) || (!link && matches!(what, What::Formats | What::Validation)));
         // Styles from another workbook must be re-interned.
         let dest_name = cx.wb.sheet(dest_sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         let mut style_map = std::collections::HashMap::new();
@@ -238,7 +250,6 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
         // those cells join the visit. One scan of the whole pasted area sorts them by tile.
         let mut dest_held: std::collections::BTreeMap<(u32, u32), Vec<(u32, u32)>> = Default::default();
         if !link && !skip_cells {
-            let pasted = RangeRef::new(at, at.offset_clamped(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1));
             let held =
                 cx.wb.sheet(dest_sheet).into_iter().flat_map(|sh| {
                     sh.cells.iter_range(pasted).map(|(c, _)| c).chain(sh.cell_pictures.keys().copied().filter(|c| pasted.contains(*c)))
@@ -314,7 +325,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                         } else {
                             gridcraft_formula::adjust::shift_relative(e, dest.row as i64 - sc.row as i64, dest.col as i64 - sc.col as i64)
                         };
-                        Some(std::sync::Arc::new(f.rewritten(moved).with_dynamic(f.dynamic)))
+                        Some(std::sync::Arc::new(f.rewritten(moved)))
                     };
                     let moved_py = |cell: &Cell| -> Result<Option<std::sync::Arc<gridcraft_model::PyCode>>> {
                         let Some(py) = cell.py.clone() else { return Ok(None) };
@@ -492,7 +503,6 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                 }
             }
         }
-        let pasted = RangeRef::new(at, at.offset_clamped(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1));
         if let Some(axis) = line_axis {
             if let Some(before) = &protected_dest {
                 if cut_move && clip.sheet == dest_sheet && src.intersects(&pasted) {
@@ -536,9 +546,8 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
                 if let (Some(a), Some(b)) = (m.start.offset(dr, dc), m.end.offset(dr, dc)) {
                     let nm = RangeRef::new(a, b);
                     let sh = cx.sheet_mut(dest_sheet)?;
-                    // A table can't hold merged cells (Excel removes the table on open): the
-                    // cells are pasted there unmerged.
-                    if sh.tables.iter().any(|t| t.range.intersects(&nm)) {
+                    // Paste the styles but not the merge if it would cover a table or report.
+                    if sh.tables.iter().any(|t| t.range.intersects(&nm)) || super::pivot_edit_message(sh, nm).is_some() {
                         continue;
                     }
                     sh.merges.retain(|x| !x.intersects(&nm));
@@ -560,8 +569,7 @@ pub(super) fn paste_internal(s: &mut Session, p: &Json, route: PasteRoute) -> Re
             cx.changed_names.extend(changed);
             cx.structural = true;
         }
-        let end = at.offset_clamped((tiles_r * h) as i64 - 1, (tiles_c * w) as i64 - 1);
-        *cx.sel = crate::Selection { active: at, anchor: at, ranges: vec![RangeRef::new(at, end)] };
+        *cx.sel = crate::Selection { active: at, anchor: at, ranges: vec![pasted] };
         Ok(())
     })?;
     // Formulas and validation from an untrusted file leave the destination untrusted; plain values,
@@ -1141,9 +1149,7 @@ pub(crate) fn rewrite_all_formulas_many(
             if array != f.array
                 && let Some(cell) = sheet.cells.get_mut(c)
             {
-                let mut updated = (*f).clone();
-                updated.array = array;
-                cell.formula = Some(std::sync::Arc::new(updated));
+                cell.formula = Some(std::sync::Arc::new((*f).clone().with_array(array)));
             }
         }
     }

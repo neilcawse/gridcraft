@@ -20,6 +20,7 @@ pub const CT_WORKSHEET: &str = "application/vnd.openxmlformats-officedocument.sp
 pub const CT_DRAWING: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
 pub const CT_CHART: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 pub const CT_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
+pub const CT_QUERY_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml";
 pub const CT_COMMENTS: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
 pub const CT_VBA: &str = "application/vnd.ms-office.vbaProject";
 pub const CT_THEME: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
@@ -201,6 +202,8 @@ pub struct Out {
     pub functions: FunctionInfo,
     /// Defined names analysed for implicit intersection, shared by every formula written.
     pub(crate) names: crate::array_formula::NameCache,
+    /// Expansion charge of shared formulas emitted so far, across worksheets.
+    pub(crate) shared_formula_bytes: u64,
     /// What the save left out of the file, once each ([`crate::WriteReport`]).
     pub warnings: Vec<String>,
     /// The code of the Python cells written so far, in order: script `i` of the Python part.
@@ -499,6 +502,7 @@ fn write_package(
         kept: Default::default(),
         functions,
         names: Default::default(),
+        shared_formula_bytes: 0,
         warnings,
         python_scripts: vec![],
     };
@@ -515,8 +519,9 @@ fn write_package(
     };
 
     let mut wb_rels = Rels::default();
-    let (sheets_xml, kept, pivots, sheet_ids) =
+    let (sheets_xml, kept, mut pivots, sheet_ids) =
         write_sheets(wb, (&table_names, catalog.as_ref()), &mut out, active, &mut wb_rels, kind.is_macro_enabled());
+    let chart_renames = pivots.assign_names(wb);
     let names = write_defined_names(wb, &defined_names, &kept, &out.chart_names, &out.slicers);
     let pivots_xml = pivots.workbook_xml(&mut wb_rels);
     let slicer_ext = std::mem::take(&mut out.slicers).finish(wb, &sheet_ids, &pivots, &mut out, &mut wb_rels);
@@ -614,6 +619,18 @@ fn write_package(
         let _ = write!(ct, "<Override PartName=\"{}\" ContentType=\"{}\"/>", esc_attr(part), esc_attr(t));
     }
     ct.push_str("</Types>");
+    // Rebind modeled and kept Chart parts, including those on opaque chart sheets. Only
+    // worksheet XML can have been staged already; drawings and chart children stay intact.
+    if !chart_renames.is_empty() {
+        let chart_parts: std::collections::HashSet<&str> =
+            out.overrides.iter().filter(|(_, ty)| ty == CT_CHART).filter_map(|(part, _)| part.strip_prefix('/')).collect();
+        for (name, data) in &mut out.parts {
+            if chart_parts.contains(name.as_str()) {
+                let rename = |sheet: &str, pivot: &str| chart_renames.get(&(wb.sheet_index(sheet)?, pivot.to_lowercase())).map(String::as_str);
+                let _ = crate::chart::rebind_pivot_source(data, &out.book_name, rename);
+            }
+        }
+    }
     let warnings = std::mem::take(&mut out.warnings);
     finish_zip_parts(ct.as_bytes(), std::mem::take(&mut out.parts), out.staged_sheets.take())
         .map(|bytes| Some((bytes, crate::WriteReport { warnings })))

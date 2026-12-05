@@ -20,7 +20,7 @@ mod reference_fns;
 mod special;
 mod sumproduct;
 
-use array::map_unary;
+use array::{binary_scalar_snapped, map_unary};
 pub use array::{binary_values, zip2};
 pub use format::r1c1_to_a1;
 pub use gridcraft_functions::{SPECIAL_FUNCTIONS, is_known_function};
@@ -200,6 +200,11 @@ pub trait Host {
         let (h, w) = (range.height() as usize, range.width() as usize);
         let data = self.range_values(sheet, range);
         Array::new(h, w, data).map(Arc::new)
+    }
+    /// Finds the smallest rectangle covering the non-empty cells of a block without reading its
+    /// full grid. The outer `None` leaves the read to `range_values`. `Some(None)` means all blank.
+    fn range_nonempty_bounds(&mut self, _sheet: usize, _range: RangeRef) -> Option<Option<RangeRef>> {
+        None
     }
     /// The sheet's used range ([`used_range_of`]). Hosts that keep the workbook unchanged while
     /// evaluating can remember it.
@@ -447,6 +452,27 @@ impl<'h> Evaluator<'h> {
         self.deref(ev)
     }
 
+    /// Evaluates the root of a formula. Excel snaps a near-cancelling add or subtract to exactly 0
+    /// only here (and in the last addition of a `SUM`), never inside parentheses, unary signs,
+    /// `IF` branches or an inner step: `=A1-B1` is 0 over two numbers one ulp apart, `=(A1-B1)` is not.
+    pub fn value_root(&mut self, e: &Expr) -> Value {
+        match e {
+            Expr::Binary(op @ (BinOp::Add | BinOp::Sub), a, b) => {
+                // The root skips `eval`, so it must pass `eval`'s guards itself: a name that refers to
+                // itself (directly or through cells) is bounded only by them.
+                if let Err(x) = self.enter() {
+                    return Value::Error(x);
+                }
+                let x = self.binary_operand(*op, a);
+                let y = self.binary_operand(*op, b);
+                self.depth -= 1;
+                let sys = self.host.workbook().date_system;
+                zip2(&x, &y, |l, r| binary_scalar_snapped(*op, l, r, sys, self.transition))
+            }
+            _ => self.value(e),
+        }
+    }
+
     fn resolve_sheet(&self, s: &SheetSel) -> Result<Vec<usize>, CellError> {
         let wb = self.host.workbook();
         match s {
@@ -666,25 +692,34 @@ impl<'h> Evaluator<'h> {
     }
 
     pub fn eval(&mut self, e: &Expr) -> Ev {
+        if let Err(x) = self.enter() {
+            return err(x);
+        }
+        let r = self.eval_inner(e);
+        self.depth -= 1;
+        r
+    }
+
+    /// `eval`'s guards, shared with [`Self::value_root`]: the stack budget and the nesting depth.
+    /// On `Ok` the depth is one level deeper, and the caller steps it back.
+    fn enter(&mut self) -> Result<(), CellError> {
         let here = stack_position();
         if self.depth == 0 {
             self.stack_top = self.host.stack_top().unwrap_or(here);
         }
         if self.stack_top.abs_diff(here) > STACK_BUDGET {
             self.host.stack_exhausted();
-            return err(CellError::Num);
+            return Err(CellError::Num);
         }
         if !self.spend(1) {
-            return err(CellError::Calc);
+            return Err(CellError::Calc);
         }
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
-            return err(CellError::Num);
+            return Err(CellError::Num);
         }
-        let r = self.eval_inner(e);
-        self.depth -= 1;
-        r
+        Ok(())
     }
 
     fn eval_inner(&mut self, e: &Expr) -> Ev {
@@ -795,7 +830,13 @@ impl<'h> Evaluator<'h> {
                     // Unqualified references in a name refer to the scope sheet with no shared-formula shift.
                     self.sheet = scope;
                     self.shift = (0, 0);
-                    let r = self.eval(&expr);
+                    // A name's body is a formula of its own, so Excel snaps it by the root rule wherever
+                    // the name is used (name probe, observed on Windows Excel 16.0.20430). Only a
+                    // value-producing add or subtract needs it; any other body, a range included, stays as it is.
+                    let r = match &expr {
+                        Expr::Binary(BinOp::Add | BinOp::Sub, ..) => Ev::V(self.value_root(&expr)),
+                        _ => self.eval(&expr),
+                    };
                     self.sheet = saved_sheet;
                     self.shift = saved_shift;
                     r

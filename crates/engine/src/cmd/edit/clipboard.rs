@@ -1,8 +1,8 @@
 use super::cell::input_to_cell;
 use super::paste_special::{PasteRoute, paste_internal};
 use super::{
-    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, edit, json, ok, str_param,
-    target_ranges, target_sheet,
+    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, check_pivot_writes, edit, json,
+    ok, row_write_ranges, str_param, target_ranges, target_sheet,
 };
 
 // ---------------------------------------------------------------- clipboard
@@ -18,6 +18,9 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
     let mut selected = ranges.first().copied().unwrap_or_default();
     let d = s.doc()?;
     let Some(sh) = d.wb.sheet(sheet) else { return Err(EngineError::NoDocument) };
+    if cut {
+        check_pivot_writes(Some(sh), ranges.iter().copied())?;
+    }
     let trim = |range: RangeRef| {
         if range.is_full_cols() || range.is_full_rows() {
             let used = sh.used_range().unwrap_or(RangeRef::cell(range.start));
@@ -267,6 +270,25 @@ pub(super) enum What {
     ValuesAndNumberFormats,
 }
 
+impl What {
+    pub(super) fn writes_content(self, link: bool) -> bool {
+        match self {
+            Self::Comments | Self::ColumnWidths | Self::Validation => false,
+            Self::Formats => link,
+            _ => true,
+        }
+    }
+}
+
+/// Whole rows and columns keep more than the used part copied as text.
+pub(super) fn paste_source(clip: &Clipboard) -> RangeRef {
+    if clip.areas.is_empty() && (clip.selected.is_full_cols() || clip.selected.is_full_rows()) && clip.selected.contains_range(&clip.range) {
+        clip.selected
+    } else {
+        clip.range
+    }
+}
+
 pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
     // External text (from the system clipboard) when it differs from ours.
     if let Some(text) = str_param(p, "text")
@@ -277,7 +299,8 @@ pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
     if s.clipboard.is_none() {
         return Err(EngineError::Other("Nothing to paste.".into()));
     }
-    paste_internal(s, &json!({"what": "all", "at": p.get("at").cloned().unwrap_or(Json::Null)}), PasteRoute::Clipboard)
+    let sheet = target_sheet(s, p)?;
+    paste_internal(s, &json!({"what": "all", "at": p.get("at"), "sheet": sheet}), PasteRoute::Clipboard)
 }
 
 /// Drag and drop (dragging the selection's border): moves `range` so its top-left cell lands on
@@ -289,8 +312,9 @@ pub(super) fn range_move(s: &mut Session, p: &Json) -> Result<Json> {
     let to = cell_param_on(s, p, "to", sheet)?.ok_or_else(|| bad("range.move", "missing `to`"))?;
     let kept = s.clipboard.take();
     let moved = cut(s, p).and_then(|_| {
-        let src = s.clipboard.as_ref().map(|c| c.range).unwrap_or_default();
+        let src = s.clipboard.as_ref().map(paste_source).unwrap_or_default();
         let dest = to.offset(i64::from(src.height()) - 1, i64::from(src.width()) - 1).map(|end| RangeRef::new(to, end));
+        check_pivot_writes(s.doc()?.wb.sheet(sheet), dest)?;
         if bool_param(p, "overwrite") != Some(true)
             && let Some(dest) = dest
             && let Some(sh) = s.doc()?.wb.sheet(sheet)
@@ -320,10 +344,12 @@ fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
     let rows: Vec<Vec<String>> = parse_tsv(text);
     let h = rows.len();
     let w = rows.iter().map(Vec::len).max().unwrap_or(0);
+    check_pivot_writes(s.doc()?.wb.sheet(sheet), row_write_ranges(at, rows.iter().map(Vec::len)))?;
     // The HTML flavour, when the host passed it: the number behind each cell's shown text. Read
     // only as far as the text's own shape, so spans in the markup can't expand without bound.
     let html = str_param(p, "html").map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();
     edit(s, |cx| {
+        cx.entry = true;
         for (ri, row) in rows.iter().enumerate() {
             for (ci, v) in row.iter().enumerate() {
                 let Some(c) = at.offset(ri as i64, ci as i64) else { continue };

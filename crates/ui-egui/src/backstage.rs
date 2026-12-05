@@ -731,7 +731,7 @@ fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcom
     let label = if web { format!("{} (.{fmt})", lang.tr("Download")) } else { lang.tr("Browse…").to_string() };
     if square_button(ui, Icon::OpenFolder, &label).clicked() && app.commit_edit(0, 0, false, false) {
         if fmt == "xlsx" {
-            if app.save_as_xlsx(true) {
+            if app.save_as_xlsx(true) || app.dialog.as_ref().is_some_and(|d| d.name() == "saveLoss") {
                 out.close = true;
             }
         } else if export_as(app, fmt) {

@@ -4,7 +4,7 @@
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::{Expr, TrimMode};
 
-use crate::eval::{Area, Ev, Evaluator, MAX_CELLS};
+use crate::eval::{Area, Ev, Evaluator, MAX_CELLS, linked_parts};
 
 /// (leading, trailing) for a trim_rows / trim_cols code.
 fn mode(code: f64) -> Result<(bool, bool), CellError> {
@@ -95,8 +95,17 @@ impl Evaluator<'_> {
                 if (h as u64) * (w as u64) > MAX_CELLS {
                     return Err(CellError::Num);
                 }
-                let values = self.block_values(a.sheet, part);
-                let ((r0, r1), (c0, c1)) = bounds(&values, w).ok_or(CellError::Calc)?;
+                let ((r0, r1), (c0, c1)) = if linked_parts(a.sheet).is_none()
+                    && let Some(nonempty) = self.host.range_nonempty_bounds(a.sheet, part)
+                {
+                    let nonempty = nonempty.ok_or(CellError::Calc)?;
+                    let row = |c: CellRef| (c.row - part.start.row) as usize;
+                    let col = |c: CellRef| (c.col - part.start.col) as usize;
+                    ((row(nonempty.start), row(nonempty.end)), (col(nonempty.start), col(nonempty.end)))
+                } else {
+                    let values = self.block_values(a.sheet, part);
+                    bounds(&values, w).ok_or(CellError::Calc)?
+                };
                 let (h_all, w_all) = (a.range.height() as usize, a.range.width() as usize);
                 let (kr0, kr1) = keep(h_all, (r0, r1), rows);
                 let (kc0, kc1) = keep(w_all, (c0, c1), cols);

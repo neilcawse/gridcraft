@@ -30,6 +30,9 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         let sh = d.wb.sheet(sheet);
         sh.is_some_and(|sh| (r.start.col..=r.end.col).all(|c| sh.value(CellRef::new(r.start.row, c)).is_text()) && r.height() > 1)
     });
+    // Inserting a header pushes every cell below it in these columns, not just the table body.
+    let footprint = if header { r } else { RangeRef::new(r.start, CellRef::new(MAX_ROWS - 1, r.end.col)) };
+    crate::cmd::edit::check_pivot_writes(d.wb.sheet(sheet), [footprint])?;
     let name = str_param(p, "name").map_or_else(|| d.wb.next_table_name(), str::to_string);
     if !gridcraft_core::valid_table_name(&name) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
@@ -116,7 +119,15 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             totals_row: false,
             columns: names
                 .into_iter()
-                .map(|n| TableColumn { name: n, totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None })
+                .map(|n| TableColumn {
+                    name: n,
+                    totals: TotalsFn::None,
+                    totals_label: None,
+                    formula: None,
+                    unique_name: None,
+                    query_field_id: None,
+                    xml: None,
+                })
                 .collect(),
             style,
             banded_rows: true,
@@ -127,6 +138,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         cx.structural = true;

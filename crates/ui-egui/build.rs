@@ -108,11 +108,6 @@ fn craft_fonts(dir: &std::path::Path, wasm: bool, required: bool) -> Result<Stri
         craft_fonts_policy::check_required(&rows)?;
     }
     let chinese = if wasm { Vec::new() } else { chinese_font_rows(&root, required)? };
-    for row in rows.iter().chain(&chinese) {
-        if craft_fonts_policy::barred(&row.family) {
-            println!("cargo::warning=craft-fonts: not embedding {} {} (repository asset policy)", row.family, row.style);
-        }
-    }
     let mut out = String::new();
     for row in craft_fonts_policy::embeddable(&rows, wasm).into_iter().chain(craft_fonts_policy::embeddable(&chinese, wasm)) {
         let path = inside(root.join(&row.file)).map_err(|e| format!("{}: {e}", row.file))?;
@@ -165,7 +160,11 @@ fn chinese_font_rows(dir: &std::path::Path, required: bool) -> Result<Vec<craft_
 fn latin_role_fonts(dir: &std::path::Path) -> Result<String, String> {
     let manifest = dir.join("fonts/latin-manifest.txt");
     println!("cargo::rerun-if-changed={}", manifest.display());
-    let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("{}: {e}", manifest.display())),
+    };
     let rows = craft_fonts_policy::parse_manifest(&text)?;
     let mut out = String::new();
     for (family, style) in [
