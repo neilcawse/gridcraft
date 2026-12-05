@@ -2123,8 +2123,87 @@ fn smartart_with_made_up() -> Vec<u8> {
         part("xl/diagrams/layout1.xml", "<layout/>"),
         part("xl/diagrams/quickStyle1.xml", "<style/>"),
         part("xl/diagrams/colors1.xml", "<colors/>"),
-        part("xl/diagrams/drawing1.xml", "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"/>"),
+        part(
+            "xl/diagrams/drawing1.xml",
+            "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"><dsp:spTree/></dsp:drawing>",
+        ),
     ])
+}
+
+#[test]
+fn check_compares_the_diagram_cache_relationship_after_saving() {
+    let source = smartart_with_made_up();
+    let limits = Options::default().relationship_limits;
+    let before = relationship_tree(&source, limits).unwrap();
+    let workbook = gridcraft_engine::io::open_bytes("t.xlsx", &source).unwrap().0;
+    let saved = gridcraft_engine::io::save_bytes(&workbook, "t.xlsx").unwrap();
+    let after = relationship_tree(&saved, limits).unwrap();
+    assert_eq!(lost_relationships(&before, &after), ["lost relationship madeUp in workbook"]);
+
+    // Remove only the cache edge from the written archive; its part still exists.
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+    let mut parts = Vec::new();
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).unwrap();
+        let mut xml = String::new();
+        file.read_to_string(&mut xml).unwrap();
+        let name = file.name().unwrap().into_owned();
+        if name.starts_with("xl/drawings/_rels/") {
+            let marker = xml.find("/relationships/diagramDrawing").unwrap();
+            let start = xml[..marker].rfind("<Relationship ").unwrap();
+            let end = marker + xml[marker..].find("/>").unwrap() + 2;
+            xml.replace_range(start..end, "");
+        }
+        parts.push((name, xml));
+    }
+    let without = relationship_tree(&zip_owned(&parts), limits).unwrap();
+    assert!(lost_relationships(&before, &without).iter().any(|line| line == "lost relationship diagramDrawing in sheet \"Data\" > drawing"));
+}
+
+/// A star GridCraft saves as a rectangle is reported in the non-gating drawing categories and
+/// the drawing audit, and leaves the gating result clean.
+#[test]
+fn check_reports_drawing_markup_losses_without_gating() {
+    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="Star 1"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="star5"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+    let source = zip_owned(&[
+        part("[Content_Types].xml", types),
+        part("_rels/.rels", rels_part(&[("rId1", "officeDocument", "xl/workbook.xml")])),
+        part(
+            "xl/workbook.xml",
+            format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheets><sheet name="Drawn" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            ),
+        ),
+        part(WB_RELS, rels_part(&[("rId1", "worksheet", "worksheets/sheet1.xml")])),
+        part(
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL_NS}"><sheetData/><drawing r:id="rId1"/></worksheet>"#
+            ),
+        ),
+        part("xl/worksheets/_rels/sheet1.xml.rels", rels_part(&[("rId1", "drawing", "../drawings/drawing1.xml")])),
+        part("xl/drawings/drawing1.xml", drawing),
+    ]);
+    let opts = Options::default();
+    let report = check_bytes("t.xlsx", &source, &opts);
+    assert!(report.is_clean(), "{report:?}");
+    let gating: Vec<_> = report.round_trip.categories.iter().map(|c| c.name).collect();
+    assert!(gating.iter().all(|c| !c.starts_with("drawing")), "{gating:?}");
+    let v = report_json(std::slice::from_ref(&report), &opts);
+    let rt = &v["files"][0]["roundTrip"];
+    let ng = rt["nonGating"].as_object().unwrap();
+    for c in ["drawings", "drawingGeometry", "drawingFill", "drawingLine", "drawingEffects", "drawingText", "drawingOther"] {
+        assert!(ng.contains_key(c), "{c} missing: {ng:?}");
+    }
+    assert_eq!(rt["nonGating"]["drawings"]["diffs"], json!(0));
+    assert_eq!(rt["nonGating"]["drawingGeometry"]["diffs"], json!(1));
+    assert_eq!(rt["drawingAudit"]["modelPresent"], json!(true));
+    assert_eq!(rt["drawingAudit"]["xmlObjects"], json!(1));
+    assert_eq!(rt["drawingAudit"]["xmlNotCompared"], json!(null));
+    assert_eq!(rt["drawingAudit"]["propertyLosses"]["drawingGeometry"], json!({"preset star5": 1}));
+    assert_eq!(v["totals"]["roundTripDiffering"], json!(0));
 }
 
 /// The relationship audit inside a default-password XLSX sees the kept SmartArt exactly as it

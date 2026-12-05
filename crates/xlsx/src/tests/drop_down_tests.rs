@@ -587,13 +587,29 @@ fn resolved_drawing(saved: &[u8]) -> (String, Vec<crate::package::Rel>, Package<
             assert!(pkg.read(&r.target).unwrap().is_some(), "dangling {} -> {}", r.id, r.target);
         }
     }
-    let mut rest = xml.as_str();
+    let mut reader = quick_xml::NsReader::from_str(&xml);
     let mut named = std::collections::HashSet::new();
-    while let Some(i) = rest.find(" r:") {
-        rest = &rest[i + 3..];
-        let (attr, tail) = rest.split_once("=\"").unwrap();
-        let id = &tail[..tail.find('"').unwrap()];
-        assert!(ids.contains(id) && named.insert(id.to_string()), "r:{attr}=\"{id}\" names no relationship or is named twice: {rels:?}");
+    loop {
+        use quick_xml::{events::Event, name::ResolveResult};
+        match reader.read_event().unwrap() {
+            Event::Start(e) | Event::Empty(e) => {
+                for a in e.attributes() {
+                    let a = a.unwrap();
+                    let (ns, local) = reader.resolver().resolve_attribute(a.key);
+                    if matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
+                        b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                    {
+                        let id = a.normalized_value(quick_xml::XmlVersion::Explicit1_0).unwrap().into_owned();
+                        assert!(
+                            ids.contains(&id) && named.insert(id.clone()),
+                            "relationship attribute {local:?}={id:?} is missing or is named twice: {rels:?}"
+                        );
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
     }
     // The SmartArt cache is named by the diagram data part's backlink, not by the drawing.
     let unnamed: Vec<_> = rels.iter().filter(|r| !named.contains(&r.id) && r.kind != "diagramDrawing").collect();

@@ -4,6 +4,7 @@ use super::rels::{lost_relationships, relationship_tree};
 use super::{
     BTreeMap, BTreeSet, Category, Cell, CellError, CellRef, Diffs, HashMap, Options, RoundTrip, Sheet, Value, Workbook, number_text, quote_sheet,
 };
+use super::{drawing_model::DrawingSnap, drawing_xml};
 use gridcraft_engine::model::Formula;
 use std::sync::Arc;
 
@@ -40,7 +41,8 @@ pub(super) fn round_trip_owned(wb: Workbook, source: &[u8], name: &str, opts: &O
 }
 
 pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name: &str, opts: &Options) -> RoundTrip {
-    let package = validate_round_trip_package(source, &bytes, opts);
+    let spreadsheetml = spreadsheetml_package(source);
+    let package = validate_round_trip_package(spreadsheetml.then_some(source), &bytes, opts);
     let snap = WorkbookSnap::from_workbook(wb);
     let back = match gridcraft_engine::io::open_bytes(name, &bytes) {
         Ok((mut b, _)) => {
@@ -48,16 +50,33 @@ pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name:
             b
         }
         Err(e) => {
-            return RoundTrip { error: Some(format!("reading the written file failed: {e}")), categories: vec![package.done()], non_gating: vec![] };
+            return RoundTrip {
+                error: Some(format!("reading the written file failed: {e}")),
+                categories: vec![package.done()],
+                ..RoundTrip::default()
+            };
         }
     };
+    let (mut drawing_audit, drawing_xml) = if spreadsheetml {
+        match (
+            drawing_xml::collect(source, &snap.theme, opts.relationship_limits),
+            drawing_xml::collect(&bytes, &back.theme, opts.relationship_limits),
+        ) {
+            (Ok(a), Ok(b)) => drawing_xml::compare(a, b, opts.max_report),
+            (Err(why), _) | (_, Err(why)) => (drawing_xml::Audit { skipped: Some(why), ..Default::default() }, vec![]),
+        }
+    } else {
+        (drawing_xml::Audit::default(), vec![])
+    };
     drop(bytes);
-    let (mut categories, non_gating) = diff_snap_with_workbook(snap, back, opts);
+    let (mut categories, mut non_gating, model_present) = diff_snap_with_workbook(snap, back, opts);
+    drawing_audit.model_present = model_present;
+    non_gating.extend(drawing_xml);
     categories.push(package.done());
-    RoundTrip { error: None, categories, non_gating }
+    RoundTrip { error: None, categories, non_gating, drawing_audit }
 }
 
-fn validate_round_trip_package(source: &[u8], bytes: &[u8], opts: &Options) -> Diffs {
+fn validate_round_trip_package(source: Option<&[u8]>, bytes: &[u8], opts: &Options) -> Diffs {
     let mut package = Diffs::new("package", opts.max_report);
     match validate_package(bytes) {
         Ok(issues) => issues.into_iter().for_each(|i| package.push(|| i)),
@@ -65,7 +84,7 @@ fn validate_round_trip_package(source: &[u8], bytes: &[u8], opts: &Options) -> D
     }
     // Relationships compare only between two SpreadsheetML packages: an XLSB's binary parts and
     // an XLS or ODS file have no counterpart in the XLSX written from them part by part.
-    if spreadsheetml_package(source) {
+    if let Some(source) = source {
         match (relationship_tree(source, opts.relationship_limits), relationship_tree(bytes, opts.relationship_limits)) {
             (Ok(before), Ok(after)) => {
                 for lost in lost_relationships(&before, &after) {
@@ -207,7 +226,7 @@ fn as_cached(v: Value) -> Value {
 /// are paired by position. The categories that don't gate follow the ones that do.
 #[cfg(test)]
 pub fn diff_workbooks(a: &Workbook, b: &Workbook, opts: &Options) -> Vec<Category> {
-    let (mut categories, non_gating) = diff_snap_with_workbook(WorkbookSnap::from_workbook(a.clone()), b.clone(), opts);
+    let (mut categories, non_gating, _) = diff_snap_with_workbook(WorkbookSnap::from_workbook(a.clone()), b.clone(), opts);
     categories.extend(non_gating);
     categories
 }
@@ -227,12 +246,14 @@ struct SheetSnap {
     pivots: usize,
     filters: FilterSnap,
     slicers: Vec<SlicerSnap>,
+    drawings: DrawingSnap,
 }
 
 struct WorkbookSnap {
     styles: gridcraft_engine::model::StyleTable,
     names: BTreeSet<String>,
     sheets: Vec<SheetSnap>,
+    theme: gridcraft_engine::model::Theme,
 }
 
 fn workbook_name_set(wb: &Workbook, project_to_xlsx: bool) -> BTreeSet<String> {
@@ -271,6 +292,7 @@ impl WorkbookSnap {
         let names = workbook_name_set(&wb, true);
         let mut slicers = slicer_snaps(&wb).into_iter();
         let styles = std::mem::take(&mut wb.styles);
+        let theme = std::mem::take(&mut wb.theme);
         let raw_sheets = std::mem::take(&mut wb.sheets);
         drop(wb);
         let mut sheets = Vec::with_capacity(raw_sheets.len());
@@ -286,6 +308,7 @@ impl WorkbookSnap {
             let pivots = pivot_count(&sh);
             let raw_name = sh.name.clone();
             let filters = FilterSnap::take(&mut sh);
+            let drawings = DrawingSnap::take(&mut sh);
             let mut cells = Vec::with_capacity(sh.cells.len());
             for (c, cell) in sh.cells.iter() {
                 cells.push((c, as_cached(cell.value.scalar()), cell.style, cell.formula.clone()));
@@ -307,9 +330,10 @@ impl WorkbookSnap {
                 pivots,
                 filters,
                 slicers: slicers.next().unwrap_or_default(),
+                drawings,
             });
         }
-        Self { styles, names, sheets }
+        Self { styles, names, sheets, theme }
     }
 }
 
@@ -371,7 +395,7 @@ fn diff_line_number_formats(
 
 /// The gating categories, then the non-gating ones (`formulaSpelling`, `filters`, `slicers`,
 /// `hiddenLines`).
-fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> (Vec<Category>, Vec<Category>) {
+fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> (Vec<Category>, Vec<Category>, bool) {
     let m = opts.max_report;
     let mut sheets = Diffs::new("sheets", m);
     let (an, bn): (Vec<&str>, Vec<&str>) =
@@ -406,12 +430,18 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
     let mut filters = Diffs::new("filters", m);
     let mut slicers = Diffs::new("slicers", m);
     let mut hidden_lines = Diffs::new("hiddenLines", m);
+    let mut drawings = Diffs::new("drawings", m);
+    let mut drawing_present = false;
 
     for (sa, partner) in a.sheets.into_iter().zip(pairs) {
-        let Some(j) = partner else { continue };
+        let Some(j) = partner else {
+            drawing_present |= sa.drawings.present();
+            sa.drawings.diff(&DrawingSnap::default(), &quote_sheet(&sa.raw_name), &mut drawings);
+            continue;
+        };
         let Some(sb_arc) = sheets_b.get_mut(j).and_then(Option::take) else { continue };
         let mut pair_cache = HashMap::new();
-        let sb = std::sync::Arc::unwrap_or_clone(sb_arc);
+        let mut sb = std::sync::Arc::unwrap_or_clone(sb_arc);
         let headers = table_headers(&sb);
         let name = quote_sheet(&sa.raw_name);
         for &(c, ref va, style_a, ref fa) in &sa.cells {
@@ -502,6 +532,15 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         diff_filters(&mut filters, &name, &sa.filters, &sb);
         diff_slicers(&mut slicers, &name, &sa.slicers, slicers_b.get(j).map_or(&[], Vec::as_slice));
         diff_hidden_lines(&mut hidden_lines, &name, &sa.inherited, &sb);
+        let drawings_b = DrawingSnap::take(&mut sb);
+        drawing_present |= sa.drawings.present() || drawings_b.present();
+        sa.drawings.diff(&drawings_b, &name, &mut drawings);
+    }
+    for sheet in sheets_b.into_iter().flatten() {
+        let mut sheet = std::sync::Arc::unwrap_or_clone(sheet);
+        let added = DrawingSnap::take(&mut sheet);
+        drawing_present |= added.present();
+        DrawingSnap::default().diff(&added, &quote_sheet(&sheet.name), &mut drawings);
     }
     let gating = vec![
         sheets.done(),
@@ -518,5 +557,9 @@ fn diff_snap_with_workbook(a: WorkbookSnap, mut b: Workbook, opts: &Options) -> 
         hyperlinks.done(),
         pivots.done(),
     ];
-    (gating, vec![spelling.done(), filters.done(), slicers.done(), hidden_lines.done()])
+    let mut non_gating = vec![spelling.done(), filters.done(), slicers.done(), hidden_lines.done()];
+    if drawing_present {
+        non_gating.push(drawings.done());
+    }
+    (gating, non_gating, drawing_present)
 }
