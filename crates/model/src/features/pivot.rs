@@ -374,7 +374,8 @@ impl PivotTable {
 
 impl PivotCachedSource {
     /// Sets new records, with each field's shared items rebuilt from them: its distinct values
-    /// in order of first appearance.
+    /// in order of first appearance. The cache is then current, so an imported `invalid` flag
+    /// (§18.10.1.67: the cache needs refreshing) no longer applies.
     pub fn set_records(&mut self, records: Vec<Vec<Value>>) {
         #[derive(PartialEq, Eq, Hash)]
         enum Key<'a> {
@@ -406,6 +407,7 @@ impl PivotCachedSource {
         }
         self.record_dates = Default::default();
         self.options.unsaved_record_count = None;
+        self.options.invalid = None;
         self.records = Some(std::sync::Arc::new(records));
     }
 }

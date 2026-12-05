@@ -381,3 +381,31 @@ fn scoped_consolidation_range_follows_renamed_sheet_and_xstring_escapes() {
     assert_eq!(c.ranges[1].source, "'Source_x0041_ Data'!Taxes");
     assert_eq!(c.pages[0][0], "Page\u{1}name");
 }
+
+/// Each broken records part warns once, saying what is wrong with it (a record that doesn't fit
+/// the cache isn't reported as invalid XML), and the report cells stay as stored.
+#[test]
+fn broken_cache_records_warn_once_with_their_reason() {
+    const CONS_REC_RELS: &str = "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels";
+    for (part, from, to, reason) in [
+        (CONS_REC_RELS, "/pivotCacheRecords\"", "/pivotTable\"", "relationship is missing or invalid"),
+        (CONS_REC_RELS, "pivotCacheRecords1.xml", "absent.xml", "are missing or could not be read"),
+        (CONS_REC, "<x v=\"2\"/>", "<n v=\"abc\"/>", "have an invalid cache item"),
+        (CONS_REC, "<x v=\"2\"/>", "<b v=\"2\"/>", "have an invalid cache item"),
+        (CONS_REC, "<x v=\"2\"/>", "<e v=\"#FOO!\"/>", "have an invalid cache item"),
+        (CONS_REC, "<x v=\"2\"/>", "<d v=\"nonsense\"/>", "have an invalid cache item"),
+        (CONS_REC, "<x v=\"2\"/>", "<x v=\"9\"/>", "name a shared item that isn't there"),
+        (CONS_REC, "<x v=\"2\"/>", "<x v=\"2/>", "can't be read"),
+    ] {
+        let (wb, report) = read_xlsx(&replace_part(part, |s| s.replacen(from, to, 1))).unwrap();
+        let warnings: Vec<&String> = report.warnings.iter().filter(|w| w.contains("PivotTable")).collect();
+        assert_eq!(warnings.len(), 1, "{to}: {warnings:?}");
+        assert!(warnings[0].contains(reason), "{to}: {warnings:?}");
+        if reason != "can't be read" {
+            assert!(!warnings[0].contains("invalid XML"), "{to}: {warnings:?}");
+        }
+        let sh = wb.sheet(1).unwrap();
+        assert_eq!(sh.pivots.len(), 1, "{to}: only the scenario PivotTable");
+        assert_eq!(sh.value(CellRef::parse("A4").unwrap()), t("Sum of Value"));
+    }
+}

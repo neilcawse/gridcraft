@@ -275,3 +275,16 @@ fn consolidation_source_sheet_deletion_marks_its_ranges_broken_without_losing_th
     assert!(report.warnings.iter().any(|w| w.contains("source \"#REF!\" can't be found")), "{:?}", report.warnings);
     assert!(gridcraft_xlsx::read_xlsx(&bytes).unwrap().0.sheet(0).unwrap().pivots.is_empty());
 }
+
+#[test]
+fn refresh_clears_an_imported_invalid_cache_flag() {
+    let mut cached = consolidation(false);
+    cached.options.invalid = Some(true);
+    let mut s = with_pivot(cached);
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(pt(&s).cached.unwrap().options.invalid, None);
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    let si = back.sheet_index("Report").unwrap();
+    assert_eq!(back.sheet(si).unwrap().pivots[0].cached.as_ref().unwrap().options.invalid, None);
+}

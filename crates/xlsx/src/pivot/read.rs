@@ -645,7 +645,12 @@ fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[PivotCacheField], declar
         let bytes = cx.pkg.read(part).ok().flatten().ok_or("are missing or could not be read")?;
         let mut records = Vec::new();
         let mut dates = BTreeMap::new();
-        let malformed = |why: &str| IoError::Xml(why.to_owned());
+        // A record that doesn't fit the cache is reported as such, not as invalid XML.
+        let why = std::cell::Cell::new(None);
+        let malformed = |w: &'static str| {
+            why.set(Some(w));
+            IoError::Xml(w.to_owned())
+        };
         let root = crate::xml::parse_streaming(&bytes, &["r"], &mut |r| {
             if (records.len() as u64 + 1).saturating_mul(fields.len() as u64) > super::MAX_RECORD_CELLS {
                 return Err(malformed("exceed the records limit"));
@@ -669,7 +674,7 @@ fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[PivotCacheField], declar
             records.push(rec);
             Ok(())
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| why.get().map_or_else(|| format!("can't be read ({e})"), str::to_owned))?;
         if root.name != "pivotCacheRecords" || root.children.iter().any(|c| c.name != "extLst") {
             return Err("have unexpected elements".into());
         }
