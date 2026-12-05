@@ -861,9 +861,9 @@ pub fn sheet_name_fault(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("A sheet name can't be blank.")
     } else if name.encode_utf16().count() > MAX_SHEET_NAME_UNITS {
-        Some("A sheet name can't be longer than 31 UTF-16 code units.")
+        Some("A sheet name can't be longer than 31 characters. Some emoji and symbols count as 2.")
     } else if name.chars().any(unsafe_xml_sheet_char) {
-        Some("A sheet name can't contain control characters U+0000–U+001F or U+FFFE/U+FFFF.")
+        Some("A sheet name can't contain line breaks, tabs or other control characters.")
     } else if name.chars().any(forbidden_in_sheet_name) {
         Some("A sheet name can't contain any of these characters: : \\ / ? * [ ]")
     } else if name.starts_with('\'') || name.ends_with('\'') {
