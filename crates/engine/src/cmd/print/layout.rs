@@ -1,19 +1,20 @@
+use super::draw::cell_look;
 use super::header_footer::HF_FIXED_SIDE_MARGIN;
+use super::text::{PAD_PX, font_for};
 use super::{
     Anchor, Borders, CellRef, Font, Json, MAX_COLS, MAX_PAGES, MAX_ROWS, Orientation, PX_TO_PT, PageOrder, PatternType, PrintSettings, RangeRef,
-    Result, Sheet, StyleId, Visibility, Workbook, bad, bool_param, split_sheet, str_param,
+    Result, Sheet, StyleId, Value, Visibility, Workbook, bad, bool_param, split_sheet, str_param,
 };
 
 /// Cells in a page block above which only stored cells are visited (not every grid position).
 pub(super) const DENSE_BLOCK: u64 = 60_000;
 
-/// Total conditional-format rule-evaluation work units allowed across one sheet's print layout
-/// blank-cell discovery passes.
-const MAX_CF_PRINT_WORK: usize = 250_000;
+/// Total conditional-format `look()` calls allowed across one sheet's print layout.
+const MAX_CF_PRINT_LOOKS: usize = 60_000;
 
-/// Windows Excel reserves 4 printer dots (0.48 pt at 600 dpi) on each edge of the cell grid,
-/// reducing the usable width and height between margins by 0.96 pt.
-pub(super) const GRID_EDGE_INSET_PT: f32 = 0.48;
+/// Modeled grid edge inset (0.48 pt, corresponding to 4 dots at 600 dpi) on each edge of the cell
+/// grid, reducing usable width and height between margins by 0.96 pt.
+pub(crate) const GRID_EDGE_INSET_PT: f32 = 0.48;
 
 // ---------------------------------------------------------------- paper
 
@@ -34,15 +35,20 @@ pub struct SheetLayout {
     pub page_h: f32,
     /// Left, right, top, bottom, header, footer margins in points.
     pub margins: [f32; 6],
-    /// Horizontal points per sheet column pixel (at 100% scale), matching Excel's Normal-font
-    /// printer digit-width geometry.
+    /// Horizontal points per sheet column pixel (at 100% scale), modeled from Normal-font
+    /// 600-dpi printer digit-width geometry.
     pub col_px_to_pt: f32,
-    /// Vertical points per sheet row pixel (at 100% scale), matching Excel's Normal-font
-    /// 600-dpi printer-to-96-dpi screen row-height ratio.
+    /// Vertical points per sheet row pixel (at 100% scale), modeled from Normal-font
+    /// 600-dpi printer-to-96-dpi screen row-height ratios.
     pub row_px_to_pt: f32,
     /// Rows without `customHeight` whose content font requires a taller 96-dpi row height than
     /// stored: sorted `(row, effective_px, cumulative_delta_px_including_row)`.
     pub(crate) row_deltas: Vec<(u32, f32, f64)>,
+    /// Sorted, disjoint inclusive ranges `(start, end)` of hidden columns in the sheet.
+    pub(crate) hidden_col_runs: Vec<(u32, u32)>,
+    /// Sorted by `(row, col)`: unwrapped text and Center Across Selection cells extending past
+    /// their own column into `[start_col, end_col]`.
+    pub(crate) text_overflows: Vec<TextOverflow>,
     pub scale: f32,
     pub area: RangeRef,
     pub row_bands: Vec<(u32, u32)>,
@@ -150,11 +156,11 @@ fn split_areas(r: &str) -> Vec<&str> {
     parts
 }
 
-/// Excel's printer column-width scale (points per model column pixel at 100% scale).
+/// Modeled printer column-width scale (points per model column pixel at 100% scale).
 ///
 /// Model column widths are stored in 96-dpi pixels assuming a 7-px screen MDW (`col_px ≈ chars × 7`).
-/// When Windows Excel prints (600-dpi device), it scales stored column widths using the workbook's
-/// Normal style font (`StyleId::DEFAULT`) maximum digit width measured at 600 dpi:
+/// To approximate Windows Excel 600-dpi print pagination, stored column widths are scaled from the
+/// workbook's Normal style font (`StyleId::DEFAULT`) maximum digit width modeled at 600 dpi:
 /// `lfHeight = round(size_pt × 600 / 72)`, `mdw_dots = round(lfHeight × digit_advance / upm)`,
 /// `mdw_pt = mdw_dots × 72 / 600`.
 pub(crate) fn excel_col_px_to_pt(wb: &Workbook) -> f32 {
@@ -178,10 +184,10 @@ pub(crate) fn excel_col_px_to_pt(wb: &Workbook) -> f32 {
     mdw_pt / 7.0
 }
 
-/// Excel's printer vertical row-height scale (points per 96-dpi sheet row pixel at 100% scale).
+/// Modeled printer vertical row-height scale (points per 96-dpi sheet row pixel at 100% scale).
 ///
-/// Windows Excel prints row heights using the ratio of the workbook Normal font's 600-dpi
-/// printer standard row height to its 96-dpi screen row height:
+/// Modeled for Windows Excel 600-dpi PDF pagination using the ratio of the workbook Normal
+/// font's modeled 600-dpi row height to its 96-dpi screen row height:
 /// - Arial 10 pt:   103 dots (12.36 pt) / 17 px => 0.72706 pt/px (~0.9694 × 0.75)
 /// - Calibri 11 pt: 121 dots (14.52 pt) / 20 px => 0.72600 pt/px (~0.9680 × 0.75)
 pub(crate) fn excel_row_px_to_pt(wb: &Workbook) -> f32 {
@@ -289,31 +295,56 @@ fn cf_look_is_printable(wb: &Workbook, look: &crate::cf::CfLook) -> bool {
     look.scale_fill.is_some() || look.bar.is_some() || look.style.as_ref().is_some_and(|s| style_ref_is_printable(wb, s))
 }
 
-fn union_anchor(sh: &Sheet, r: &mut Option<RangeRef>, a: &Anchor) {
-    let x = sh.col_left(a.cell.col) + a.dx as f64;
-    let y = sh.row_top(a.cell.row) + a.dy as f64;
-    let end_x = if a.width > 0.0 { (x + a.width as f64 - 0.01).max(x) } else { x };
-    let end_y = if a.height > 0.0 { (y + a.height as f64 - 0.01).max(y) } else { y };
-    let end = CellRef::new(sh.row_at(end_y), sh.col_at(end_x));
+/// Object bounding rectangle `(x0, y0, x1, y1)` in sheet-pixel coordinates scaled to match
+/// `objects::anchor_printed_rect`: `MoveOnly` and `Absolute` draw physical `PX_TO_PT` sizes
+/// while rows/columns print at `(col_px_to_pt, row_px_to_pt)`, so their printed footprint in
+/// grid-pixel units scales by `PX_TO_PT / px_to_pt`; width and height clamp this ratio to
+/// `>= 1.0` to conservatively avoid shrinking an object's print bounds below its sheet-pixel extent.
+fn anchor_extent_px(sh: &Sheet, row_top: impl Fn(u32) -> f64, a: &Anchor, col_px_to_pt: f32, row_px_to_pt: f32) -> (f64, f64, f64, f64) {
+    let rx = f64::from(PX_TO_PT / col_px_to_pt.max(0.01));
+    let ry = f64::from(PX_TO_PT / row_px_to_pt.max(0.01));
+    let cx = sh.col_left(a.cell.col);
+    let cy = row_top(a.cell.row);
+    let (x, y, w, h) = match a.mode {
+        gridcraft_model::AnchorMode::Absolute => (
+            cx + f64::from(a.dx) * rx,
+            cy + f64::from(a.dy) * ry,
+            f64::from(a.width.max(0.0)) * rx.max(1.0),
+            f64::from(a.height.max(0.0)) * ry.max(1.0),
+        ),
+        gridcraft_model::AnchorMode::MoveOnly => {
+            (cx + f64::from(a.dx), cy + f64::from(a.dy), f64::from(a.width.max(0.0)) * rx.max(1.0), f64::from(a.height.max(0.0)) * ry.max(1.0))
+        }
+        gridcraft_model::AnchorMode::MoveAndSize => {
+            (cx + f64::from(a.dx), cy + f64::from(a.dy), f64::from(a.width.max(0.0)), f64::from(a.height.max(0.0)))
+        }
+    };
+    (x, y, x + w, y + h)
+}
+
+fn union_anchor(sh: &Sheet, r: &mut Option<RangeRef>, a: &Anchor, col_px_to_pt: f32, row_px_to_pt: f32) {
+    let (x, y, x1, y1) = anchor_extent_px(sh, |row| sh.row_top(row), a, col_px_to_pt, row_px_to_pt);
+    let end_x = if x1 > x { (x1 - 0.01).max(x) } else { x };
+    let end_y = if y1 > y { (y1 - 0.01).max(y) } else { y };
+    let end = CellRef::new(sh.row_at(end_y.max(0.0)), sh.col_at(end_x.max(0.0)));
     let ar = RangeRef::new(a.cell, end);
     *r = Some(r.map_or(ar, |u| u.union(&ar)));
 }
 
-/// The range a sheet prints: its print area, else the used range grown to cover drawing
-/// objects. `None` when there is nothing to print.
+/// Printable cell range without workbook styles (legacy public signature).
 pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
     if let Some(a) = sh.print.print_area {
         return Some(trim_full_used(sh.used_range(), a));
     }
     let mut r = sh.used_range();
     for c in &sh.charts {
-        union_anchor(sh, &mut r, &c.anchor);
+        union_anchor(sh, &mut r, &c.anchor, PX_TO_PT, PX_TO_PT);
     }
     for i in &sh.images {
-        union_anchor(sh, &mut r, &i.anchor);
+        union_anchor(sh, &mut r, &i.anchor, PX_TO_PT, PX_TO_PT);
     }
     for s in &sh.shapes {
-        union_anchor(sh, &mut r, &s.anchor);
+        union_anchor(sh, &mut r, &s.anchor, PX_TO_PT, PX_TO_PT);
     }
     r
 }
@@ -324,32 +355,87 @@ pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
 /// alignment, or number-format styling do not expand the print range.
 pub(crate) fn sheet_print_range(wb: &Workbook, si: usize, sh: &Sheet) -> Option<RangeRef> {
     let mut cf = crate::cf::CfCache::new();
-    let mut cf_budget = MAX_CF_PRINT_WORK;
-    sheet_print_range_with_cf(wb, si, sh, &mut cf, &mut cf_budget).0
+    let mut cf_budget = MAX_CF_PRINT_LOOKS;
+    let hidden_cols = hidden_col_runs(sh);
+    sheet_print_range_with_cf(wb, si, sh, &hidden_cols, &mut cf, &mut cf_budget).0
 }
 
-type OverflowSpan = (u32, u32, u32);
+/// An unwrapped text or Center Across Selection cell on `row` whose rendered text extends into
+/// adjacent columns `[start_col, end_col]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextOverflow {
+    pub(crate) row: u32,
+    pub(crate) col: u32,
+    pub(crate) start_col: u32,
+    pub(crate) end_col: u32,
+}
+
+/// Sorted, disjoint inclusive ranges `(start, end)` of hidden columns in `sh`.
+pub(super) fn hidden_col_runs(sh: &Sheet) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for (&col, info) in &sh.cols {
+        if !info.hidden || col >= MAX_COLS {
+            continue;
+        }
+        if let Some(last) = runs.last_mut()
+            && col == last.1 + 1
+        {
+            last.1 = col;
+        } else {
+            runs.push((col, col));
+        }
+    }
+    runs
+}
+
+/// First non-hidden column `>= col` below `MAX_COLS`, jumping over contiguous hidden runs.
+pub(super) fn next_visible_col(runs: &[(u32, u32)], col: u32) -> Option<u32> {
+    if col >= MAX_COLS {
+        return None;
+    }
+    let idx = runs.partition_point(|&(_, end)| end < col);
+    let next = match runs.get(idx) {
+        Some(&(start, end)) if start <= col => end.saturating_add(1),
+        _ => col,
+    };
+    (next < MAX_COLS).then_some(next)
+}
+
+/// Last non-hidden column `<= col`, jumping over contiguous hidden runs.
+pub(super) fn prev_visible_col(runs: &[(u32, u32)], col: u32) -> Option<u32> {
+    if col >= MAX_COLS {
+        return None;
+    }
+    let idx = runs.partition_point(|&(_, end)| end < col);
+    match runs.get(idx) {
+        Some(&(start, _)) if start <= col => start.checked_sub(1),
+        _ => Some(col),
+    }
+}
 
 fn sheet_print_range_with_cf(
     wb: &Workbook,
     si: usize,
     sh: &Sheet,
+    hidden_cols: &[(u32, u32)],
     cf: &mut crate::cf::CfCache,
     cf_budget: &mut usize,
-) -> (Option<RangeRef>, Vec<OverflowSpan>) {
+) -> (Option<RangeRef>, Vec<TextOverflow>) {
     if let Some(a) = sh.print.print_area {
-        let (used, overflows) = printable_cells_range(wb, si, sh, cf, cf_budget);
+        let (used, overflows) = printable_cells_range(wb, si, sh, hidden_cols, cf, cf_budget);
         return (Some(trim_full_used(used, a)), overflows);
     }
-    let (mut r, overflows) = printable_cells_range(wb, si, sh, cf, cf_budget);
+    let (mut r, overflows) = printable_cells_range(wb, si, sh, hidden_cols, cf, cf_budget);
+    let col_px_to_pt = excel_col_px_to_pt(wb);
+    let row_px_to_pt = excel_row_px_to_pt(wb);
     for c in &sh.charts {
-        union_anchor(sh, &mut r, &c.anchor);
+        union_anchor(sh, &mut r, &c.anchor, col_px_to_pt, row_px_to_pt);
     }
     for i in &sh.images {
-        union_anchor(sh, &mut r, &i.anchor);
+        union_anchor(sh, &mut r, &i.anchor, col_px_to_pt, row_px_to_pt);
     }
     for s in &sh.shapes {
-        union_anchor(sh, &mut r, &s.anchor);
+        union_anchor(sh, &mut r, &s.anchor, col_px_to_pt, row_px_to_pt);
     }
     (r, overflows)
 }
@@ -358,9 +444,10 @@ fn printable_cells_range(
     wb: &Workbook,
     si: usize,
     sh: &Sheet,
+    hidden_cols: &[(u32, u32)],
     cf: &mut crate::cf::CfCache,
     cf_budget: &mut usize,
-) -> (Option<RangeRef>, Vec<OverflowSpan>) {
+) -> (Option<RangeRef>, Vec<TextOverflow>) {
     let mut out: Option<RangeRef> = None;
     let mut extend = |rng: RangeRef| {
         out = Some(out.map_or(rng, |u| u.union(&rng)));
@@ -420,10 +507,15 @@ fn printable_cells_range(
     }
     extend_printable_cf_cells(wb, si, sh, cf, cf_budget, &mut out);
     let overflows = if let Some(cur_out) = out {
-        let (ovs, max_col) = collect_text_overflows(wb, si, sh, cur_out.end.col, cf);
-        if max_col > cur_out.end.col {
-            out = Some(cur_out.union(&RangeRef::cell(CellRef::new(cur_out.start.row, max_col))));
+        let (ovs, min_col, max_col) = collect_text_overflows(wb, si, sh, hidden_cols, cf, cur_out.start.col, cur_out.end.col);
+        let mut updated = cur_out;
+        if min_col < updated.start.col {
+            updated = updated.union(&RangeRef::cell(CellRef::new(updated.start.row, min_col)));
         }
+        if max_col > updated.end.col {
+            updated = updated.union(&RangeRef::cell(CellRef::new(updated.start.row, max_col)));
+        }
+        out = Some(updated);
         ovs
     } else {
         Vec::new()
@@ -432,125 +524,244 @@ fn printable_cells_range(
 }
 
 /// Includes cells whose conditional format produces a visible fill, border, colour scale, or data bar.
-fn extend_printable_cf_cells(wb: &Workbook, si: usize, sh: &Sheet, cf: &mut crate::cf::CfCache, cf_budget: &mut usize, out: &mut Option<RangeRef>) {
-    if sh.cond_formats.is_empty() || *cf_budget == 0 {
+fn extend_printable_cf_cells(wb: &Workbook, si: usize, sh: &Sheet, cf: &mut crate::cf::CfCache, look_budget: &mut usize, out: &mut Option<RangeRef>) {
+    if sh.cond_formats.is_empty() {
         return;
     }
     let used = sh.used_range();
-    let (single_cells, multi_ranges) = cf.indexed_ranges(sh, si, None, |r| cf_rule_can_paint(wb, r));
-    for pos in single_cells {
-        if out.is_some_and(|u| u.contains(pos)) || sh.cells.get(pos).is_some_and(|cell| cell.has_content()) {
+    let mut seen: std::collections::HashSet<RangeRef> = std::collections::HashSet::new();
+    for cond in &sh.cond_formats {
+        if !cf_rule_can_paint(wb, &cond.rule) {
             continue;
         }
-        if *cf_budget == 0 {
-            return;
-        }
-        if cf.look_budgeted(wb, si, pos, cf_budget).is_some_and(|l| cf_look_is_printable(wb, &l)) {
-            let r = RangeRef::cell(pos);
-            *out = Some(out.map_or(r, |u| u.union(&r)));
-        }
-    }
-    for rng in multi_ranges {
-        if out.is_some_and(|u| u.contains(rng.start) && u.contains(rng.end)) {
-            continue;
-        }
-        if rng.count() <= DENSE_BLOCK {
-            for pos in rng.iter() {
-                if out.is_some_and(|u| u.contains(pos)) || sh.cells.get(pos).is_some_and(|cell| cell.has_content()) {
-                    continue;
-                }
-                if *cf_budget == 0 {
-                    return;
-                }
-                if cf.look_budgeted(wb, si, pos, cf_budget).is_some_and(|l| cf_look_is_printable(wb, &l)) {
-                    let r = RangeRef::cell(pos);
-                    *out = Some(out.map_or(r, |u| u.union(&r)));
-                }
-            }
-        } else {
-            // Sparse branch only inspects stored cells in `rng`; if every stored cell in `rng`
-            // already lies inside `out`, none can expand `out`.
-            let Some(sub) = used.and_then(|u| rng.intersection(&u)) else { continue };
-            if out.is_some_and(|u| u.contains(sub.start) && u.contains(sub.end)) {
+        for &rng in &cond.ranges {
+            if !seen.insert(rng) {
                 continue;
             }
-            for (pos, cell) in sh.cells.iter_range(sub) {
-                if out.is_some_and(|u| u.contains(pos)) || cell.has_content() {
+            if out.is_some_and(|u| u.contains(rng.start) && u.contains(rng.end)) {
+                continue;
+            }
+            if rng.count() <= DENSE_BLOCK {
+                if *look_budget == 0 {
+                    *out = Some(out.map_or(rng, |u| u.union(&rng)));
                     continue;
                 }
-                if *cf_budget == 0 {
-                    return;
+                let mut exhausted = false;
+                for pos in rng.iter() {
+                    if out.is_some_and(|u| u.contains(pos)) || sh.cells.get(pos).is_some_and(|cell| cell.has_content()) {
+                        continue;
+                    }
+                    if *look_budget == 0 {
+                        exhausted = true;
+                        break;
+                    }
+                    *look_budget -= 1;
+                    if cf.look(wb, si, pos).is_some_and(|l| cf_look_is_printable(wb, &l)) {
+                        let r = RangeRef::cell(pos);
+                        *out = Some(out.map_or(r, |u| u.union(&r)));
+                    }
                 }
-                if cf.look_budgeted(wb, si, pos, cf_budget).is_some_and(|l| cf_look_is_printable(wb, &l)) {
-                    let r = RangeRef::cell(pos);
-                    *out = Some(out.map_or(r, |u| u.union(&r)));
+                if exhausted {
+                    *out = Some(out.map_or(rng, |u| u.union(&rng)));
+                }
+            } else {
+                let Some(sub) = used.and_then(|u| rng.intersection(&u)) else { continue };
+                if out.is_some_and(|u| u.contains(sub.start) && u.contains(sub.end)) {
+                    continue;
+                }
+                if *look_budget == 0 {
+                    *out = Some(out.map_or(sub, |u| u.union(&sub)));
+                    continue;
+                }
+                let mut exhausted = false;
+                for (pos, cell) in sh.cells.iter_range(sub) {
+                    if out.is_some_and(|u| u.contains(pos)) || cell.has_content() {
+                        continue;
+                    }
+                    if *look_budget == 0 {
+                        exhausted = true;
+                        break;
+                    }
+                    *look_budget -= 1;
+                    if cf.look(wb, si, pos).is_some_and(|l| cf_look_is_printable(wb, &l)) {
+                        let r = RangeRef::cell(pos);
+                        *out = Some(out.map_or(r, |u| u.union(&r)));
+                    }
+                }
+                if exhausted {
+                    *out = Some(out.map_or(sub, |u| u.union(&sub)));
                 }
             }
         }
     }
 }
 
-/// Collects rightward overflow spans of unwrapped text cells into empty neighbours and returns
-/// the furthest column reached beyond `initial_max_col`.
-fn collect_text_overflows(wb: &Workbook, si: usize, sh: &Sheet, initial_max_col: u32, cf: &mut crate::cf::CfCache) -> (Vec<OverflowSpan>, u32) {
+/// Collects overflow spans of unwrapped text and Center Across Selection cells into empty
+/// neighbours and returns `(overflows, min_col, max_col)` with the leftmost and rightmost columns
+/// reached beyond `initial_min_col..=initial_max_col`.
+fn collect_text_overflows(
+    wb: &Workbook,
+    si: usize,
+    sh: &Sheet,
+    hidden_cols: &[(u32, u32)],
+    cf: &mut crate::cf::CfCache,
+    initial_min_col: u32,
+    initial_max_col: u32,
+) -> (Vec<TextOverflow>, u32, u32) {
+    const MAX_INDEXED_MERGE_ROWS: u32 = 64;
+    let mut merges_by_row: std::collections::HashMap<u32, Vec<(u32, u32)>> = std::collections::HashMap::new();
+    let mut tall_merges: Vec<RangeRef> = Vec::new();
+    for &m in &sh.merges {
+        if m.end.row.saturating_sub(m.start.row) < MAX_INDEXED_MERGE_ROWS {
+            for r in m.start.row..=m.end.row {
+                merges_by_row.entry(r).or_default().push((m.start.col, m.end.col));
+            }
+        } else {
+            tall_merges.push(m);
+        }
+    }
+    for spans in merges_by_row.values_mut() {
+        spans.sort_unstable_by_key(|&(c0, _)| c0);
+    }
+    let col_in_row_merges = |row_merges: &[(u32, u32)], row: u32, col: u32| -> bool {
+        let idx = row_merges.partition_point(|&(_, c1)| c1 < col);
+        if row_merges.get(idx).is_some_and(|&(c0, _)| c0 <= col) {
+            return true;
+        }
+        !tall_merges.is_empty() && tall_merges.iter().any(|m| m.contains(CellRef::new(row, col)))
+    };
     let col_kx = excel_col_px_to_pt(wb);
-    let pad = 2.0 * PX_TO_PT;
+    let pad = PAD_PX * PX_TO_PT;
     let mut overflows = Vec::new();
+    let mut min_col = initial_min_col;
     let mut max_col = initial_max_col;
     for (pos, cell) in sh.cells.iter() {
-        if sh.is_row_hidden(pos.row) || sh.is_col_hidden(pos.col) {
+        let col_width = sh.col_width(pos.col);
+        if !cell.has_content() || col_width <= 0.0 || sh.row_height(pos.row) <= 0.0 {
             continue;
         }
-        if !matches!(&cell.value, gridcraft_core::Value::Text(_)) && !sh.show_formulas {
+        // Measure the same font and number format as the renderer (#2333).
+        let look;
+        let st = if !sh.cond_formats.is_empty() || sh.table_at(pos).is_some() {
+            look = cell_look(wb, si, sh, pos, cf);
+            if look.cf.as_ref().is_some_and(|l| l.hide_value) {
+                continue;
+            }
+            &look.style
+        } else {
+            wb.styles.get(sh.style_id(pos))
+        };
+        if st.align.h == super::HAlign::CenterAcross {
+            if (!sh.show_formulas && cell.value.is_empty()) || st.align.wrap || st.align.rotation != 0 {
+                continue;
+            }
+            let row_merges = merges_by_row.get(&pos.row).map(Vec::as_slice).unwrap_or(&[]);
+            if col_in_row_merges(row_merges, pos.row, pos.col) {
+                continue;
+            }
+            let mut ext = 0.0f32;
+            let mut col = pos.col + 1;
+            let mut reached = pos.col;
+            while ext < 20_000.0 {
+                let Some(vcol) = next_visible_col(hidden_cols, col) else {
+                    break;
+                };
+                let nc = CellRef::new(pos.row, vcol);
+                if sh.value_ref(nc).is_some_and(|v| !v.is_empty())
+                    || col_in_row_merges(row_merges, pos.row, vcol)
+                    || wb.styles.get(sh.style_id(nc)).align.h != super::HAlign::CenterAcross
+                {
+                    break;
+                }
+                reached = vcol;
+                ext += sh.col_width(vcol);
+                col = vcol + 1;
+            }
+            if reached > pos.col {
+                overflows.push(TextOverflow { row: pos.row, col: pos.col, start_col: pos.col, end_col: reached });
+                max_col = max_col.max(reached);
+                continue;
+            }
+        }
+        if !matches!(&cell.value, Value::Text(_) | Value::Bool(_) | Value::Error(_)) && !sh.show_formulas {
             continue;
         }
-        let st = wb.styles.get(sh.style_id(pos));
-        if st.align.wrap
-            || st.align.shrink
-            || st.align.rotation != 0
-            || matches!(st.align.h, super::HAlign::Fill | super::HAlign::Right | super::HAlign::CenterAcross)
-        {
+        if st.align.wrap || st.align.shrink || st.align.rotation != 0 || st.align.h == super::HAlign::Fill {
             continue;
         }
-        let cell_w = sh.col_width(pos.col) * col_kx;
+        let cell_w = col_width * col_kx;
         let text = if sh.show_formulas {
-            crate::display::cell_text_with_cf(wb, si, sh, pos, cf)
+            crate::display::cell_text(wb, sh, pos)
         } else {
             crate::display::value_text_as(wb, &cell.value, st.num_fmt.display_code(wb.region))
         };
         let text = text.replace(['\n', '\r'], " ");
         let size = st.font.size.clamp(1.0, 409.0);
-        if text.is_empty() || (text.len() as f32) * size * 0.85 <= cell_w || sh.merges.iter().any(|m| m.contains(pos)) {
+        let indent = st.align.indent as f32 * 9.0 * PX_TO_PT;
+        if text.is_empty() || (text.len() as f32) * size * 0.85 + 2.0 * pad + indent <= cell_w {
             continue;
         }
-        let font = Font::styled(Font::family_for(&st.font.name), st.font.bold, st.font.italic);
-        let indent = st.align.indent as f32 * 9.0 * PX_TO_PT;
-        let excess = gridcraft_pdf::text_width(font, size, &text) + 2.0 * pad + indent - cell_w;
+        let row_merges = merges_by_row.get(&pos.row).map(Vec::as_slice).unwrap_or(&[]);
+        if col_in_row_merges(row_merges, pos.row, pos.col) {
+            continue;
+        }
+        let direction = super::text::text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
+        let h_align = super::text::text_align(st.align.h, &cell.value, direction, sh.right_to_left);
+        let font = font_for(st);
+        let excess = gridcraft_pdf::text_width_with_direction(font, size, &text, direction) + 2.0 * pad + indent - cell_w;
         if excess <= 0.5 {
             continue;
         }
-        let mut rem = if matches!(st.align.h, super::HAlign::Center | super::HAlign::Distributed) { excess / 2.0 } else { excess };
-        let mut col = pos.col + 1;
-        let mut reached = pos.col;
-        while rem > 0.5 && col < MAX_COLS {
-            let nc = CellRef::new(pos.row, col);
-            if sh.is_col_hidden(col) {
-                col += 1;
-                continue;
+        let grow_right = |mut rem: f32| -> u32 {
+            let mut col = pos.col + 1;
+            let mut reached = pos.col;
+            while rem > 0.5 {
+                let Some(vcol) = next_visible_col(hidden_cols, col) else {
+                    break;
+                };
+                let nc = CellRef::new(pos.row, vcol);
+                if sh.value_ref(nc).is_some_and(|v| !v.is_empty()) || col_in_row_merges(row_merges, pos.row, vcol) {
+                    break;
+                }
+                reached = vcol;
+                rem -= sh.col_width(vcol) * col_kx;
+                col = vcol + 1;
             }
-            if sh.value_ref(nc).is_some_and(|v| !v.is_empty()) || sh.merges.iter().any(|m| m.contains(nc)) {
-                break;
+            reached
+        };
+        let grow_left = |mut rem: f32| -> u32 {
+            let mut col = pos.col.checked_sub(1);
+            let mut reached = pos.col;
+            while rem > 0.5 {
+                let Some(raw_col) = col else {
+                    break;
+                };
+                let Some(vcol) = prev_visible_col(hidden_cols, raw_col) else {
+                    break;
+                };
+                let nc = CellRef::new(pos.row, vcol);
+                if sh.value_ref(nc).is_some_and(|v| !v.is_empty()) || col_in_row_merges(row_merges, pos.row, vcol) {
+                    break;
+                }
+                reached = vcol;
+                rem -= sh.col_width(vcol) * col_kx;
+                col = vcol.checked_sub(1);
             }
-            reached = col;
-            rem -= sh.col_width(col) * col_kx;
-            col += 1;
-        }
-        if reached > pos.col {
-            overflows.push((pos.row, pos.col, reached));
-            max_col = max_col.max(reached);
+            reached
+        };
+        let (start_col, end_col) = match h_align {
+            super::HAlign::Right => (grow_left(excess), pos.col),
+            super::HAlign::Center => (grow_left(excess / 2.0), grow_right(excess / 2.0)),
+            _ => (pos.col, grow_right(excess)),
+        };
+        if start_col < pos.col || end_col > pos.col {
+            overflows.push(TextOverflow { row: pos.row, col: pos.col, start_col, end_col });
+            min_col = min_col.min(start_col);
+            max_col = max_col.max(end_col);
         }
     }
-    (overflows, max_col)
+    overflows.sort_unstable_by_key(|o| (o.row, o.col));
+    (overflows, min_col, max_col)
 }
 
 /// True when page `(rband, cband)` contains at least one printable cell, visible style, merge,
@@ -561,13 +772,14 @@ fn page_has_content(
     wb: &Workbook,
     si: usize,
     sh: &Sheet,
+    lay: Option<&SheetLayout>,
     rband: (u32, u32),
     cband: (u32, u32),
-    overflows: &[OverflowSpan],
+    overflows: &[TextOverflow],
     cf: &mut crate::cf::CfCache,
-    cf_budget: &mut usize,
+    look_budget: &mut usize,
 ) -> bool {
-    if overflows.iter().any(|&(r, c0, c1)| r >= rband.0 && r <= rband.1 && c1 >= cband.0 && c0 <= cband.1) {
+    if overflows.iter().any(|o| o.row >= rband.0 && o.row <= rband.1 && o.end_col >= cband.0 && o.start_col <= cband.1) {
         return true;
     }
     let block = RangeRef::new(CellRef::new(rband.0, cband.0), CellRef::new(rband.1, cband.1));
@@ -614,44 +826,51 @@ fn page_has_content(
             }
         }
     }
-    if !sh.cond_formats.is_empty() && *cf_budget > 0 {
-        let (single_cells, multi_subs) = cf.indexed_ranges(sh, si, Some(block), |r| cf_rule_can_paint(wb, r));
-        for pos in single_cells {
-            if *cf_budget == 0 {
-                break;
+    if !sh.cond_formats.is_empty() {
+        let mut seen: std::collections::HashSet<RangeRef> = std::collections::HashSet::new();
+        for cond in &sh.cond_formats {
+            if !cf_rule_can_paint(wb, &cond.rule) {
+                continue;
             }
-            if cf.look_budgeted(wb, si, pos, cf_budget).is_some_and(|l| cf_look_is_printable(wb, &l)) {
-                return true;
-            }
-        }
-        'cf: for sub in multi_subs {
-            if sub.count() <= DENSE_BLOCK {
-                for pos in sub.iter() {
-                    if *cf_budget == 0 {
-                        break 'cf;
-                    }
-                    if cf.look_budgeted(wb, si, pos, cf_budget).is_some_and(|l| cf_look_is_printable(wb, &l)) {
-                        return true;
-                    }
+            for &rng in &cond.ranges {
+                let Some(sub) = rng.intersection(&block) else { continue };
+                if !seen.insert(sub) {
+                    continue;
                 }
-            } else {
-                for (pos, _) in sh.cells.iter_range(sub) {
-                    if *cf_budget == 0 {
-                        break 'cf;
+                if sub.count() <= DENSE_BLOCK {
+                    for pos in sub.iter() {
+                        if *look_budget == 0 {
+                            return true;
+                        }
+                        *look_budget -= 1;
+                        if cf.look(wb, si, pos).is_some_and(|l| cf_look_is_printable(wb, &l)) {
+                            return true;
+                        }
                     }
-                    if cf.look_budgeted(wb, si, pos, cf_budget).is_some_and(|l| cf_look_is_printable(wb, &l)) {
-                        return true;
+                } else {
+                    for (pos, _) in sh.cells.iter_range(sub) {
+                        if *look_budget == 0 {
+                            return true;
+                        }
+                        *look_budget -= 1;
+                        if cf.look(wb, si, pos).is_some_and(|l| cf_look_is_printable(wb, &l)) {
+                            return true;
+                        }
                     }
                 }
             }
         }
     }
-    let (sx0, sy0) = (sh.col_left(block.start.col), sh.row_top(block.start.row));
-    let (sx1, sy1) = (sh.col_left(block.end.col.saturating_add(1)), sh.row_top(block.end.row.saturating_add(1)));
+    let (col_px_to_pt, row_px_to_pt) = lay.map_or_else(|| (excel_col_px_to_pt(wb), excel_row_px_to_pt(wb)), |l| (l.col_px_to_pt, l.row_px_to_pt));
+    let row_top = |r: u32| lay.map_or_else(|| sh.row_top(r), |l| l.row_top(sh, r));
+    let (sx0, sy0) = (sh.col_left(block.start.col), row_top(block.start.row));
+    let (sx1, sy1) = (sh.col_left(block.end.col.saturating_add(1)), row_top(block.end.row.saturating_add(1)));
     let hits_anchor = |a: &Anchor| {
-        let x = sh.col_left(a.cell.col) + a.dx as f64;
-        let y = sh.row_top(a.cell.row) + a.dy as f64;
-        a.width > 0.0 && a.height > 0.0 && x < sx1 && x + a.width as f64 > sx0 && y < sy1 && y + a.height as f64 > sy0
+        if a.width <= 0.0 || a.height <= 0.0 {
+            return false;
+        }
+        let (x0, y0, x1, y1) = anchor_extent_px(sh, row_top, a, col_px_to_pt, row_px_to_pt);
+        x0 < sx1 && x1 > sx0 && y0 < sy1 && y1 > sy0
     };
     sh.charts.iter().any(|c| hits_anchor(&c.anchor))
         || sh.images.iter().any(|i| hits_anchor(&i.anchor))
@@ -748,14 +967,15 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
         }
     }
     let mut cf = crate::cf::CfCache::new();
-    let mut cf_budget = MAX_CF_PRINT_WORK;
+    let mut cf_budget = MAX_CF_PRINT_LOOKS;
+    let hidden_col_runs = hidden_col_runs(sh);
     let (area, overflows) = match range_override {
         Some(r) => {
-            let (used, ov) = printable_cells_range(wb, si, sh, &mut cf, &mut cf_budget);
+            let (used, ov) = printable_cells_range(wb, si, sh, &hidden_col_runs, &mut cf, &mut cf_budget);
             (trim_full_used(used, r), ov)
         }
         None => {
-            let (used, ov) = sheet_print_range_with_cf(wb, si, sh, &mut cf, &mut cf_budget);
+            let (used, ov) = sheet_print_range_with_cf(wb, si, sh, &hidden_col_runs, &mut cf, &mut cf_budget);
             (used.unwrap_or(RangeRef::cell(CellRef::new(0, 0))), ov)
         }
     };
@@ -787,6 +1007,8 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
         col_px_to_pt,
         row_px_to_pt,
         row_deltas,
+        hidden_col_runs,
+        text_overflows: overflows,
         scale: (st.scale.clamp(10, 400) as f32) / 100.0,
         area,
         row_bands: vec![],
@@ -814,7 +1036,7 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
             while lay.pages.len() > 1 {
                 let Some(&(ri, ci)) = lay.pages.last() else { break };
                 let (Some(&rb), Some(&cb)) = (lay.row_bands.get(ri), lay.col_bands.get(ci)) else { break };
-                if page_has_content(wb, si, sh, rb, cb, &overflows, &mut cf, &mut cf_budget) {
+                if page_has_content(wb, si, sh, Some(lay), rb, cb, &lay.text_overflows, &mut cf, &mut cf_budget) {
                     break;
                 }
                 lay.pages.pop();
@@ -868,7 +1090,7 @@ pub(crate) fn page_sequence(rows: usize, cols: usize, order: PageOrder, cap: usi
 }
 
 /// Inclusive-start/end index spans of the pages along one axis.
-pub(crate) type Bands = Vec<(u32, u32)>;
+pub type Bands = Vec<(u32, u32)>;
 
 /// Splits a layout's area into row and column bands that fit its pages (at most `cap` of each),
 /// honouring manual breaks (when `lay.manual_breaks`), print headings and repeated titles. The
@@ -908,15 +1130,44 @@ pub(crate) fn split_bands(sh: &Sheet, lay: &SheetLayout, cap: usize) -> (Bands, 
     (rows, cols)
 }
 
+/// Page bands for the grid's editing overlay, extending only the last printed bands to their
+/// actual printable capacity. The original layout, print area, scale and page sequence stay intact.
+pub fn page_break_bands(sh: &Sheet, lay: &SheetLayout) -> (Bands, Bands) {
+    let (Some(row), Some(col)) = (lay.row_bands.last(), lay.col_bands.last()) else { return (Vec::new(), Vec::new()) };
+    let mut tail = lay.clone();
+    tail.area = RangeRef::new(CellRef::new(row.0, col.0), CellRef::new(MAX_ROWS - 1, MAX_COLS - 1));
+    let (rows, cols) = split_bands(sh, &tail, 1);
+    let mut out_rows = lay.row_bands.clone();
+    let mut out_cols = lay.col_bands.clone();
+    if let (Some(last), Some(extended)) = (out_rows.last_mut(), rows.first()) {
+        *last = *extended;
+    }
+    if let (Some(last), Some(extended)) = (out_cols.last_mut(), cols.first()) {
+        *last = *extended;
+    }
+    (out_rows, out_cols)
+}
+
 /// Lays out every sheet a print command covers.
 pub fn layouts(wb: &Workbook, opts: &PrintOptions) -> Vec<SheetLayout> {
     let mut out = Vec::new();
     let mut pages = 0usize;
     let sheets: Vec<usize> = if opts.all_sheets {
-        (0..wb.sheets.len()).filter(|i| wb.sheet(*i).is_some_and(|s| s.visibility == Visibility::Visible)).collect()
+        let visible: Vec<usize> = (0..wb.sheets.len()).filter(|i| wb.sheet(*i).is_some_and(|s| s.visibility == Visibility::Visible)).collect();
+        // Sheets left out of workbook printing are skipped, unless that would leave none. A range
+        // given for the active sheet is asked for explicitly, so that sheet prints regardless.
+        if visible.iter().all(|i| wb.sheet(*i).is_some_and(|s| s.print.excluded)) {
+            visible
+        } else {
+            let keep = |i: usize| (i == wb.active_sheet() && !opts.ranges.is_empty()) || wb.sheet(i).is_some_and(|s| !s.print.excluded);
+            visible.into_iter().filter(|i| keep(*i)).collect()
+        }
     } else {
         vec![wb.active_sheet()]
     };
+    // When every sheet is empty, one blank page: the active sheet's if it would print, else the
+    // first sheet that would (never one left out of workbook printing).
+    let fallback = if sheets.contains(&wb.active_sheet()) { wb.active_sheet() } else { sheets.first().copied().unwrap_or(wb.active_sheet()) };
     for si in sheets {
         if pages >= MAX_PAGES {
             break;
@@ -938,7 +1189,7 @@ pub fn layouts(wb: &Workbook, opts: &PrintOptions) -> Vec<SheetLayout> {
         }
     }
     if out.is_empty() && opts.all_sheets {
-        out.extend(layout_sheet(wb, wb.active_sheet(), opts, None));
+        out.extend(layout_sheet(wb, fallback, opts, None));
     }
     out
 }
@@ -988,13 +1239,13 @@ mod tests {
             stop_if_true: false,
         });
         let mut cf = crate::cf::CfCache::new();
-        let mut budget = MAX_CF_PRINT_WORK;
+        let mut budget = MAX_CF_PRINT_LOOKS;
         let sh_ref = wb.sheet(0).unwrap();
         let mut out = None;
         extend_printable_cf_cells(&wb, 0, sh_ref, &mut cf, &mut budget, &mut out);
         assert_eq!(
             budget,
-            MAX_CF_PRINT_WORK - 49_999,
+            MAX_CF_PRINT_LOOKS - 49_999,
             "2,000 repeated A1:Y2000 ranges must deduplicate to one pass and skip populated A1 before spending budget"
         );
 
@@ -1016,8 +1267,47 @@ mod tests {
         let range = sheet_print_range(&wb, 0, sh).unwrap();
         assert_eq!(range.end.row, 0, "hidden row with row-level fill must not expand print range");
         let mut cf = crate::cf::CfCache::new();
-        let mut budget = MAX_CF_PRINT_WORK;
-        assert!(!page_has_content(&wb, 0, sh, (100, 160), (0, 5), &[], &mut cf, &mut budget));
+        let mut budget = MAX_CF_PRINT_LOOKS;
+        assert!(!page_has_content(&wb, 0, sh, None, (100, 160), (0, 5), &[], &mut cf, &mut budget));
+    }
+
+    #[test]
+    fn cf_budget_exhaustion_conservatively_retains_cf_only_trailing_page() {
+        let mut wb = Workbook::new();
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
+        let sh = wb.sheet_mut(0).unwrap();
+        // Sparse L-shaped sheet -> 2x2 bands with trailing page (1, 1) holding no cell values.
+        for r in 0..60 {
+            sh.set_value(CellRef::new(r, 0), gridcraft_core::Value::Number(r as f64));
+        }
+        sh.set_value(CellRef::new(0, 11), gridcraft_core::Value::text("Wide header"));
+        // Rule 1: 59,980 non-matching cells outside A1:L60 leave only 20 CF looks in the sheet budget.
+        sh.cond_formats.push(gridcraft_model::CondFormat {
+            ranges: vec![RangeRef::new(CellRef::new(60, 0), CellRef::new(3058, 19))],
+            rule: gridcraft_model::CfRule::CellIs { op: gridcraft_model::CfOperator::Equal, a: "999".into(), b: None, style: Box::new(fill.clone()) },
+            priority: 1,
+            stop_if_true: false,
+        });
+        // Rule 2: CF range on trailing page (1, 1) with >20 cells where only the last cell matches.
+        sh.cond_formats.push(gridcraft_model::CondFormat {
+            ranges: vec![RangeRef::new(CellRef::new(45, 9), CellRef::new(59, 11))],
+            rule: gridcraft_model::CfRule::Expression { formula: "AND(ROW()=60,COLUMN()=12)".into(), style: Box::new(fill) },
+            priority: 2,
+            stop_if_true: false,
+        });
+        let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+        assert_eq!(lay.row_bands.len(), 2);
+        assert_eq!(lay.col_bands.len(), 2);
+        assert_eq!(lay.pages.len(), 4, "exhausting CF look budget must conservatively retain CF-only trailing page (1, 1)");
+
+        // Direct check: exhausting the budget both mid-scan and at budget == 0 returns true.
+        let sh_ref = wb.sheet(0).unwrap();
+        let mut cf = crate::cf::CfCache::new();
+        let mut small_budget = 5;
+        assert!(page_has_content(&wb, 0, sh_ref, Some(&lay), lay.row_bands[1], lay.col_bands[1], &[], &mut cf, &mut small_budget));
+        assert_eq!(small_budget, 0);
+        let mut zero_budget = 0;
+        assert!(page_has_content(&wb, 0, sh_ref, Some(&lay), lay.row_bands[1], lay.col_bands[1], &[], &mut cf, &mut zero_budget));
     }
 
     fn minimal_xlsx_with_sheet_xml(sheet_xml: &str, styles_xml: &str) -> Vec<u8> {
@@ -1055,10 +1345,10 @@ mod tests {
 
     #[test]
     #[allow(clippy::disallowed_methods)] // tests run only off wasm, where the clock exists
-    fn hostile_10k_single_cells_x_400_blanks_rules_print_and_pdf_fast() {
-        // (1) Via XLSX parse: 10,000 distinct single cells x 400 containsBlanks rules with solid fill.
+    fn hostile_10k_single_cells_x_401_blanks_rules_print_and_pdf_fast() {
+        // (1) Via XLSX parse: 10,000 distinct single cells x 401 containsBlanks rules with solid fill.
         let sq = (1..=10_000).map(|r| format!("A{r}")).collect::<Vec<_>>().join(" ");
-        let rules = r#"<cfRule type="containsBlanks" dxfId="0" priority="1"/>"#.repeat(400);
+        let rules = r#"<cfRule type="containsBlanks" dxfId="0" priority="1"/>"#.repeat(401);
         let sheet_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1"><v>42</v></c></row></sheetData><conditionalFormatting sqref="{sq}">{rules}</conditionalFormatting></worksheet>"#
         );
@@ -1066,13 +1356,15 @@ mod tests {
         let xlsx = minimal_xlsx_with_sheet_xml(&sheet_xml, styles_xml);
 
         let t0 = std::time::Instant::now();
-        let (wb_parsed, _) = gridcraft_xlsx::read_xlsx(&xlsx).unwrap();
-        assert_eq!(wb_parsed.sheets[0].cond_formats.len(), 10, "parse cap must keep 10 rules (100,000 range entries)");
+        let (wb_parsed, report) = gridcraft_xlsx::read_xlsx(&xlsx).unwrap();
+        assert_eq!(wb_parsed.sheets[0].cond_formats.len(), 400, "parse cap must keep 4,000,000 range entries");
+        assert!(report.warnings.iter().any(|w| w.contains("4000000 kept range entries were dropped")), "{:?}", report.warnings);
         let lay_parsed = layout_sheet(&wb_parsed, 0, &PrintOptions::default(), None).unwrap();
         let pdf_parsed = super::super::render_pdf(&wb_parsed, &[lay_parsed], "hostile.xlsx", "").unwrap();
         let parsed_elapsed = t0.elapsed();
         assert!(pdf_parsed.bytes.starts_with(b"%PDF-"));
         assert!(parsed_elapsed.as_secs_f64() < 2.0, "XLSX-parsed hostile sheet took {:?}", parsed_elapsed);
+        drop(wb_parsed);
 
         // (2) Directly in Workbook model (bypassing parse cap): all 400 rules x 10,000 single cells = 4,000,000 range entries.
         let mut wb_direct = Workbook::new();
@@ -1094,5 +1386,90 @@ mod tests {
         let direct_elapsed = t1.elapsed();
         assert!(pdf_direct.bytes.starts_with(b"%PDF-"));
         assert!(direct_elapsed.as_secs_f64() < 2.0, "direct hostile Workbook took {:?}", direct_elapsed);
+    }
+
+    #[test]
+    fn cf_budget_exhaustion_preserves_unscanned_cf_ranges_in_print_area() {
+        let mut wb = Workbook::new();
+        let fill = gridcraft_model::Style { fill: gridcraft_model::Fill::solid(gridcraft_model::Color::Rgb(0xFFCC00)), ..Default::default() };
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Top"));
+        // Rule 1: 60,000 non-matching lookups (A100:T3099) exhaust the entire sheet CF look budget.
+        sh.cond_formats.push(gridcraft_model::CondFormat {
+            ranges: vec![RangeRef::new(CellRef::new(99, 0), CellRef::new(3098, 19))],
+            rule: gridcraft_model::CfRule::CellIs { op: gridcraft_model::CfOperator::Equal, a: "999".into(), b: None, style: Box::new(fill.clone()) },
+            priority: 1,
+            stop_if_true: false,
+        });
+        // Rule 2: Blanks rule filling L60 (row 59, col 11), encountered after budget reaches 0.
+        let l60 = CellRef::new(59, 11);
+        sh.cond_formats.push(gridcraft_model::CondFormat {
+            ranges: vec![RangeRef::cell(l60)],
+            rule: gridcraft_model::CfRule::Blanks { style: Box::new(fill) },
+            priority: 2,
+            stop_if_true: false,
+        });
+        let sh_ref = wb.sheet(0).unwrap();
+        let range = sheet_print_range(&wb, 0, sh_ref).unwrap();
+        assert!(range.contains(l60), "sheet_print_range {range:?} must conservatively cover unscanned CF cell L60");
+        let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+        assert!(lay.area.contains(l60), "lay.area {:?} must conservatively cover unscanned CF cell L60", lay.area);
+    }
+
+    #[test]
+    fn move_only_and_absolute_anchors_are_not_clipped_at_bottom_of_print_range() {
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).unwrap();
+        sh.set_value(CellRef::new(0, 0), gridcraft_core::Value::text("A"));
+        sh.shapes.push(gridcraft_model::Shape {
+            id: 1,
+            kind: gridcraft_model::ShapeKind::Rectangle,
+            anchor: Anchor { cell: CellRef::new(0, 0), dx: 0.0, dy: 0.0, width: 80.0, height: 298.0, mode: gridcraft_model::AnchorMode::MoveOnly },
+            fill: gridcraft_model::Color::Rgb(0x336699),
+            line: gridcraft_model::Color::Auto,
+            text: String::new(),
+            format: gridcraft_model::ShapeFormat::default(),
+            rotation: 0.0,
+            math: gridcraft_model::EquationCache::default(),
+        });
+        let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+        let sh_ref = wb.sheet(0).unwrap();
+        let area_bottom_pt = lay.row_top(sh_ref, lay.area.end.row + 1) * f64::from(lay.ky());
+        let shape_bottom_pt = 298.0 * f64::from(PX_TO_PT * lay.scale);
+        assert!(
+            area_bottom_pt >= shape_bottom_pt,
+            "MoveOnly shape bottom ({shape_bottom_pt}pt) must not exceed printed area bottom ({area_bottom_pt}pt)"
+        );
+
+        // Trailing page containing only the printed overhang of a MoveOnly shape must not be trimmed.
+        let mut wb2 = Workbook::new();
+        wb2.sheet_mut(0).unwrap().set_value(CellRef::new(0, 0), gridcraft_core::Value::text("Top"));
+        // Pick a shape height whose raw pixels end on page 1, while printed height (h * k/ky) crosses onto page 2.
+        let lay1 = layout_sheet(&wb2, 0, &PrintOptions::default(), None).unwrap();
+        let avail_h_px = f64::from(lay1.avail().1 / lay1.ky());
+        let sh2 = wb2.sheet(0).unwrap();
+        let page1_rows = (avail_h_px / f64::from(sh2.default_row_height)).floor() as u32;
+        let page1_bottom_px = sh2.row_top(page1_rows);
+        let overhang_h = (page1_bottom_px - 4.0) as f32;
+        wb2.sheet_mut(0).unwrap().shapes.push(gridcraft_model::Shape {
+            id: 2,
+            kind: gridcraft_model::ShapeKind::Rectangle,
+            anchor: Anchor {
+                cell: CellRef::new(0, 0),
+                dx: 0.0,
+                dy: 0.0,
+                width: 80.0,
+                height: overhang_h,
+                mode: gridcraft_model::AnchorMode::MoveOnly,
+            },
+            fill: gridcraft_model::Color::Rgb(0x336699),
+            line: gridcraft_model::Color::Auto,
+            text: String::new(),
+            format: gridcraft_model::ShapeFormat::default(),
+            rotation: 0.0,
+            math: gridcraft_model::EquationCache::default(),
+        });
+        let lay2 = layout_sheet(&wb2, 0, &PrintOptions::default(), None).unwrap();
+        assert!(lay2.pages.len() >= 2, "trailing page holding MoveOnly printed overhang ({overhang_h}px * k/ky > {page1_bottom_px}px) must be kept");
     }
 }

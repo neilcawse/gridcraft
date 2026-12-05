@@ -37,6 +37,8 @@ enum FilterMenuOwner {
 pub(crate) type PaneQuad = ((u32, u32), (u32, u32), Rect);
 /// Cached Page Break Preview ranges, keyed by (doc uid, revision, sheet).
 type PagesCache = ((u64, u64, usize), Vec<(RangeRef, u32)>);
+/// Cached Normal-view page breaks (row and column page bands), keyed by (doc uid, revision, sheet).
+type PageBreaksCache = ((u64, u64, usize), Vec<(u32, u32)>, Vec<(u32, u32)>);
 /// Cached Show Details cells, keyed by (doc uid, revision, sheet, pivot).
 type DetailsCache = ((u64, u64, usize, usize), Option<std::collections::HashSet<(u32, u32)>>);
 /// Cached slicer tiles by (sheet, slicer id), with the workbook version they were computed from.
@@ -54,6 +56,7 @@ mod geo;
 mod interact;
 mod keyboard;
 mod menus;
+pub(crate) mod pivot_buttons;
 mod quadrant;
 mod selection;
 mod show;
@@ -353,6 +356,7 @@ pub struct GridState {
     pub filter_checks: Option<Vec<gridcraft_engine::cmd::data::FilterChoice>>,
     pub filter_search: String,
     pub filter_buttons: Vec<egui::Id>,
+    pub(crate) pivot_filter: Option<crate::pivot_filter::Picker>,
     pub context_menu: Option<Pos2>,
     /// The frame a right-click opened `context_menu` in: that click's own press doesn't close it.
     pub context_menu_frame: u64,
@@ -403,6 +407,8 @@ pub struct GridState {
     pub quick_analysis: crate::quick_analysis::State,
     /// Page Layout view pagination, cached per (doc uid, revision, sheet, rows, columns).
     pub paper: Option<crate::paper_view::PaperCache>,
+    /// Normal view's page breaks: row and column page bands, cached per (doc uid, revision, sheet).
+    pub page_breaks: Option<PageBreaksCache>,
     /// Header or footer being edited in place (Page Layout view).
     pub hf_edit: Option<crate::paper_view::HfEdit>,
     /// A page margin being dragged on a ruler (Page Layout view); committed on release.

@@ -122,7 +122,15 @@ fn edit_table(wb: &mut gridcraft_model::Workbook, f: impl FnOnce(&mut gridcraft_
 }
 
 fn column(name: &str) -> TableColumn {
-    TableColumn { name: name.into(), totals: Default::default(), totals_label: None, formula: None, unique_name: None, xml: None }
+    TableColumn {
+        name: name.into(),
+        totals: Default::default(),
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    }
 }
 
 #[test]

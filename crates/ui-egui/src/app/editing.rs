@@ -1,4 +1,6 @@
 use super::{SheetApp, clean_error, editor, formula_bar, formula_locale, json, now_ms};
+use gridcraft_engine::cmd::edit::pivot_edit_message;
+use gridcraft_engine::core::{CellRef, RangeRef};
 
 /// Why a draft whose sheet was deleted while it was open is dropped.
 pub(crate) const DRAFT_SHEET_GONE: &str = "The sheet of the cell being edited was deleted, so the entry was discarded.";
@@ -23,10 +25,9 @@ impl SheetApp {
         let Some(d) = self.session.active() else { return };
         let Some(sh) = d.wb.active() else { return };
         let at = sh.merge_at(d.selection.active).map(|m| m.start).unwrap_or(d.selection.active);
-        // A locked cell on a protected sheet can't be entered (Excel's warning, and the engine
-        // refuses `cell.set` anyway): refuse before a draft exists, rather than leaving one that
-        // can never be committed and blocks Save (#2945).
-        if let Some(m) = self.session.locked_cell_message(d.wb.active_sheet(), at) {
+        // Refuse a locked or PivotTable cell before a draft exists, rather than leaving one
+        // that can never be committed and blocks Save (#2945).
+        if let Some(m) = self.cell_edit_message(d.wb.active_sheet(), at) {
             self.message = Some(("GridCraft".into(), m));
             return;
         }
@@ -91,6 +92,15 @@ impl SheetApp {
         self.session.mode = if replace { gridcraft_engine::Mode::Enter } else { gridcraft_engine::Mode::Edit };
     }
 
+    fn cell_edit_message(&self, sheet: usize, at: CellRef) -> Option<String> {
+        self.session
+            .active()
+            .and_then(|d| d.wb.sheet(sheet))
+            .and_then(|sh| pivot_edit_message(sh, RangeRef::cell(at)))
+            .map(str::to_owned)
+            .or_else(|| self.session.locked_cell_message(sheet, at))
+    }
+
     /// Commits the edit; `then` moves the selection (dr, dc) afterwards.
     ///
     /// The draft goes into the window and workbook it was typed in. If another window is
@@ -116,6 +126,11 @@ impl SheetApp {
             self.session.activate_window(back);
         }
         true
+    }
+
+    /// Function Arguments is open: it mirrors its draft into the cell edit, and only its OK enters it.
+    pub(crate) fn function_arguments_open(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|d| d.name == "functionArguments")
     }
 
     /// The cell draft belongs to a window or workbook other than the one showing.
@@ -166,10 +181,9 @@ impl SheetApp {
             }
             return true;
         }
-        // A draft on a cell sheet protection now locks (the sheet was protected while it was
-        // open) can't be entered: drop it with the warning instead of keeping it, which would
-        // block Save with a draft that can never be committed (#2945).
-        if let Some(m) = self.session.locked_cell_message(ed.sheet, ed.cell) {
+        // A draft whose cell is now locked or part of a PivotTable can't be entered. Drop it
+        // with the warning so it doesn't block commands that settle drafts, such as Save.
+        if let Some(m) = self.cell_edit_message(ed.sheet, ed.cell) {
             self.message = Some(("GridCraft".into(), m));
             return true;
         }
@@ -240,24 +254,20 @@ impl SheetApp {
     /// After a command, keeps the open draft on its own sheet: a sheet inserted, deleted or moved
     /// before it (an undo or a macro too) changes which sheet sits at its index. The draft is then
     /// drawn, pointed from and committed on its sheet, and the point-mode anchor, held by sheet
-    /// index, is let go. A draft is dropped at once with a message when its sheet is gone, or when
-    /// it holds Python code that sheet protection now hides (a draft in Python mode, or one that
-    /// began on a Python cell's code): neither editor shows hidden code, as the Python editor
-    /// window closes then too. A draft typed over a Python cell holds only what was typed, so it
-    /// stays open.
+    /// index, is let go. A draft is dropped with a message when its sheet is gone, its cell
+    /// becomes part of a PivotTable, or it holds Python code that sheet protection now hides.
     pub(crate) fn follow_open_draft(&mut self) {
         let Some(ed) = self.editor.as_ref() else { return };
         let Some(d) = self.session.documents().iter().find(|d| d.uid == ed.doc) else { return };
         let order = editor::sheet_order(&d.wb);
         let moved = ed.sheet_uid != 0 && order != ed.sheet_order;
         let found = if moved { ed.sheet_in(&d.wb) } else { Some(ed.sheet) };
-        let hidden = found
-            .and_then(|i| d.wb.sheet(i))
-            .is_some_and(|sh| (ed.python || ed.py_cell) && gridcraft_engine::display::formula_hidden(&d.wb, sh, ed.cell));
+        let sh = found.and_then(|i| d.wb.sheet(i));
+        let hidden = sh.is_some_and(|sh| (ed.python || ed.py_cell) && gridcraft_engine::display::formula_hidden(&d.wb, sh, ed.cell));
         let why = match found {
             None => Some(DRAFT_SHEET_GONE),
             Some(_) if hidden => Some(DRAFT_CODE_HIDDEN),
-            Some(_) => None,
+            Some(_) => sh.and_then(|sh| pivot_edit_message(sh, RangeRef::cell(ed.cell))),
         };
         if let Some(why) = why {
             self.editor = None;
@@ -319,9 +329,8 @@ impl SheetApp {
         let Some(d) = self.session.active() else { return };
         let Some(sh) = d.wb.active() else { return };
         let at = sh.merge_at(d.selection.active).map(|m| m.start).unwrap_or(d.selection.active);
-        // A locked cell on a protected sheet is refused before a draft exists, as `begin_edit`
-        // refuses it (#2945).
-        if let Some(m) = self.session.locked_cell_message(d.wb.active_sheet(), at) {
+        // A locked or PivotTable cell is refused before a draft exists, as in `begin_edit`.
+        if let Some(m) = self.cell_edit_message(d.wb.active_sheet(), at) {
             self.message = Some(("GridCraft".into(), m));
             return;
         }
@@ -362,8 +371,7 @@ impl SheetApp {
         doc.and_then(|d| d.wb.sheet(ed.sheet)).is_some_and(|sh| sh.spill_anchor(ed.cell).is_some())
     }
 
-    /// Why Python mode didn't start where a command asked for it: the cell lies inside another
-    /// cell's spill, it is locked on a protected sheet, or its code is hidden there.
+    /// Why Python mode didn't start where a command asked for it.
     pub(crate) fn python_mode_refused(&self) -> String {
         let in_spill = match self.editor.as_ref() {
             Some(ed) => self.draft_in_spill(ed),
@@ -372,11 +380,11 @@ impl SheetApp {
         if in_spill {
             return "Python mode doesn't start on a cell inside another cell's spill.".into();
         }
-        let locked = self.session.active().and_then(|d| {
+        let edit_message = self.session.active().and_then(|d| {
             let at = d.wb.active().and_then(|sh| sh.merge_at(d.selection.active)).map(|m| m.start).unwrap_or(d.selection.active);
-            self.session.locked_cell_message(d.wb.active_sheet(), at)
+            self.cell_edit_message(d.wb.active_sheet(), at)
         });
-        locked.unwrap_or_else(|| "Python mode can't start on this cell: its code is hidden on a protected sheet.".into())
+        edit_message.unwrap_or_else(|| "Python mode can't start on this cell: its code is hidden on a protected sheet.".into())
     }
 
     /// Commits a Python mode edit through `python.set`, on the sheet the edit started on; with no
@@ -397,9 +405,8 @@ impl SheetApp {
         if old.is_some_and(|py| py.code == code) {
             return true;
         }
-        // A draft on a cell sheet protection now locks can never be entered: it is dropped with
-        // the warning, as `commit_edit_here` drops an ordinary one (#2945).
-        if let Some(m) = self.session.locked_cell_message(ed.sheet, ed.cell) {
+        // Drop a draft whose cell can no longer be edited, as with an ordinary cell draft.
+        if let Some(m) = self.cell_edit_message(ed.sheet, ed.cell) {
             self.message = Some(("GridCraft".into(), m));
             return true;
         }
@@ -527,6 +534,22 @@ mod protected_cell_tests {
         assert!(protected_message(&app).is_some_and(|m| m.contains("protected sheet")));
         assert_eq!(value(&app, "C2"), Value::text("keep"));
         assert!(app.run("file.saveBytes", json!({"format": "xlsx"})).is_ok());
+    }
+
+    #[test]
+    fn pivot_created_over_an_open_draft_discards_it_before_it_can_be_committed() {
+        let mut session = Session::new();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        app.run("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["East", 4]]})).unwrap();
+        app.run("selection.set", json!({"cell": "F5"})).unwrap();
+        app.begin_edit(Some("draft".into()), false);
+        assert!(app.editor.is_some());
+
+        app.run("insert.pivotTable", json!({"source": "A1:B2", "destination": "E4", "rows": ["Region"], "values": ["Sales"]})).unwrap();
+        assert!(app.editor.is_none());
+        assert!(protected_message(&app).is_some_and(|m| m.contains("affect a PivotTable")));
+        assert_eq!(value(&app, "F5"), Value::number(4.0));
     }
 }
 

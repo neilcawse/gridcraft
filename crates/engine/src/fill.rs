@@ -10,6 +10,7 @@ use gridcraft_numfmt::{FormatKind, NumberFormat};
 
 use crate::Result;
 use crate::cmd::Ctx;
+use crate::cmd::edit::{check_pivot_fill, check_pivot_writes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillMode {
@@ -172,6 +173,17 @@ pub fn holds_source_in_corner(src: RangeRef, target: RangeRef) -> bool {
         && (target.start.col == src.start.col || target.end.col == src.end.col)
 }
 
+/// The part of a lane filled by `fill_except`, excluding the source cells it reads.
+fn fill_targets(src: RangeRef, target: RangeRef, vertical: bool, forward: bool) -> Option<RangeRef> {
+    let area = match (vertical, forward) {
+        (true, true) => (CellRef::new(src.end.row + 1, src.start.col), CellRef::new(target.end.row, src.end.col)),
+        (true, false) => (CellRef::new(target.start.row, src.start.col), CellRef::new(src.start.row.checked_sub(1)?, src.end.col)),
+        (false, true) => (CellRef::new(src.start.row, src.end.col + 1), CellRef::new(src.end.row, target.end.col)),
+        (false, false) => (CellRef::new(src.start.row, target.start.col), CellRef::new(src.end.row, src.start.col.checked_sub(1)?)),
+    };
+    (area.0.row <= area.1.row && area.0.col <= area.1.col).then(|| RangeRef::new(area.0, area.1))
+}
+
 /// Fills `target` (which contains `src` at one edge) from the pattern in `src`.
 pub fn fill(cx: &mut Ctx, sheet: usize, src: RangeRef, target: RangeRef, mode: FillMode) -> Result<()> {
     fill_impl(cx, sheet, src, target, mode, &std::collections::BTreeSet::new(), src.is_full_rows() != src.is_full_cols())
@@ -198,7 +210,6 @@ fn fill_impl(
     skip_rows: &std::collections::BTreeSet<u32>,
     whole_line: bool,
 ) -> Result<()> {
-    let custom = cx.wb.custom_lists.clone();
     let Some(sh) = cx.wb.sheet(sheet) else { return Ok(()) };
     // Direction: down/up if target extends rows, else right/left.
     let vertical = fills_vertically(src, target);
@@ -219,6 +230,13 @@ fn fill_impl(
     if u64::from(lane_count).saturating_mul(u64::from(steps)) > MAX_FILL_CELLS {
         return Err(crate::EngineError::Other("The fill is too large.".into()));
     }
+    if mode != FillMode::Formats
+        && !sh.pivots.is_empty()
+        && let Some(targets) = fill_targets(src, target, vertical, forward)
+    {
+        check_pivot_fill(sh, targets, skip_rows)?;
+    }
+    let custom = &cx.wb.custom_lists;
     // Linear Trend and Growth Trend fit each lane's numbers.
     let trends: Vec<Pattern> = match mode {
         FillMode::LinearTrend | FillMode::GrowthTrend => {
@@ -263,7 +281,7 @@ fn fill_impl(
                 FillMode::Dates(unit) => Pattern::dates(&src_cells, unit, cx.wb.date_system, first_fmt),
                 _ => None,
             };
-            let detected = dates.unwrap_or_else(|| Pattern::detect(&src_cells, &custom, cx.wb.date_system, first_fmt));
+            let detected = dates.unwrap_or_else(|| Pattern::detect(&src_cells, custom, cx.wb.date_system, first_fmt));
             match (mode, detected) {
                 (FillMode::Alternate, p) | (FillMode::Extend, p @ Pattern::Copy) => p.alternate(&src_cells),
                 (_, p) => p,
@@ -274,7 +292,7 @@ fn fill_impl(
         // A source with no common pattern (`Product 1`, `On backorder`): each cell continues its
         // own series, one step per repeat of the source.
         let per_cell: Vec<Pattern> = if mode.extends_series() && matches!(pattern, Pattern::Copy) && src_cells.len() > 1 {
-            src_cells.iter().map(|c| Pattern::detect(std::slice::from_ref(c), &custom, cx.wb.date_system, fmt(c))).collect()
+            src_cells.iter().map(|c| Pattern::detect(std::slice::from_ref(c), custom, cx.wb.date_system, fmt(c))).collect()
         } else {
             Vec::new()
         };
@@ -837,6 +855,7 @@ pub fn series(cx: &mut Ctx, sheet: usize, options: SeriesOptions<'_>) -> Result<
             writes.push((c, Cell { value: Value::number(round15(v)), formula: None, style, rich: Default::default(), py: None }));
         }
     }
+    check_pivot_writes(Some(sh), writes.iter().map(|(c, _)| RangeRef::cell(*c)))?;
     let sh = cx.sheet_mut(sheet)?;
     for (c, cell) in &writes {
         sh.set_cell(*c, cell.clone());
@@ -892,6 +911,7 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
             n += 1;
         }
     }
+    check_pivot_writes(Some(sh), writes.iter().map(|(c, _)| RangeRef::cell(*c)))?;
     let sh = cx.sheet_mut(sheet)?;
     for (c, out) in &writes {
         sh.set_cell(*c, Cell { value: Value::text(out.as_str()), formula: None, style, rich: Default::default(), py: None });

@@ -12,19 +12,23 @@ use crate::{SheetApp, theme};
 pub(crate) fn paint_sample(p: &Painter, r: Rect, style: &WordArtStyle, theme: &Theme) {
     let px = 24.0;
     let family = theme::cell_family("", style.bold, style.italic);
-    let font = FontId::new(px, family);
-    let c = r.center();
+    let format = egui::TextFormat {
+        italics: style.italic && theme::slants_italic(p.ctx(), "", style.bold),
+        ..egui::TextFormat::simple(FontId::new(px, family), Color32::PLACEHOLDER)
+    };
+    let galley = p.layout_job(egui::text::LayoutJob::single_section("Abc".into(), format));
+    let at = Align2::CENTER_CENTER.anchor_size(r.center(), galley.size()).min;
     let col = |c: gridcraft_engine::model::Color| c.resolve(theme).map(theme::color32).unwrap_or(Color32::BLACK);
     if let Some(sh) = style.shadow {
-        p.text(c + vec2(1.5, 1.5), Align2::CENTER_CENTER, "Abc", font.clone(), col(sh));
+        p.galley(at + vec2(1.5, 1.5), galley.clone(), col(sh));
     }
     if let Some((oc, w)) = style.outline {
         let d = (w * 96.0 / 72.0 / 2.0).clamp(0.5, 3.0);
         for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
-            p.text(c + vec2(dx * d, dy * d), Align2::CENTER_CENTER, "Abc", font.clone(), col(oc));
+            p.galley(at + vec2(dx * d, dy * d), galley.clone(), col(oc));
         }
     }
-    p.text(c, Align2::CENTER_CENTER, "Abc", font, col(style.fill));
+    p.galley(at, galley, col(style.fill));
 }
 
 /// The gallery popup content: two rows of previews; a click inserts that style.

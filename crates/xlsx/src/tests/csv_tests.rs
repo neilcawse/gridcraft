@@ -23,6 +23,25 @@ fn quoting_and_newlines() {
     assert_eq!(v(&wb, 3, 0), Value::text("last"));
 }
 
+#[test]
+fn paste_extent_excludes_sep_line_but_includes_trailing_blanks() {
+    let csv = b"sep=;\nname;amount;\nAda;12\n\n";
+    let (wb, report) = read_csv_with_report(csv, &CsvOptions { delimiter: 0, ..Default::default() }).unwrap();
+    assert_eq!((report.records, report.fields, report.truncated), (3, 3, false));
+    assert_eq!(v(&wb, 0, 0), Value::text("name"));
+    assert_eq!(v(&wb, 1, 1), Value::Number(12.0));
+}
+
+#[test]
+fn paste_extent_distinguishes_exact_width_from_truncation() {
+    let delimiters = vec![b','; MAX_COLS as usize];
+    let opts = CsvOptions { delimiter: b',', ..Default::default() };
+    for (data, truncated) in [(&delimiters[..delimiters.len() - 1], false), (&delimiters[..], true)] {
+        let (_, report) = read_csv_with_report(data, &opts).unwrap();
+        assert_eq!((report.records, report.fields, report.truncated), (1, MAX_COLS, truncated));
+    }
+}
+
 fn date(y: i64, m: i64, d: i64) -> Value {
     Value::Number(gridcraft_core::date::serial_from_ymd(DateSystem::D1900, y, m, d).unwrap())
 }

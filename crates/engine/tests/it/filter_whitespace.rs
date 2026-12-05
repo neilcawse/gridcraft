@@ -602,8 +602,15 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
     {
         let wb = std::sync::Arc::make_mut(&mut st.active_mut().unwrap().wb);
         let sh = wb.sheet_mut(0).unwrap();
-        let col =
-            |name: &str| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+        let col = |name: &str| TableColumn {
+            name: name.into(),
+            totals: TotalsFn::None,
+            totals_label: None,
+            formula: None,
+            unique_name: None,
+            query_field_id: None,
+            xml: None,
+        };
         sh.tables.push(Table {
             id: 1,
             name: "LeftTable".into(),
@@ -621,6 +628,7 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
             filter: vec![(0, FilterCriterion::Values { values: vec!["   ".into()], blanks: false, identities: vec![] })],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         sh.tables.push(Table {
@@ -640,6 +648,7 @@ fn migration_preserves_manual_hidden_rows_and_sibling_table_filters_2943() {
             filter: vec![(0, FilterCriterion::Values { values: vec!["East".into()], blanks: false, identities: vec![] })],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         sh.rows.entry(1).or_default().hidden = true;
@@ -674,8 +683,7 @@ fn slicer_groups_whitespace_variants_into_single_tile_2943() {
 
     let wb = &s.doc().unwrap().wb;
     let sl = wb.active().unwrap().slicers.iter().find(|x| x.id == id).unwrap();
-    let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl);
-    let tiles: Vec<(String, bool)> = tiles.into_iter().map(|t| (t.label, t.selected)).collect();
+    let tiles: Vec<(String, bool)> = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, sl).into_iter().map(|t| (t.label, t.selected)).collect();
     assert_eq!(tiles, vec![("Card".to_string(), true), ("Other".to_string(), true)]);
 
     s.execute("slicer.toggle", json!({"slicer": id, "value": "Card"})).unwrap();

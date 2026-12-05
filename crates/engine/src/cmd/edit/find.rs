@@ -1,5 +1,5 @@
 use super::cell::input_to_cell;
-use super::{Cell, CellRef, EngineError, Json, Result, Session, Value, bad, bool_param, edit, json, str_param};
+use super::{Cell, CellRef, EngineError, Json, Result, Session, Value, bad, bool_param, check_pivot_footprint, edit, json, str_param};
 
 // ---------------------------------------------------------------- find & replace
 
@@ -192,26 +192,32 @@ pub(super) fn replace(s: &mut Session, p: &Json) -> Result<Json> {
     let all = bool_param(p, "all").unwrap_or(true);
     let workbook = str_param(p, "within") == Some("workbook");
     let selection = (str_param(p, "within") == Some("selection")).then(|| s.doc().map(|d| d.selection.clone())).transpose()?;
-    let active = s.doc()?.selection.active;
+    let d = s.doc()?;
+    let active = d.selection.active;
+    let active_sheet = d.wb.active_sheet();
+    let sheets = if workbook { 0..d.wb.sheets.len() } else { active_sheet..active_sheet + 1 };
+    let matching_text = |wb: &gridcraft_model::Workbook, sh: &gridcraft_model::Sheet, c, cell: &Cell| {
+        if (!all && c != active) || selection.as_ref().is_some_and(|sel| !sel.contains(c)) {
+            return None;
+        }
+        // A hidden formula's source is not searched: a count or error would reveal its text.
+        if (cell.formula.is_some() || cell.py.is_some()) && crate::display::formula_hidden(wb, sh, c) {
+            return None;
+        }
+        let text = sh.input_text(c);
+        matches(&text, &what, case, whole).then_some(text)
+    };
+    for sh in sheets.clone().filter_map(|si| d.wb.sheet(si)) {
+        check_pivot_footprint(sh, |report| sh.cells.iter_range(report).any(|(c, cell)| matching_text(&d.wb, sh, c, cell).is_some()))?;
+    }
     let mut skipped = 0usize;
     let n = edit(s, |cx| {
-        let sheets: Vec<usize> = if workbook { (0..cx.wb.sheets.len()).collect() } else { vec![cx.wb.active_sheet()] };
         let mut n = 0;
         let mut total = 0usize;
         for si in sheets {
-            let cells: Vec<(CellRef, String)> =
-                // A hidden formula's source is not searched: a count or error would reveal its text.
-                cx.wb
-                    .sheet(si)
-                    .map(|sh| sh.cells.iter().filter(|(c, cell)| cell.formula.is_none() && cell.py.is_none() || !crate::display::formula_hidden(&cx.wb, sh, *c)).map(|(c, _)| (c, sh.input_text(c))).collect())
-                    .unwrap_or_default();
-            for (c, text) in cells {
-                if (!all && c != active) || selection.as_ref().is_some_and(|sel| !sel.contains(c)) {
-                    continue;
-                }
-                if !matches(&text, &what, case, whole) {
-                    continue;
-                }
+            let Some(sh) = cx.wb.sheet(si) else { continue };
+            let replacements: Vec<_> = sh.cells.iter().filter_map(|(c, cell)| matching_text(&cx.wb, sh, c, cell).map(|text| (c, text))).collect();
+            for (c, text) in replacements {
                 let new = if whole {
                     (with.len() <= REPLACE_CELL_MAX_BYTES).then(|| with.to_string())
                 } else if case {

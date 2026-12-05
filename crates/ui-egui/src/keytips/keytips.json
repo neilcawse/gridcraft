@@ -1262,11 +1262,10 @@
   },
   {
    "seq": "NSF",
-   "kind": "command",
+   "kind": "control",
    "target": "insert.slicer",
-   "pending": false,
    "excel": "Slicer",
-   "note": "insert.slicer missing (gap #8); reserved until the command lands"
+   "note": "Opens the PivotTable field picker when a report cell is selected"
   },
   {
    "seq": "NSH",
@@ -1973,6 +1972,13 @@
    "note": "group level: Power Query variants = GAP"
   },
   {
+   "seq": "APNC",
+   "kind": "dialog",
+   "target": "fromClipboard",
+   "excel": "(none)",
+   "note": "From Clipboard… item GridCraft adds to the Get Data menu (Excel's has none); C is free under APN"
+  },
+  {
    "seq": "APND",
    "kind": "command",
    "target": "data.fromDatabase",
@@ -2545,6 +2551,91 @@
    "target": "table.summarizePivot",
    "excel": "Table: Summarize with PivotTable",
    "note": "containment(Summarize with PivotTable)"
+  },
+  {
+   "seq": "JP",
+   "kind": "tab",
+   "target": "PivotTable Analyze"
+  },
+  {
+   "seq": "JPC",
+   "kind": "control",
+   "target": "pivot.collapse"
+  },
+  {
+   "seq": "JPD",
+   "kind": "control",
+   "target": "pivot.delete"
+  },
+  {
+   "seq": "JPE",
+   "kind": "control",
+   "target": "pivot.expand"
+  },
+  {
+   "seq": "JPF",
+   "kind": "control",
+   "target": "pivot.fieldList"
+  },
+  {
+   "seq": "JPL",
+   "kind": "control",
+   "target": "pivot.selectReport"
+  },
+  {
+   "seq": "JPO",
+   "kind": "control",
+   "target": "pivot.options"
+  },
+  {
+   "seq": "JPR",
+   "kind": "control",
+   "target": "pivot.refresh"
+  },
+  {
+   "seq": "JPS",
+   "kind": "control",
+   "target": "insert.slicer"
+  },
+  {
+   "seq": "JPU",
+   "kind": "control",
+   "target": "pivot.changeSource"
+  },
+  {
+   "seq": "JPZ",
+   "kind": "control",
+   "target": "insert.pivotChart"
+  },
+  {
+   "seq": "JY",
+   "kind": "tab",
+   "target": "PivotTable Design"
+  },
+  {
+   "seq": "JYG",
+   "kind": "control",
+   "target": "pivot.grandTotals"
+  },
+  {
+   "seq": "JYH",
+   "kind": "control",
+   "target": "pivot.layout"
+  },
+  {
+   "seq": "JYL",
+   "kind": "control",
+   "target": "pivot.reportLayout"
+  },
+  {
+   "seq": "JYS",
+   "kind": "control",
+   "target": "pivot.subtotals"
+  },
+  {
+   "seq": "JYT",
+   "kind": "control",
+   "target": "pivot.style"
   },
   {
    "seq": "FA",

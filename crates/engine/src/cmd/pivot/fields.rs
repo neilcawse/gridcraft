@@ -37,33 +37,76 @@ pub(super) fn shift_values(pt: &mut PivotTable, rows: bool, i: usize, inserted: 
     pt.values_position = (p < n).then_some(p);
 }
 
+fn take_axis_field(pt: &mut PivotTable, rows: bool, i: usize) -> PivotField {
+    let f = if rows { &mut pt.rows } else { &mut pt.columns }.remove(i);
+    shift_values(pt, rows, i, false);
+    f
+}
+
+#[derive(Clone, Copy)]
+enum PlacementPosition {
+    Raw(Option<usize>),
+    Pane(usize),
+}
+
+impl PlacementPosition {
+    fn from_params(p: &Json) -> Self {
+        u32_param(p, "panePosition").map_or_else(|| Self::Raw(position_param(p)), |i| Self::Pane(i as usize))
+    }
+
+    fn clamped(self, len: usize) -> usize {
+        match self {
+            Self::Raw(i) => i.unwrap_or(len),
+            Self::Pane(i) => i,
+        }
+        .min(len)
+    }
+}
+
 /// Takes `field` out of Rows and Columns (Σ Values keeps its place); returns its first entry.
 fn take_from_axes(pt: &mut PivotTable, field: &str) -> Option<PivotField> {
     let mut first = None;
     for rows in [true, false] {
         loop {
-            let list = if rows { &mut pt.rows } else { &mut pt.columns };
+            let list = if rows { &pt.rows } else { &pt.columns };
             let Some(i) = list.iter().position(|f| f.source_col.eq_ignore_ascii_case(field)) else { break };
-            let f = list.remove(i);
-            shift_values(pt, rows, i, false);
-            first.get_or_insert(f);
+            first.get_or_insert(take_axis_field(pt, rows, i));
         }
     }
     first
 }
 
-/// Inserts `f` into Rows (`rows`) or Columns at `position` (default: the end).
-fn insert_axis_field(pt: &mut PivotTable, rows: bool, f: PivotField, position: Option<usize>) {
+fn insert_axis_field(pt: &mut PivotTable, rows: bool, f: PivotField, position: PlacementPosition) {
     let list = if rows { &mut pt.rows } else { &mut pt.columns };
-    let at = position.unwrap_or(list.len()).min(list.len());
+    let len = list.len();
+    // The pane counts Σ Values as a row chip; insertion immediately after it shares the
+    // same storage index as insertion before it, but must not shift the marker down.
+    let marker = pt.values_position.unwrap_or(len).min(len);
+    let after_values = rows && pt.values_on_rows && pt.values.len() > 1 && matches!(position, PlacementPosition::Pane(i) if i > marker);
+    let at = if after_values { position.clamped(len + 1) - 1 } else { position.clamped(len) };
     list.insert(at, f);
     shift_values(pt, rows, at, true);
+    if after_values {
+        pt.values_position = Some(marker);
+    }
+}
+
+fn report_filters(pt: &PivotTable) -> impl Iterator<Item = (usize, &PivotFilter)> {
+    pt.filters.iter().enumerate().filter(|(_, f)| !f.hidden && !in_axes(pt, &f.source_col))
+}
+
+fn insert_report_filter(pt: &mut PivotTable, f: PivotFilter, position: PlacementPosition) {
+    let at = match position {
+        PlacementPosition::Pane(i) => report_filters(pt).nth(i).map_or(pt.filters.len(), |(i, _)| i),
+        PlacementPosition::Raw(_) => position.clamped(pt.filters.len()),
+    };
+    pt.filters.insert(at, f);
 }
 
 /// Moves Σ Values between Rows and Columns, or within Rows, to `position` (default: the end).
 /// In Columns it always comes after the last column field: the column layout doesn't place it
 /// anywhere else yet.
-fn move_values_field(cmd: &str, pt: &mut PivotTable, from: &str, to: &str, position: Option<usize>) -> Result<Json> {
+fn move_values_field(cmd: &str, pt: &mut PivotTable, from: &str, to: &str, position: PlacementPosition) -> Result<Json> {
     let current = if pt.values_on_rows { "rows" } else { "columns" };
     if from != current {
         return Err(bad(cmd, format!("`{VALUES_FIELD}` isn't in the {from} area")));
@@ -72,7 +115,8 @@ fn move_values_field(cmd: &str, pt: &mut PivotTable, from: &str, to: &str, posit
         return Err(other("The field you are moving cannot be placed in that PivotTable area."));
     }
     pt.values_on_rows = to == "rows";
-    pt.values_position = position.filter(|p| pt.values_on_rows && *p < pt.rows.len());
+    let at = position.clamped(pt.rows.len());
+    pt.values_position = (pt.values_on_rows && at < pt.rows.len()).then_some(at);
     Ok(json!({"field": VALUES_FIELD, "to": to}))
 }
 
@@ -121,7 +165,12 @@ pub(super) struct AreaPlacement<'a> {
 }
 
 pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement<'_>) -> Result<()> {
-    let AreaPlacement { cmd, field, area, func, name, position } = placement;
+    let position = PlacementPosition::Raw(placement.position);
+    place_in_area(pt, src, placement, position)
+}
+
+fn place_in_area(pt: &mut PivotTable, src: &pv::Source, placement: AreaPlacement<'_>, position: PlacementPosition) -> Result<()> {
+    let AreaPlacement { cmd, field, area, func, name, .. } = placement;
     let is_calc = src.col(field).is_none() && calc_field(pt, field).is_some();
     if is_calc && area != "values" {
         return Err(other("A calculated field can only be placed in the Values area."));
@@ -163,7 +212,7 @@ pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: Area
             };
             let nm = unique_value_name(pt, &base, None);
             let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None };
-            let at = position.unwrap_or(pt.values.len()).min(pt.values.len());
+            let at = position.clamped(pt.values.len());
             pt.values.insert(at, v);
         }
         _ => {
@@ -178,8 +227,7 @@ pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: Area
                 Some(i) => PivotFilter { hidden: false, date_group: group, ..pt.filters.remove(i) },
                 None => PivotFilter { source_col: field, selected: None, hidden: false, date_group: group },
             };
-            let at = position.unwrap_or(pt.filters.len()).min(pt.filters.len());
-            pt.filters.insert(at, entry);
+            insert_report_filter(pt, entry, position);
         }
     }
     Ok(())
@@ -191,54 +239,88 @@ pub(super) fn has_connected_slicer(wb: &Workbook, sheet: usize, pt: &PivotTable,
     wb.sheets.iter().any(|sh| {
         sh.slicers.iter().any(|sl| match &sl.source {
             SlicerSource::Pivot { pivots, field: slicer_field, .. } if slicer_field.eq_ignore_ascii_case(field) => {
-                pivots.iter().any(|p| p.sheet.eq_ignore_ascii_case(sheet_name) && p.name.eq_ignore_ascii_case(&pt.name))
+                pivots.iter().any(|p| p.sheet.eq_ignore_ascii_case(sheet_name) && crate::cmd::slicer::report_matches(p, pt))
             }
             _ => false,
         })
     })
 }
 
-fn remove_from_area(cmd: &str, pt: &mut PivotTable, field: &str, area: &str, keep_slicer: bool) -> Result<String> {
-    match area {
-        "rows" | "columns" => {
-            let rows = area == "rows";
-            let held = keep_slicer
-                .then(|| pt.filters.iter().find(|x| x.source_col.eq_ignore_ascii_case(field)).map(|x| (x.selected.clone(), pt.filter_group(x))))
-                .flatten();
-            let list = if rows { &mut pt.rows } else { &mut pt.columns };
-            let i = list
-                .iter()
-                .position(|f| f.source_col.eq_ignore_ascii_case(field))
-                .ok_or_else(|| bad(cmd, format!("`{field}` isn't in the {area} area")))?;
-            let f = list.remove(i);
-            shift_values(pt, rows, i, false);
-            let source = f.source_col;
-            pt.filters.retain(|x| !x.source_col.eq_ignore_ascii_case(&source));
-            if let Some((selected, date_group)) = held
-                && (selected.is_some() || date_group != PivotDateGroup::None)
-            {
-                pt.filters.push(PivotFilter { source_col: source.clone(), selected, hidden: true, date_group });
-            }
-            Ok(source)
+#[derive(Clone, Copy)]
+enum FieldRef<'a> {
+    Index(usize),
+    Name(&'a str),
+}
+
+impl<'a> FieldRef<'a> {
+    fn from_params(cmd: &str, p: &'a Json) -> Result<Self> {
+        if p.get("index").is_some_and(|v| !v.is_null()) {
+            return u32_param(p, "index").map(|i| Self::Index(i as usize)).ok_or_else(|| bad(cmd, "`index` must be a nonnegative integer"));
         }
-        "values" => {
-            let i = pt
-                .values
-                .iter()
-                .position(|v| v.name.eq_ignore_ascii_case(field))
-                .or_else(|| pt.values.iter().position(|v| v.source_col.eq_ignore_ascii_case(field)))
-                .ok_or_else(|| bad(cmd, format!("`{field}` isn't in the values area")))?;
-            Ok(pt.values.remove(i).source_col)
-        }
-        _ => {
-            let i = pt
-                .filters
-                .iter()
-                .position(|f| f.source_col.eq_ignore_ascii_case(field) && !f.hidden && !in_axes(pt, &f.source_col))
-                .ok_or_else(|| bad(cmd, format!("`{field}` isn't in the filters area")))?;
-            Ok(pt.filters.remove(i).source_col)
+        str_param(p, "field").map(Self::Name).ok_or_else(|| bad(cmd, "pass `field` or `index`"))
+    }
+
+    fn find(self, mut entries: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
+        match self {
+            Self::Index(i) => entries.nth(i).map(|(i, _)| i),
+            Self::Name(name) => entries.find_map(|(i, f)| f.eq_ignore_ascii_case(name).then_some(i)),
         }
     }
+}
+
+fn value_index(pt: &PivotTable, field: FieldRef<'_>) -> Option<usize> {
+    field.find(pt.values.iter().enumerate().map(|(i, v)| (i, v.name.as_str()))).or_else(|| match field {
+        FieldRef::Name(name) => pt.values.iter().position(|v| v.source_col.eq_ignore_ascii_case(name)),
+        FieldRef::Index(_) => None,
+    })
+}
+
+fn field_index(cmd: &str, pt: &PivotTable, field: FieldRef<'_>, area: &str) -> Result<usize> {
+    let i = match area {
+        "rows" | "columns" => {
+            let list = if area == "rows" { &pt.rows } else { &pt.columns };
+            field.find(list.iter().enumerate().map(|(i, f)| (i, f.source_col.as_str())))
+        }
+        "values" => value_index(pt, field),
+        _ => field.find(report_filters(pt).map(|(i, f)| (i, f.source_col.as_str()))),
+    };
+    i.ok_or_else(|| match field {
+        FieldRef::Name(f) => bad(cmd, format!("`{f}` isn't in the {area} area")),
+        FieldRef::Index(i) => bad(cmd, format!("no field at index {i} in the {area} area")),
+    })
+}
+
+/// Remove the placement's item filter, retaining it as a hidden filter for a connected slicer.
+fn clear_field_filter(pt: &mut PivotTable, field: &str, keep_slicer: bool) {
+    let group = pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(field)).map(|f| pt.filter_group(f)).unwrap_or_default();
+    pt.filters.retain_mut(|f| {
+        if !f.source_col.eq_ignore_ascii_case(field) {
+            return true;
+        }
+        if keep_slicer && (f.selected.is_some() || group != PivotDateGroup::None) {
+            f.hidden = true;
+            f.date_group = group;
+            return true;
+        }
+        false
+    });
+}
+
+/// Remove all placements of a source field; keep accepting a value caption when no source matches.
+fn remove_all(pt: &mut PivotTable, field: &str, keep_slicer: bool) -> bool {
+    let had_filter = report_filters(pt).any(|(_, f)| f.source_col.eq_ignore_ascii_case(field));
+    let values = pt.values.len();
+    pt.values.retain(|v| !v.source_col.eq_ignore_ascii_case(field));
+    clear_field_filter(pt, field, keep_slicer);
+    let had_axis = take_from_axes(pt, field).is_some();
+    if had_axis || had_filter || values != pt.values.len() {
+        return true;
+    }
+    if let Some(i) = value_index(pt, FieldRef::Name(field)) {
+        pt.values.remove(i);
+        return true;
+    }
+    false
 }
 
 // ---------------------------------------------------------------- shared update
@@ -255,8 +337,7 @@ pub(super) fn update(s: &mut Session, p: &Json, f: impl FnOnce(&mut PivotTable, 
         if let Some(slot) = cx.sheet_mut(si)?.pivots.get_mut(pi) {
             *slot = new;
         }
-        let area = pv::refresh(&mut cx.wb, si, pi, replace).map_err(other)?;
-        cx.structural = true;
+        let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
         if out.is_null() {
             out = json!({});
         }
@@ -340,9 +421,9 @@ pub(super) fn add_field(s: &mut Session, p: &Json) -> Result<Json> {
         None => None,
     };
     let name = str_param(p, "name").map(str::to_string);
-    let pos = position_param(p);
+    let pos = PlacementPosition::from_params(p);
     update(s, p, |pt, src, _| {
-        add_to_area(pt, src, AreaPlacement { cmd: C, field: &field, area, func, name: name.as_deref(), position: pos })?;
+        place_in_area(pt, src, AreaPlacement { cmd: C, field: &field, area, func, name: name.as_deref(), position: None }, pos)?;
         Ok(json!({"field": canonical_any(C, pt, src, &field)?, "area": area}))
     })
 }
@@ -418,27 +499,35 @@ pub(super) fn calculated_field(s: &mut Session, p: &Json) -> Result<Json> {
 
 pub(super) fn remove_field(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.removeField";
-    let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
+    let field = FieldRef::from_params(C, p)?;
     let area = match str_param(p, "area") {
         Some(a) => Some(area_param(C, Some(a))?),
         None => None,
     };
-    let (si, pi) = find_pivot(s, p)?;
-    let keep_slicer = {
-        let d = s.doc()?;
-        d.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).is_some_and(|pt| has_connected_slicer(&d.wb, si, pt, &field))
-    };
-    update(s, p, |pt, _, _| {
+    let (si, _) = find_pivot(s, p)?;
+    update(s, p, |pt, _, wb| {
         match area {
             Some(a) => {
-                remove_from_area(C, pt, &field, a, keep_slicer)?;
+                let i = field_index(C, pt, field, a)?;
+                match a {
+                    "rows" | "columns" => {
+                        let list = if a == "rows" { &pt.rows } else { &pt.columns };
+                        let field = list[i].source_col.clone();
+                        clear_field_filter(pt, &field, has_connected_slicer(wb, si, pt, &field));
+                        take_axis_field(pt, a == "rows", i);
+                    }
+                    "values" => {
+                        pt.values.remove(i);
+                    }
+                    _ => {
+                        let field = pt.filters[i].source_col.clone();
+                        clear_field_filter(pt, &field, has_connected_slicer(wb, si, pt, &field));
+                    }
+                }
             }
             None => {
-                let mut any = false;
-                for a in ["rows", "columns", "values", "filters"] {
-                    any |= remove_from_area(C, pt, &field, a, keep_slicer).is_ok();
-                }
-                if !any {
+                let FieldRef::Name(field) = field else { return Err(bad(C, "pass `area` with `index`")) };
+                if !remove_all(pt, field, has_connected_slicer(wb, si, pt, field)) {
                     return Err(bad(C, format!("`{field}` isn't in the PivotTable")));
                 }
             }
@@ -449,66 +538,57 @@ pub(super) fn remove_field(s: &mut Session, p: &Json) -> Result<Json> {
 
 pub(super) fn move_field(s: &mut Session, p: &Json) -> Result<Json> {
     const C: &str = "pivot.moveField";
-    let field = str_param(p, "field").ok_or_else(|| bad(C, "missing `field`"))?.to_string();
+    let field = FieldRef::from_params(C, p)?;
     let from = area_param(C, str_param(p, "from"))?;
     let to = area_param(C, str_param(p, "to"))?;
-    let pos = position_param(p);
-    let keep_slicer = {
-        let d = s.doc()?;
-        let (si, pi) = find_pivot(s, p)?;
-        d.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).is_some_and(|pt| has_connected_slicer(&d.wb, si, pt, &field))
-    };
-    update(s, p, |pt, src, _| {
-        if is_values_field(src, &field) {
+    let (si, _) = find_pivot(s, p)?;
+    let pos = PlacementPosition::from_params(p);
+    update(s, p, |pt, src, wb| {
+        if let FieldRef::Name(f) = field
+            && is_values_field(src, f)
+        {
             return move_values_field(C, pt, from, to, pos);
         }
-        if from == to {
-            // Reorder within the area.
-            match from {
-                "rows" | "columns" => {
-                    let rows = from == "rows";
-                    let list = if rows { &mut pt.rows } else { &mut pt.columns };
-                    let i = list
-                        .iter()
-                        .position(|f| f.source_col.eq_ignore_ascii_case(&field))
-                        .ok_or_else(|| bad(C, format!("`{field}` isn't in the {from} area")))?;
-                    let f = list.remove(i);
-                    shift_values(pt, rows, i, false);
-                    insert_axis_field(pt, rows, f, pos);
+        let i = field_index(C, pt, field, from)?;
+        let to_axis = matches!(to, "rows" | "columns");
+        let src_field = match from {
+            "rows" | "columns" => {
+                if to_axis {
+                    let f = take_axis_field(pt, from == "rows", i);
+                    // Keep sort, grouping, and item filters with the axis field.
+                    let out = if from == to { json!({}) } else { json!({"field": f.source_col, "to": to}) };
+                    insert_axis_field(pt, to == "rows", f, pos);
+                    return Ok(out);
                 }
-                "values" => {
-                    let i = pt
-                        .values
-                        .iter()
-                        .position(|v| v.name.eq_ignore_ascii_case(&field))
-                        .or_else(|| pt.values.iter().position(|v| v.source_col.eq_ignore_ascii_case(&field)))
-                        .ok_or_else(|| bad(C, format!("`{field}` isn't in the values area")))?;
-                    let v = pt.values.remove(i);
-                    let at = pos.unwrap_or(pt.values.len()).min(pt.values.len());
-                    pt.values.insert(at, v);
+                let list = if from == "rows" { &pt.rows } else { &pt.columns };
+                let field = list[i].source_col.clone();
+                if to == "values" {
+                    clear_field_filter(pt, &field, has_connected_slicer(wb, si, pt, &field));
+                    take_axis_field(pt, from == "rows", i);
                 }
-                _ => {
-                    let i = pt
-                        .filters
-                        .iter()
-                        .position(|f| f.source_col.eq_ignore_ascii_case(&field) && !f.hidden && !in_axes(pt, &f.source_col))
-                        .ok_or_else(|| bad(C, format!("`{field}` isn't in the filters area")))?;
-                    let f = pt.filters.remove(i);
-                    let at = pos.unwrap_or(pt.filters.len()).min(pt.filters.len());
-                    pt.filters.insert(at, f);
-                }
+                field
             }
-            return Ok(json!({}));
-        }
-        // Values in or out: the field leaves its area. Between Rows, Columns and Filters it moves
-        // the way addField moves it, keeping its axis settings, date grouping and filter
-        // selection (`from` is only checked).
-        let src_field = if from == "values" || to == "values" {
-            remove_from_area(C, pt, &field, from, keep_slicer)?
-        } else {
-            remove_from_area(C, &mut pt.clone(), &field, from, keep_slicer)?
+            "values" => {
+                let v = pt.values.remove(i);
+                if from == to {
+                    pt.values.insert(pos.clamped(pt.values.len()), v);
+                    return Ok(json!({}));
+                }
+                v.source_col
+            }
+            _ if to_axis => pt.filters[i].source_col.clone(), // Placement keeps a selection as hidden items.
+            _ => {
+                if from == to {
+                    let f = pt.filters.remove(i);
+                    insert_report_filter(pt, f, pos);
+                    return Ok(json!({}));
+                }
+                let field = pt.filters[i].source_col.clone();
+                clear_field_filter(pt, &field, has_connected_slicer(wb, si, pt, &field));
+                field
+            }
         };
-        add_to_area(pt, src, AreaPlacement { cmd: C, field: &src_field, area: to, func: None, name: None, position: pos })?;
+        place_in_area(pt, src, AreaPlacement { cmd: C, field: &src_field, area: to, func: None, name: None, position: None }, pos)?;
         Ok(json!({"field": src_field, "to": to}))
     })
 }
@@ -530,12 +610,7 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
     update(s, p, |pt, src, _| {
         let i = match (index, &field) {
             (Some(i), _) => i,
-            (None, Some(f)) => pt
-                .values
-                .iter()
-                .position(|v| v.name.eq_ignore_ascii_case(f))
-                .or_else(|| pt.values.iter().position(|v| v.source_col.eq_ignore_ascii_case(f)))
-                .ok_or_else(|| bad(C, format!("`{f}` isn't in the values area")))?,
+            (None, Some(f)) => value_index(pt, FieldRef::Name(f)).ok_or_else(|| bad(C, format!("`{f}` isn't in the values area")))?,
             (None, None) => {
                 if pt.values.len() == 1 {
                     0

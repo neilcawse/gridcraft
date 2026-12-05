@@ -3,7 +3,7 @@
 
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-use gridcraft_chart::{HAlign, Prim, VAlign};
+use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
 use gridcraft_engine::model::{Anchor, DrawingRef, ObjKind, ObjRef, ShapeKind, Sheet, Slicer, Workbook};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -54,7 +54,8 @@ pub fn paint_chart(p: &Painter, rect: Rect, wb: &Workbook, sheet: usize, chart: 
     let origin = rect.center() - vec2(w * z, h * z) / 2.0;
     let data = gridcraft_chart::resolve(wb, sheet, chart);
     let m = EguiMeasure { painter: p, z };
-    let prims = gridcraft_chart::render(chart, &data, w, h, &m);
+    let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
+    let prims = gridcraft_chart::render_with_labels(chart, &data, w, h, &m, &labels);
     paint_prims(&p.with_clip_rect(rect.intersect(p.clip_rect())), origin, &prims, z);
 }
 
@@ -235,7 +236,8 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     let color = f.text_color.and_then(|c| c.resolve(&wb.theme)).map(theme::color32).unwrap_or(default_color);
     // Default 14 px (as before); a set size is in points.
     let size = f.font_size.map_or(14.0, |pt| pt * 96.0 / 72.0).clamp(1.0, 2000.0) * z;
-    let family = theme::cell_family(f.font.as_deref().unwrap_or(""), f.bold, f.italic);
+    let name = f.font.as_deref().unwrap_or("");
+    let family = theme::cell_family(name, f.bold, f.italic);
     let inset = 4.0 * z;
     let l_indent = if f.left_indent.is_finite() && f.left_indent > 0.0 {
         (f.left_indent * 96.0 / 72.0 * z).min((r.width() - 2.0 * inset).max(0.0) * 0.6)
@@ -244,7 +246,12 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
     };
     let l_inset = inset + l_indent;
     let width = (r.width() - l_inset - inset).max(1.0);
-    let mut job = egui::text::LayoutJob::simple(sp.text.clone(), FontId::new(size, family), color, width);
+    let format = egui::TextFormat {
+        italics: f.italic && theme::slants_italic(p.ctx(), name, f.bold),
+        ..egui::TextFormat::simple(FontId::new(size, family), color)
+    };
+    let mut job = egui::text::LayoutJob::simple_format(sp.text.clone(), format);
+    job.wrap.max_width = width;
     job.halign = match align {
         ShapeTextAlign::Left => egui::Align::LEFT,
         ShapeTextAlign::Center => egui::Align::Center,
@@ -287,7 +294,8 @@ fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_en
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
-    gridcraft_chart::render(ch, &data, ch.anchor.width, ch.anchor.height, &m)
+    let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
+    gridcraft_chart::render_with_labels(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels)
 }
 
 /// The primitives of chart `ci` of sheet `si`: from the frame cache when the workbook, zoom and
@@ -490,7 +498,7 @@ pub struct SlicerLayout {
     pub header: Rect,
     /// Clear-filter button in the header.
     pub clear: Rect,
-    /// One rect per value tile, in order.
+    /// Rects for the visible value tiles, in order.
     pub tiles: Vec<Rect>,
 }
 
@@ -508,8 +516,10 @@ pub fn slicer_layout(rect: Rect, z: f32, n: usize, columns: u32, row_height: Opt
     let inner_top = header.bottom() + pad;
     let inner_w = (rect.width() - 2.0 * pad).max(1.0);
     let tile_w = ((inner_w - (cols - 1.0) * gap) / cols).max(1.0);
-    let mut tiles = Vec::with_capacity(n);
-    for i in 0..n {
+    let rows = if inner_top <= rect.bottom() { ((rect.bottom() - inner_top) / (tile_h + gap)).floor() as usize + 1 } else { 0 };
+    let visible = n.min(rows.saturating_mul(columns.max(1) as usize));
+    let mut tiles = Vec::with_capacity(visible);
+    for i in 0..visible {
         let col = (i as f32) % cols;
         let row = (i as f32 / cols).floor();
         let x = inner_left + col * (tile_w + gap);
@@ -536,10 +546,10 @@ fn paint_slicers(app: &mut SheetApp, p: &Painter, geo: &Geo, wb: &Workbook, si: 
         // Header.
         p.rect_filled(lay.header, radius, tk.accent_soft);
         p.rect_filled(Rect::from_min_max(pos2(lay.header.left(), lay.header.bottom() - radius), lay.header.max), 0.0, tk.accent_soft);
-        let cap = if sl.caption.is_empty() { sl.field().to_string() } else { sl.caption.clone() };
+        let cap = if sl.caption.is_empty() { sl.field() } else { &sl.caption };
         p.text(lay.header.left_center() + vec2(8.0 * geo.z, 0.0), Align2::LEFT_CENTER, cap, theme::ui_bold(12.5 * geo.z), tk.accent_dark);
         // Clear-filter button (tinted when a filter is active).
-        let filtered = items.iter().any(|t| !t.selected);
+        let filtered = gridcraft_engine::cmd::slicer::slicer_is_filtered(wb, sl);
         if let Some(icon) = crate::icons::from_name("filter") {
             crate::icons::paint(p, lay.clear, icon, if filtered { tk.accent } else { tk.text_dim });
         }
@@ -864,11 +874,11 @@ pub(crate) mod tests {
             let d = app.session.doc_mut().unwrap();
             let sheet = d.wb.active_sheet();
             let name = d.wb.sheet(sheet).unwrap().name.clone();
-            let pivot = d.wb.sheet(sheet).unwrap().pivots[0].name.clone();
+            let pivot = &d.wb.sheet(sheet).unwrap().pivots[0];
             let slicer = Slicer {
                 id: 100,
                 source: SlicerSource::Pivot {
-                    pivots: vec![SlicerPivot { sheet: name, name: pivot }],
+                    pivots: vec![SlicerPivot { sheet: name, name: pivot.name.clone(), id: Some(pivot.id) }],
                     field: "Region".into(),
                     sort: PivotSort::Asc,
                     cross_filter: SlicerCrossFilter::default(),

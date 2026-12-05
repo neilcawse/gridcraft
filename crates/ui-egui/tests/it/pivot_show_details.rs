@@ -1,6 +1,5 @@
 //! Double-clicking a PivotTable's value cell shows its source records on a new sheet (Excel's
-//! Show Details) unless its Enable show details option is off; a label of the report still opens
-//! the cell for editing.
+//! Show Details) unless its Enable show details option is off. Report labels are protected.
 
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use gridcraft_engine::Session;
@@ -60,13 +59,14 @@ fn double_click_on_a_value_cell_shows_its_records_on_a_new_sheet() {
 }
 
 #[test]
-fn double_click_on_a_row_label_still_edits() {
+fn double_click_on_a_row_label_refuses_editing_without_drilling_down() {
     let mut h = harness();
     let pos = center(&h, "D4");
     double_click(&mut h, pos);
 
     let app = h.state();
-    assert!(app.editor.is_some());
+    assert!(app.editor.is_none());
+    assert!(app.message.as_ref().is_some_and(|(_, m)| m.contains("affect a PivotTable")), "{:?}", app.message);
     assert_eq!(app.session.active().unwrap().wb.sheets.len(), 1);
 }
 

@@ -139,6 +139,10 @@ const MAX_TEXT_INDEX_BYTES: usize = 8 * 1024 * 1024;
 #[doc(hidden)]
 pub struct TextIndex {
     by_text: Option<std::collections::HashMap<Arc<str>, Vec<u32>>>,
+    /// True if any text element contains a character whose Unicode `to_lowercase()` expands to
+    /// multiple `char`s (such as U+0130 `İ` -> `"i\u{307}"`), where 1-to-1 char folding used by
+    /// `COUNTIF`/`SUMIF`/`*IFS` differs from multi-char lowercase used by [`compare_text`].
+    has_multichar_lower: bool,
 }
 
 impl TextIndex {
@@ -146,6 +150,7 @@ impl TextIndex {
     fn build(data: &[Value]) -> Self {
         let mut by_text: std::collections::HashMap<Arc<str>, Vec<u32>> = std::collections::HashMap::new();
         let mut key_bytes = 0usize;
+        let mut has_multichar_lower = false;
         for (i, v) in data.iter().enumerate() {
             if let Value::Text(t) = v {
                 if t.is_ascii() && !t.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -155,6 +160,9 @@ impl TextIndex {
                     });
                     entry.push(i as u32);
                 } else {
+                    if !has_multichar_lower && has_multichar_lowercase(t) {
+                        has_multichar_lower = true;
+                    }
                     let k = lower_text_key(t);
                     if let Some(vec) = by_text.get_mut(k.as_str()) {
                         vec.push(i as u32);
@@ -164,11 +172,11 @@ impl TextIndex {
                     }
                 }
                 if key_bytes > MAX_TEXT_INDEX_BYTES {
-                    return Self { by_text: None };
+                    return Self { by_text: None, has_multichar_lower };
                 }
             }
         }
-        Self { by_text: Some(by_text) }
+        Self { by_text: Some(by_text), has_multichar_lower }
     }
 
     /// Returns the 0-based positions whose text matches `pat` case-insensitively, or `None` when
@@ -285,7 +293,18 @@ fn lower_text_key(s: &str) -> String {
     if s.is_ascii() { s.to_ascii_lowercase() } else { s.chars().flat_map(char::to_lowercase).collect() }
 }
 
+/// Whether `s` contains a non-ASCII character whose Unicode `to_lowercase()` expands to >1 `char`
+/// (for example U+0130 `İ` -> `"i\u{307}"`).
+#[inline]
+fn has_multichar_lowercase(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(|c| !c.is_ascii() && c.to_lowercase().nth(1).is_some())
+}
+
 /// A 2-D array of values (row-major). Always at least 1×1.
+///
+/// Indexing assumes `data` holds `rows × cols` values. Loading doesn't check that (the fields are
+/// public, so a file can say anything): whoever loads values from a file checks them with
+/// [`Value::is_well_formed`] and repairs what fails (#2160).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Array {
     pub rows: usize,
@@ -432,6 +451,23 @@ impl Array {
         }
         self.text_index.get_or_init(|| TextIndex::build(&self.data)).positions(pat)
     }
+    /// Positions (0-based into `data`, ascending) whose `Value::Text` equals `pat` under 1-to-1
+    /// character lowercase folding (`COUNTIF`/`SUMIF`/`*IFS`), or `None` when the array is too
+    /// small, queried once, or either the array or `pat` contains a multi-char Unicode lowercase
+    /// expansion such as U+0130 `İ` -> `"i\u{307}"`.
+    pub fn criteria_text_positions(&self, pat: &str) -> Option<&[u32]> {
+        if self.data.len() < 64 || has_multichar_lowercase(pat) {
+            return None;
+        }
+        if self.text_index.get().is_none() && self.text_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let idx = self.text_index.get_or_init(|| TextIndex::build(&self.data));
+        if idx.has_multichar_lower {
+            return None;
+        }
+        idx.positions(pat)
+    }
     /// Positions (0-based into `data`, ascending) whose value is `Value::Number` equal to `n`
     /// (`0.0 == -0.0`), or `None` when the array is too small to index or only queried once.
     pub fn number_positions(&self, n: f64) -> Option<&[u32]> {
@@ -567,6 +603,23 @@ impl From<Array> for Value {
 }
 
 impl Value {
+    /// Whether every array in this value, including arrays nested in another array's values, is
+    /// at least 1×1 and holds exactly `rows × cols` values, as indexing assumes. Values built in
+    /// code always are; values loaded from a file may not be (#2160). Walks without recursion,
+    /// so a deeply nested value can't overflow the stack.
+    pub fn is_well_formed(&self) -> bool {
+        let mut pending = vec![self];
+        while let Some(v) = pending.pop() {
+            if let Value::Array(a) = v {
+                if a.rows == 0 || a.cols == 0 || a.rows.checked_mul(a.cols) != Some(a.data.len()) {
+                    return false;
+                }
+                pending.extend(a.data.iter().filter(|x| matches!(x, Value::Array(_))));
+            }
+        }
+        true
+    }
+
     /// A number, or `#NUM!` when it is NaN or infinite (Excel never stores those).
     pub fn number(v: f64) -> Value {
         if v.is_finite() { Value::Number(if v == 0.0 { 0.0 } else { v }) } else { Value::Error(CellError::Num) }
@@ -924,8 +977,9 @@ pub fn sci_text(n: f64, sig: usize) -> String {
     format!("{}E{}{:02}", mant, if e < 0 { '-' } else { '+' }, e.abs())
 }
 
-/// Longest text a cell can hold, in UTF-16 code units.
-pub const MAX_TEXT_CHARS: usize = 32_767;
+/// Longest text a cell can hold, in UTF-16 code units: Excel's limit,
+/// [`MAX_CELL_CHARS`](crate::addr::MAX_CELL_CHARS), as a `usize`.
+pub const MAX_TEXT_CHARS: usize = crate::addr::MAX_CELL_CHARS as usize;
 
 /// `s` cut to [`MAX_TEXT_CHARS`] UTF-16 code units without splitting a Unicode scalar value.
 pub fn cap_text(mut s: String) -> String {
@@ -968,6 +1022,27 @@ mod tests {
         assert_eq!(compare_text("é", "z"), Greater);
         assert_eq!(compare_text("Éa", "éB"), Less);
         assert_ne!(compare_text("a-b", "ab"), Equal);
+    }
+
+    #[test]
+    fn a_loaded_array_is_checked_by_is_well_formed() {
+        // #2160: indexing assumes `data.len() == rows * cols`. A file can say otherwise; loading
+        // keeps what it says and `is_well_formed` tells the loader to repair it.
+        let number = |n: f64| Value::Number(n);
+        let loaded = |json: &str| serde_json::from_str::<Value>(json).unwrap();
+        for bad in [
+            r#"{"t":"Array","v":{"rows":3,"cols":2,"data":[{"t":"Number","v":1.0}]}}"#,
+            r#"{"t":"Array","v":{"rows":0,"cols":1,"data":[]}}"#,
+            r#"{"t":"Array","v":{"rows":18446744073709551615,"cols":2,"data":[]}}"#,
+            // Nested in a well-formed array.
+            r#"{"t":"Array","v":{"rows":1,"cols":2,"data":[{"t":"Number","v":1.0},{"t":"Array","v":{"rows":2,"cols":2,"data":[]}}]}}"#,
+        ] {
+            assert!(!loaded(bad).is_well_formed(), "{bad}");
+        }
+        let ok = Value::from(Array::new(1, 2, vec![number(1.0), Value::from(Array::scalar(number(2.0)))]).unwrap());
+        let back = loaded(&serde_json::to_string(&ok).unwrap());
+        assert_eq!(back, ok, "what is saved loads back unchanged");
+        assert!(back.is_well_formed() && number(1.0).is_well_formed() && Value::Empty.is_well_formed());
     }
 
     #[test]

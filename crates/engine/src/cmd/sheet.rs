@@ -599,6 +599,7 @@ fn insert_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         {
             let sh = cx.sheet_mut(sheet)?;
             match axis {
@@ -659,6 +660,7 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         {
             let sh = cx.sheet_mut(sheet)?;
             // Cells move once, past every deleted area above or left of them.
@@ -695,6 +697,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         return Ok(json!({"cols": RangeRef::cols(from, end.saturating_sub(1)).a1()}));
     }
     let sheet = target_sheet(s, p)?;
+    let block = RangeRef::cols(from, end - 1);
+    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        // Moving part of a report or inserting columns between its cells would split it. Reports
+        // outside the moved block follow the whole-column shifts of their cells and metadata.
+        super::edit::check_pivot_footprint(sh, |r| r.intersects(&block) || (r.start.col < before && before <= r.end.col))?;
+    }
     if let Some(u) = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.used_range())
         && u.end.col >= before
         && u.end.col as u64 + count as u64 >= MAX_COLS as u64
@@ -718,6 +726,7 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|sh| sh.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
+        cx.pivot_write_allowed = true;
         // The moved columns' rules go with them as a cut's do, so a rule wider than them stays on
         // its other cells and checks what it did. Their parts are taken from the sheet before the
         // columns are made room for: a rule's formulas are written for its top-left cell, and
@@ -726,7 +735,6 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
         let insert = Edit::Insert { axis: Axis::Cols, at: before, count };
         let original = cx.wb.sheets.get(sheet).cloned().ok_or_else(|| bad("sheet.moveColumns", "no such sheet"))?;
         let at = CellRef::new(0, destination);
-        let block = RangeRef::cols(from, end - 1);
         let mut cfs: Vec<gridcraft_model::CondFormat> = crate::cmd::data::moved_rule_parts(&original.cond_formats, block, at);
         let mut dvs: Vec<gridcraft_model::Validation> = crate::cmd::data::moved_rule_parts(&original.validations, block, at);
         // Each part's formulas, written for the moved cells where they stood, follow the insert
@@ -808,6 +816,12 @@ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(out)
 }
 
+fn check_pivot_shift(sh: &Sheet, r: RangeRef, horizontal: bool) -> Result<()> {
+    // Partial row/column shifts do not relocate PivotTable metadata, unlike whole-line edits.
+    let end = if horizontal { CellRef::new(r.end.row, MAX_COLS - 1) } else { CellRef::new(MAX_ROWS - 1, r.end.col) };
+    super::edit::check_pivot_writes(Some(sh), [RangeRef::new(r.start, end)])
+}
+
 fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("down");
     let r = target_range(s, p)?;
@@ -819,6 +833,7 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        check_pivot_shift(sh, r, shift == "right")?;
         check_table_shift(sh, &e)?;
         // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
         let doomed = if shift == "right" {
@@ -859,6 +874,7 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+        check_pivot_shift(sh, r, shift == "left")?;
         check_table_shift(sh, &e)?;
     }
     let left = shift == "left";
@@ -1020,15 +1036,78 @@ fn check_lines_protection(s: &Session, p: &Json, axis: Axis, at: u32, count: u32
         return Ok(());
     }
     let end = at.saturating_add(count - 1).min(if axis == Axis::Rows { MAX_ROWS - 1 } else { MAX_COLS - 1 });
-    let infos = if axis == Axis::Rows { &sh.rows } else { &sh.cols };
-    if (at..=end).any(|i| locked(infos.get(&i).and_then(|x| x.style).unwrap_or_default())) {
-        return Err(refuse());
-    }
-    let block = if axis == Axis::Rows { RangeRef::rows(at, end) } else { RangeRef::cols(at, end) };
-    if sh.cells.iter_range(block).any(|(_, cell)| locked(cell.style)) {
+    let lines = LockedLines::of(sh, axis, &locked);
+    if !(at..=end).all(|i| lines.unlocked(sh, i, &locked)) {
         return Err(refuse());
     }
     Ok(())
+}
+
+/// Whether every cell of a row or column is unlocked, which Excel requires before it deletes the
+/// line on a protected sheet ("You are trying to delete a row that contains a locked cell"),
+/// however the Delete Rows or Delete Columns permission is set.
+///
+/// A cell the sheet does not store is judged by the style `Sheet::style_id` gives it: its row's
+/// format, then its column's, then the default: the workbook's Normal style, locked unless the
+/// file unlocked it (see `unlocked`). Reading a line with no format of
+/// its own as the default refused every delete, even over a row the user had unlocked through
+/// its columns; reading it as unlocked passed a blank row whose cells are all locked by default.
+/// The cross lines' formats are summarised once here, since a delete can span a million rows.
+struct LockedLines {
+    axis: Axis,
+    /// Cross lines (columns for a row, rows for a column) whose own format is locked.
+    locked_cross: Vec<u32>,
+    /// How many cross lines have no format of their own, and so no say over a cell they cross.
+    plain_count: u32,
+}
+
+impl LockedLines {
+    fn of(sh: &Sheet, axis: Axis, locked: &impl Fn(gridcraft_model::StyleId) -> bool) -> Self {
+        let (cross, cross_len) = if axis == Axis::Rows { (&sh.cols, MAX_COLS) } else { (&sh.rows, MAX_ROWS) };
+        let styled: Vec<_> = cross.iter().filter_map(|(k, x)| x.style.map(|st| (*k, st))).collect();
+        let locked_cross = styled.iter().filter(|(_, st)| locked(*st)).map(|(k, _)| *k).collect();
+        Self { axis, locked_cross, plain_count: cross_len - styled.len() as u32 }
+    }
+
+    fn unlocked(&self, sh: &Sheet, i: u32, locked: &impl Fn(gridcraft_model::StyleId) -> bool) -> bool {
+        let rows = self.axis == Axis::Rows;
+        let (line, cross_len) = if rows { (RangeRef::rows(i, i), MAX_COLS) } else { (RangeRef::cols(i, i), MAX_ROWS) };
+        let mut stored = std::collections::HashSet::new();
+        for (at, cell) in sh.cells.iter_range(line) {
+            if locked(cell.style) {
+                return false;
+            }
+            stored.insert(if rows { at.col } else { at.row });
+        }
+        if stored.len() as u32 == cross_len {
+            return true;
+        }
+        let (own_lines, cross) = if rows { (&sh.rows, &sh.cols) } else { (&sh.cols, &sh.rows) };
+        let own = own_lines.get(&i).and_then(|x| x.style);
+        // A row's own format is the first one its empty cells take, so it decides alone.
+        if rows && let Some(st) = own {
+            return !locked(st);
+        }
+        // Otherwise a cross line's locked format reaches every cell of this line it crosses
+        // (for a column, a row's format comes before the column's own).
+        if self.locked_cross.iter().any(|k| !stored.contains(k)) {
+            return false;
+        }
+        // The cells left are those under a cross line with no format. Deleting a column, they take
+        // the column's own format, which may unlock them all. Deleting a row, neither line has a
+        // format, so they take the default; when it is locked, each has to be a stored cell, and
+        // the stored ones were all checked above.
+        if !rows && own.is_some_and(|st| !locked(st)) {
+            return true;
+        }
+        // Neither line has a format, so the cells take the workbook's Normal style, which a file
+        // may have unlocked: then they all are.
+        if own.is_none() && !locked(gridcraft_model::StyleId::DEFAULT) {
+            return true;
+        }
+        let plain = stored.iter().filter(|k| !cross.get(k).is_some_and(|x| x.style.is_some())).count();
+        plain as u32 == self.plain_count
+    }
 }
 
 /// Where a range of the edited sheet goes after a structural edit (`None` = deleted).
@@ -1193,6 +1272,7 @@ fn shift_table_columns(t: &mut gridcraft_model::Table, at: u32, count: u32, inse
                     totals_label: None,
                     formula: None,
                     unique_name: None,
+                    query_field_id: None,
                     xml: None,
                 };
                 t.columns.insert((idx + k).min(t.columns.len()), col);

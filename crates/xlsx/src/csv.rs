@@ -40,9 +40,9 @@ pub(crate) fn sep_line(text: &str, quote: char) -> Option<(Option<char>, usize)>
     }
 }
 
-/// [`craft_csv::parse_records`] with a record kept to the grid's [`MAX_COLS`] fields.
+/// Keep one field past the sheet boundary so import can distinguish an exact fit from truncation.
 fn parse_records(text: &str, delim: char, quote: char, on_record: impl FnMut(Vec<String>) -> bool) {
-    craft_csv::parse_records(text, delim, quote, MAX_COLS as usize, on_record);
+    craft_csv::parse_records(text, delim, quote, MAX_COLS as usize + 1, on_record);
 }
 
 /// The delimiter and quote character to read `text` with. craft-csv always splits and unquotes, so
@@ -311,8 +311,7 @@ pub fn read_csv(bytes: &[u8], opts: &CsvOptions) -> Result<Workbook, IoError> {
     read_csv_with_report(bytes, opts).map(|(wb, _)| wb)
 }
 
-/// [`read_csv`], with the warnings an open shows: a column whose date order had to be guessed,
-/// or whose dates stayed text because it holds both orders.
+/// [`read_csv`], with the parsed extent for paste and warnings about ambiguous date orders.
 pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook, ReadReport), IoError> {
     let text = decode_text(bytes);
     let quote = if opts.quote == 0 { '"' } else { opts.quote as char };
@@ -353,8 +352,11 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
     let mut too_many = false;
     parse_records(body, delim, quote, |rec| {
         if row >= MAX_ROWS {
+            report.truncated = true;
             return false;
         }
+        report.truncated |= rec.len() > MAX_COLS as usize;
+        report.fields = report.fields.max(rec.len().min(MAX_COLS as usize) as u32);
         // A blank line is an empty row.
         for (col, f) in rec.into_iter().enumerate() {
             if col as u32 >= MAX_COLS {
@@ -401,6 +403,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
     }
     wb.styles = styles;
     wb.sheets = vec![Arc::new(sheet)];
+    report.records = row;
     Ok((wb, report))
 }
 

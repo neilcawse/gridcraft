@@ -1217,6 +1217,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24#1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24"
+dependencies = [
+ "winsafe",
+]
+
+[[package]]
 name = "craft-offcrypto"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
@@ -2816,6 +2824,7 @@ version = "0.20.0"
 dependencies = [
  "arboard",
  "chrono",
+ "craft-nightly",
  "craft-print",
  "craft-update",
  "eframe",
@@ -2849,7 +2858,6 @@ dependencies = [
  "gridcraft-functions",
  "gridcraft-model",
  "gridcraft-numfmt",
- "log",
 ]
 
 [[package]]
@@ -2873,7 +2881,7 @@ dependencies = [
  "gridcraft-ui-egui",
  "gridcraft-xlsx",
  "log",
- "quick-xml 0.41.0",
+ "quick-xml 0.42.0",
  "serde",
  "serde_json",
  "zip",
@@ -2882,6 +2890,16 @@ dependencies = [
 [[package]]
 name = "gridcraft-core"
 version = "0.20.0"
+dependencies = [
+ "chrono",
+ "js-sys",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gridcraft-dax"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "js-sys",
@@ -2913,7 +2931,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "unicode-segmentation",
- "web-time",
  "zip",
 ]
 
@@ -3075,7 +3092,10 @@ dependencies = [
  "gridcraft-functions",
  "gridcraft-math",
  "gridcraft-model",
- "quick-xml 0.41.0",
+ "gridcraft-numfmt",
+ "log",
+ "quick-xml 0.42.0",
+ "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "zip",
@@ -8566,18 +8586,3 @@ dependencies = [
  "syn 3.0.6",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "egui_demo_lib"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=b9770908e0f304896f9658d239a7b29cf8af1564#b9770908e0f304896f9658d239a7b29cf8af1564"
-
-[[patch.unused]]
-name = "egui_inspection"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=b9770908e0f304896f9658d239a7b29cf8af1564#b9770908e0f304896f9658d239a7b29cf8af1564"
-
-[[patch.unused]]
-name = "egui_system_font_provider"
-version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=b9770908e0f304896f9658d239a7b29cf8af1564#b9770908e0f304896f9658d239a7b29cf8af1564"

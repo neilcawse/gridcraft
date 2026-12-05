@@ -24,9 +24,15 @@ pub(super) struct Item {
 }
 
 impl Item {
-    /// The value shown: the custom name, else the item's value.
+    /// The value shown: the custom name, `"(blank)"` for empty items, else the item's value.
     pub(super) fn shown_value(&self) -> Value {
-        self.caption.as_deref().map(Value::text).unwrap_or_else(|| self.value.clone())
+        if let Some(c) = self.caption.as_deref() {
+            Value::text(c)
+        } else if matches!(self.value, Value::Empty) {
+            Value::text("(blank)")
+        } else {
+            self.value.clone()
+        }
     }
     pub(super) fn shown_label(&self) -> &str {
         self.caption.as_deref().unwrap_or(&self.label)
@@ -60,7 +66,7 @@ fn make_item(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str, date: b
         rank: None,
     };
     match v {
-        Value::Empty => ("b".into(), it(Value::text("(blank)"), "(blank)".into(), 5, 0.0, false)),
+        Value::Empty => ("b".into(), it(Value::Empty, "(blank)".into(), 5, 0.0, false)),
         Value::Number(n) => {
             if group != PivotDateGroup::None
                 && let Some(dt) = datetime_from_serial(wb.date_system, *n)
@@ -108,6 +114,9 @@ impl FieldItems {
     pub(super) fn label(&self, i: u32) -> String {
         self.get(i).map(|x| x.label.clone()).unwrap_or_default()
     }
+    pub(super) fn label_key(&self, i: u32) -> Option<&str> {
+        self.get(i).map(|item| item.text.as_str())
+    }
     pub(super) fn shown_label(&self, i: u32) -> String {
         self.get(i).map(|x| x.shown_label().to_string()).unwrap_or_default()
     }
@@ -144,6 +153,14 @@ pub fn item_label(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) ->
     make_item(wb, v, group, fmt, false, 0).1.label
 }
 
+/// The Unicode lowercase label used for matching a record against a filter's selection.
+pub(super) fn item_label_key(wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) -> String {
+    match v {
+        Value::Text(t) => t.to_lowercase(),
+        _ => make_item(wb, v, group, fmt, false, 0).1.text,
+    }
+}
+
 /// Distinct item labels of a source column, sorted like the field list shows them.
 pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDateGroup, limit: usize) -> Vec<String> {
     let mut fi = FieldItems::default();
@@ -162,16 +179,18 @@ pub fn distinct_labels(wb: &Workbook, src: &Source, col: usize, group: PivotDate
     items.into_iter().take(limit).map(|i| i.label).collect()
 }
 
-/// Whether a filter's selected labels take in a source value: by its label, or (outside a date
-/// grouping) a number by its plain number text, which is how files name number and date items.
-pub(super) fn selects(sel: &[String], v: &Value, label: &str, group: PivotDateGroup) -> bool {
-    if sel.iter().any(|s| s.eq_ignore_ascii_case(label)) {
-        return true;
+/// Whether the Unicode-lowercase selection includes the display label or the raw number key.
+pub(super) fn selects(sel: &HashSet<String>, wb: &Workbook, v: &Value, group: PivotDateGroup, fmt: &str) -> bool {
+    if group == PivotDateGroup::None
+        && let Value::Number(n) = v.scalar()
+    {
+        let mut key = number_to_text(n);
+        key.make_ascii_lowercase();
+        if sel.contains(&key) {
+            return true;
+        }
     }
-    match v.scalar() {
-        Value::Number(n) if group == PivotDateGroup::None => sel.contains(&gridcraft_core::number_to_text(n)),
-        _ => false,
-    }
+    sel.contains(&item_label_key(wb, v, group, fmt))
 }
 
 /// A slicer tile: one item of a PivotTable field.
@@ -198,12 +217,13 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
     let fmt_of = |c: usize| src.formats.get(c).map(|fmt| fmt.display_code(wb.region)).unwrap_or("General");
     let group = pt.field_group(field);
     let own_level = |f: &PivotFilter| f.source_col.eq_ignore_ascii_case(field) && pt.filter_group(f) == group;
-    let own = pt.filters.iter().find(|f| own_level(f)).and_then(|f| f.selected.as_deref());
-    let others: Vec<(usize, &[String], PivotDateGroup)> = pt
+    let keys = |values: &[String]| values.iter().map(|value| value.to_lowercase()).collect::<HashSet<_>>();
+    let own = pt.filters.iter().find(|f| own_level(f)).and_then(|f| f.selected.as_deref()).map(keys);
+    let others: Vec<(usize, HashSet<String>, PivotDateGroup)> = pt
         .filters
         .iter()
         .filter(|f| !own_level(f))
-        .filter_map(|f| Some((src.col(&f.source_col)?, f.selected.as_deref()?, pt.filter_group(f))))
+        .filter_map(|f| Some((src.col(&f.source_col)?, keys(f.selected.as_deref()?), pt.filter_group(f))))
         .collect();
     let dates = date_flags(wb, &src, col, group);
     let mut fi = FieldItems::default();
@@ -216,7 +236,7 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
         if !data[k]
             && others.iter().all(|(c, sel, g)| {
                 let v = r.get(*c).unwrap_or(&Value::Empty);
-                selects(sel, v, &item_label(wb, v, *g, fmt_of(*c)), *g)
+                selects(sel, wb, v, *g, fmt_of(*c))
             })
         {
             data[k] = true;
@@ -241,7 +261,10 @@ pub fn slicer_tiles(wb: &Workbook, pt: &PivotTable, sheet: usize, field: &str, s
                 Value::Number(n) => gridcraft_core::number_to_text(*n),
                 _ => it.label.clone(),
             };
-            let selected = own.is_none_or(|sel| selects(sel, &it.value, &it.label, group));
+            let selected = own.as_ref().is_none_or(|sel| {
+                sel.contains(&it.text)
+                    || matches!(it.value, Value::Number(_)) && (sel.contains(&key) || key.contains('E') && sel.contains(&key.to_ascii_lowercase()))
+            });
             SlicerTile { label: it.label, key, selected, has_data: has_data || cross == SlicerCrossFilter::None }
         })
         .collect()
@@ -451,7 +474,10 @@ pub(super) fn build_tree(paths: &[&[u32]], depth: usize, fields: &[&PivotField],
 }
 
 pub(super) fn is_collapsed(field: &PivotField, label: &str) -> bool {
-    field.collapsed_items.iter().any(|c| c.eq_ignore_ascii_case(label))
+    let mut key = None;
+    field.collapsed_items.iter().any(|c| {
+        c.eq_ignore_ascii_case(label) || (!(c.is_ascii() && label.is_ascii()) && c.to_lowercase() == *key.get_or_insert_with(|| label.to_lowercase()))
+    })
 }
 
 pub(super) fn collect_siblings(nodes: &[Node], prefix: &mut Vec<u32>, out: &mut HashMap<Vec<u32>, Vec<u32>>) {

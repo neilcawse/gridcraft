@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::{HashSet, hash_map::Entry};
 use std::fmt::Write as _;
 
 use super::{
@@ -8,6 +10,49 @@ use super::{
     label, mdy, same,
 };
 use gridcraft_model::{FoundSource, NumFmt, PivotSource, SavedSource};
+
+/// Excel compares names case-insensitively. Keep the next suffix so repeated names do not
+/// restart the search at 2 for every occurrence.
+#[derive(Default)]
+struct Names {
+    /// True for occupied names; false for explicit names reserved against generated captions.
+    used: HashMap<String, bool>,
+    next_suffix: HashMap<String, usize>,
+}
+
+impl Names {
+    fn block(&mut self, name: &str) {
+        self.used.insert(name.to_lowercase(), true);
+    }
+
+    fn reserve(&mut self, name: &str) {
+        if !name.trim().is_empty() {
+            self.used.entry(name.to_lowercase()).or_insert(false);
+        }
+    }
+
+    fn claim<'a>(&mut self, base: Cow<'a, str>, explicit: bool) -> Cow<'a, str> {
+        let key = base.to_lowercase();
+        if let Some(used) = self.used.get_mut(&key) {
+            if explicit && !*used {
+                *used = true;
+                return base;
+            }
+        } else {
+            self.used.insert(key, true);
+            return base;
+        }
+        let suffix = self.next_suffix.entry(key).or_insert(2);
+        loop {
+            let name = format!("{base}{suffix}");
+            *suffix += 1;
+            if let Entry::Vacant(entry) = self.used.entry(name.to_lowercase()) {
+                entry.insert(true);
+                return Cow::Owned(name);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct Stats {
@@ -68,7 +113,7 @@ struct Group {
     par: Option<usize>,
     start: f64,
     end: f64,
-    /// Group item captions, including the `<start` and `>end` items.
+    /// Group item captions, including the below- and above-range sentinels.
     items: Vec<String>,
 }
 
@@ -166,7 +211,7 @@ pub struct PivotWriter {
     caches: Vec<(u32, String)>,
     /// The caches written from model sources as `(part_num, cache_id, refresh_on_load, cache)`, which pending tables refer to.
     built: Vec<(u32, u32, bool, Cache)>,
-    /// Original normalized cache part path → `(part_num, cache_id)` for preserved raw pivot caches.
+    /// Original normalized cache part path → `(cache_id, file_num)` for preserved raw pivot caches.
     preserved_caches: HashMap<String, (u32, u32)>,
     /// PivotTables (sheet, index) whose shared cache an earlier table wrote: `(part_num, cache_id,
     /// index in built, axis map)`.
@@ -182,6 +227,8 @@ pub struct PivotWriter {
     /// the file's) → its index there.
     kept: Vec<(u32, String)>,
     kept_by_source: HashMap<(String, Option<String>), usize>,
+    /// Preserved model PivotTables already emitted, by sheet and written name.
+    preserved_names: Vec<(usize, String)>,
     /// Cache ids taken by kept pivot caches (PivotTables on another workbook).
     reserved: Vec<u32>,
     /// `<pivotCache>` entries of the kept caches.
@@ -189,10 +236,13 @@ pub struct PivotWriter {
     next_id: u32,
 }
 
+pub(crate) type PivotRenames = HashMap<(usize, String), String>;
+
 struct Pending {
     part: String,
     sheet: usize,
     idx: usize,
+    renamed: Option<String>,
     cache_id: u32,
     /// Index in `PivotWriter::built`.
     cache: usize,
@@ -202,8 +252,8 @@ struct Pending {
 impl PivotWriter {
     /// A writer whose caches don't reuse the kept caches' ids; `kept_entries` (their
     /// `<pivotCache>` elements) are listed with the written ones.
-    pub fn new(reserved: Vec<u32>, kept_entries: String) -> PivotWriter {
-        PivotWriter { reserved, kept_entries, ..PivotWriter::default() }
+    pub fn new(reserved: Vec<u32>, kept_entries: String) -> Self {
+        Self { reserved, kept_entries, ..Self::default() }
     }
 
     fn next_cache_id(&mut self) -> u32 {
@@ -229,7 +279,7 @@ impl PivotWriter {
     pub fn add_sheet(&mut self, wb: &Workbook, catalog: &Workbook, si: usize, out: &mut Out, rels: &mut Rels) {
         let Some(sheet) = wb.sheet(si) else { return };
         for (idx, pt) in sheet.pivots.iter().enumerate() {
-            if has_external_preserved(sheet, pt) && self.write_preserved(sheet, pt, out, rels) {
+            if has_external_preserved(sheet, pt) && self.write_preserved(sheet, pt, si, out, rels) {
                 continue;
             }
             let not_saved =
@@ -285,7 +335,7 @@ impl PivotWriter {
                     let Some(x) = self.write_cache(wb, catalog, si, idx, out) else {
                         // Not rebuilt from the model: the raw parts kept for a source that can't be
                         // resolved here go back as the file had them.
-                        if found.rebound.is_none() && self.write_preserved(sheet, pt, out, rels) {
+                        if found.rebound.is_none() && self.write_preserved(sheet, pt, si, out, rels) {
                             written(out);
                             continue;
                         }
@@ -309,13 +359,21 @@ impl PivotWriter {
             let mut tr = Rels::default();
             tr.add("pivotCacheDefinition", &format!("../pivotCache/pivotCacheDefinition{n}.xml"));
             out.part(&format!("xl/pivotTables/_rels/pivotTable{t}.xml.rels"), None, tr.xml().into_bytes());
-            self.pending.push(Pending { part: format!("xl/pivotTables/pivotTable{t}.xml"), sheet: si, idx, cache_id, cache, axis_map });
+            self.pending.push(Pending {
+                part: format!("xl/pivotTables/pivotTable{t}.xml"),
+                sheet: si,
+                idx,
+                renamed: None,
+                cache_id,
+                cache,
+                axis_map,
+            });
         }
     }
 
     /// Writes a PivotTable whose source is external or unresolvable from its preserved raw XML
     /// parts, reusing an already-written preserved cache if another table shares it.
-    fn write_preserved(&mut self, sheet: &gridcraft_model::Sheet, pt: &PivotTable, out: &mut Out, rels: &mut Rels) -> bool {
+    fn write_preserved(&mut self, sheet: &gridcraft_model::Sheet, pt: &PivotTable, si: usize, out: &mut Out, rels: &mut Rels) -> bool {
         let Some(p) = sheet.preserved.as_deref() else { return false };
         let Some(meta) = find_passthrough_meta(p, pt) else { return false };
         let table_key = crate::package::normalize(meta.table_part);
@@ -326,66 +384,10 @@ impl PivotWriter {
         let Some(cache_part) = p.parts.iter().find(|q| crate::package::normalize(&q.name) == cache_key) else {
             return false;
         };
-        let (n, cache_id) = if let Some(&existing) = self.preserved_caches.get(&cache_key) {
+        let (cache_id, n) = if let Some(&existing) = self.preserved_caches.get(&cache_key) {
             existing
         } else {
-            let n = self.caches.len() as u32 + 1;
-            let cache_id = self.next_cache_id();
-            if !cache_part.rels.is_empty() {
-                let mut rxml = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
-                let mut wrote_any_rel = false;
-                let mut wrote_records = false;
-                let mut written_sub: HashMap<String, String> = HashMap::new();
-                for r in &cache_part.rels {
-                    let target = if r.external {
-                        Some(r.target.clone())
-                    } else {
-                        let sub_key = crate::package::normalize(&r.target);
-                        if let Some(existing) = written_sub.get(&sub_key) {
-                            Some(existing.clone())
-                        } else {
-                            p.parts.iter().find(|q| crate::package::normalize(&q.name) == sub_key).map(|sub| {
-                                let is_rec = r.rel_type.rsplit('/').next().is_some_and(|k| k.eq_ignore_ascii_case("pivotCacheRecords"));
-                                let written_target = if is_rec && !wrote_records {
-                                    wrote_records = true;
-                                    let rec_file = format!("pivotCacheRecords{n}.xml");
-                                    let rec_part = format!("xl/pivotCache/{rec_file}");
-                                    let ct = if sub.content_type.is_empty() { CT_PIVOT_CACHE_REC } else { &sub.content_type };
-                                    out.part(&rec_part, Some(ct), sub.data.to_vec());
-                                    rec_file
-                                } else {
-                                    let claimed = out.kept.claim(&sub.name);
-                                    let ct = if sub.content_type.is_empty() && is_rec { CT_PIVOT_CACHE_REC } else { &sub.content_type };
-                                    out.part(&claimed, Some(ct), sub.data.to_vec());
-                                    format!("/{claimed}")
-                                };
-                                written_sub.insert(sub_key, written_target.clone());
-                                written_target
-                            })
-                        }
-                    };
-                    if let Some(target) = target {
-                        let _ = write!(
-                            rxml,
-                            "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
-                            esc_attr(&r.id),
-                            esc_attr(&r.rel_type),
-                            esc_attr(&target),
-                            if r.external { " TargetMode=\"External\"" } else { "" }
-                        );
-                        wrote_any_rel = true;
-                    }
-                }
-                if wrote_any_rel {
-                    rxml.push_str("</Relationships>");
-                    out.part(&format!("xl/pivotCache/_rels/pivotCacheDefinition{n}.xml.rels"), None, rxml.into_bytes());
-                }
-            }
-            let ct = if cache_part.content_type.is_empty() { CT_PIVOT_CACHE_DEF } else { &cache_part.content_type };
-            out.part(&format!("xl/pivotCache/pivotCacheDefinition{n}.xml"), Some(ct), cache_part.data.to_vec());
-            self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
-            self.preserved_caches.insert(cache_key, (n, cache_id));
-            (n, cache_id)
+            self.write_preserved_cache(p, cache_key, cache_part, out)
         };
         self.tables += 1;
         let t = self.tables;
@@ -422,10 +424,88 @@ impl PivotWriter {
             tr_xml.push_str("</Relationships>");
         }
         out.part(&format!("xl/pivotTables/_rels/pivotTable{t}.xml.rels"), None, tr_xml.into_bytes());
+        let table_name = format!("xl/pivotTables/pivotTable{t}.xml");
         let ct = if table_part.content_type.is_empty() { CT_PIVOT_TABLE } else { &table_part.content_type };
         let patched_table = rewrite_preserved_pivot_table(&table_part.data, pt, cache_id);
-        out.part(&format!("xl/pivotTables/pivotTable{t}.xml"), Some(ct), patched_table);
+        if let Some(name) = pivot_part_name(&patched_table) {
+            self.preserved_names.push((si, name));
+        }
+        if !table_part.dxfs.is_empty() || !table_part.num_fmts.is_empty() {
+            let patched_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(patched_table);
+            out.part(&table_name, Some(ct), patched_arc.to_vec());
+            out.kept.queue_style_patch(&mut out.dxfs, table_name, patched_arc, table_part);
+        } else {
+            out.part(&table_name, Some(ct), patched_table);
+        }
         true
+    }
+
+    fn write_preserved_cache(
+        &mut self,
+        p: &gridcraft_model::Preserved,
+        cache_key: String,
+        cache_part: &gridcraft_model::PreservedPart,
+        out: &mut Out,
+    ) -> (u32, u32) {
+        let n = self.caches.len() as u32 + 1;
+        let cache_id = self.next_cache_id();
+        if !cache_part.rels.is_empty() {
+            let mut rxml = format!("{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+            let mut wrote_any_rel = false;
+            let mut wrote_records = false;
+            let mut written_sub: HashMap<String, String> = HashMap::new();
+            for r in &cache_part.rels {
+                let target = if r.external {
+                    Some(r.target.clone())
+                } else {
+                    let sub_key = crate::package::normalize(&r.target);
+                    if let Some(existing) = written_sub.get(&sub_key) {
+                        Some(existing.clone())
+                    } else {
+                        p.parts.iter().find(|q| crate::package::normalize(&q.name) == sub_key).map(|sub| {
+                            let is_rec = r.rel_type.rsplit('/').next().is_some_and(|k| k.eq_ignore_ascii_case("pivotCacheRecords"));
+                            let written_target = if is_rec && !wrote_records {
+                                wrote_records = true;
+                                let rec_file = format!("pivotCacheRecords{n}.xml");
+                                let rec_part = format!("xl/pivotCache/{rec_file}");
+                                let ct = if sub.content_type.is_empty() { CT_PIVOT_CACHE_REC } else { &sub.content_type };
+                                out.part(&rec_part, Some(ct), sub.data.to_vec());
+                                rec_file
+                            } else {
+                                let claimed = out.kept.claim(&sub.name);
+                                let ct = if sub.content_type.is_empty() && is_rec { CT_PIVOT_CACHE_REC } else { &sub.content_type };
+                                out.part(&claimed, Some(ct), sub.data.to_vec());
+                                format!("/{claimed}")
+                            };
+                            written_sub.insert(sub_key, written_target.clone());
+                            written_target
+                        })
+                    }
+                };
+                if let Some(target) = target {
+                    let _ = write!(
+                        rxml,
+                        "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{}/>",
+                        esc_attr(&r.id),
+                        esc_attr(&r.rel_type),
+                        esc_attr(&target),
+                        if r.external { " TargetMode=\"External\"" } else { "" }
+                    );
+                    wrote_any_rel = true;
+                }
+            }
+            if wrote_any_rel {
+                rxml.push_str("</Relationships>");
+                out.part(&format!("xl/pivotCache/_rels/pivotCacheDefinition{n}.xml.rels"), None, rxml.into_bytes());
+            }
+        }
+        let cache_name = format!("xl/pivotCache/pivotCacheDefinition{n}.xml");
+        let ct = if cache_part.content_type.is_empty() { CT_PIVOT_CACHE_DEF } else { &cache_part.content_type };
+        out.part(&cache_name, Some(ct), cache_part.data.to_vec());
+        out.kept.queue_style_patch(&mut out.dxfs, cache_name, cache_part.data.clone(), cache_part);
+        self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
+        self.preserved_caches.insert(cache_key, (cache_id, n));
+        (cache_id, n)
     }
 
     /// Writes a kept PivotTable `pp` (`pt` as it is now) as the file had it, and adds the sheet's
@@ -483,6 +563,9 @@ impl PivotWriter {
         self.tables += 1;
         let t = self.tables;
         rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
+        if let Some(name) = pivot_part_name(&kept.table_xml) {
+            self.preserved_names.push((si, name));
+        }
         crate::passthrough::write_pivot_table(pp, &format!("xl/pivotTables/pivotTable{t}.xml"), kept, &cache_part, out);
         true
     }
@@ -539,6 +622,7 @@ impl PivotWriter {
             None
         };
         out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), cache_xml(&cache, rec_rid.as_deref(), wb.date_system, refresh_on_load).into_bytes());
+        cache.records = None;
         self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
         let b = self.built.len();
         self.built.push((n, cache_id, refresh_on_load, cache));
@@ -593,13 +677,97 @@ impl PivotWriter {
         v
     }
 
+    /// Allocate unique workbook names for the modeled tables that will actually be written.
+    /// Opaque tables keep their names. Only unambiguous renamed sources can rebind a chart.
+    pub fn assign_names(&mut self, wb: &Workbook) -> PivotRenames {
+        if self.pending.is_empty() {
+            return HashMap::new();
+        }
+        let mut names = Names::default();
+        let mut originals = HashMap::new();
+        let mut block = |si, name: &str| {
+            names.block(name);
+            originals.insert((si, name.to_lowercase()), None);
+        };
+        for (si, sheet) in wb.sheets.iter().enumerate() {
+            let Some(kept) = &sheet.preserved else { continue };
+            // Raw snapshots of modeled tables are written only through the pivot writer;
+            // the preserved names it emitted are already recorded below.
+            let snapshots: HashSet<_> = kept
+                .elements
+                .iter()
+                .filter(|e| e.slot == crate::passthrough::SLOT_PIVOT_PASSTHROUGH)
+                .filter_map(|e| parse_passthrough_meta(&e.xml))
+                .map(|m| crate::package::normalize(m.table_part))
+                .collect();
+            for part in kept
+                .parts
+                .iter()
+                .filter(|p| p.content_type == CT_PIVOT_TABLE && (snapshots.is_empty() || !snapshots.contains(&crate::package::normalize(&p.name))))
+            {
+                if let Some(name) = pivot_part_name(&part.data) {
+                    block(si, &name);
+                }
+            }
+        }
+        for (si, name) in &self.preserved_names {
+            block(*si, name);
+        }
+        let original = |p: &Pending| &wb.sheets[p.sheet].pivots[p.idx].name;
+        for p in &self.pending {
+            names.reserve(original(p));
+        }
+        let mut default_id = 1;
+        for p in &mut self.pending {
+            let name = original(p);
+            if name.trim().is_empty() {
+                p.renamed = Some(loop {
+                    let name = format!("PivotTable{default_id}");
+                    default_id += 1;
+                    if let Entry::Vacant(entry) = names.used.entry(name.to_lowercase()) {
+                        entry.insert(true);
+                        break name;
+                    }
+                });
+            } else {
+                if let Cow::Owned(renamed) = names.claim(Cow::Borrowed(name), true) {
+                    p.renamed = Some(renamed);
+                }
+                originals.entry((p.sheet, name.to_lowercase())).and_modify(|name| *name = None).or_insert_with(|| p.renamed.clone());
+            }
+        }
+        originals.into_iter().filter_map(|(key, name)| Some((key, name?))).collect()
+    }
+
+    pub fn renamed_table(&self, si: usize, idx: usize) -> Option<&str> {
+        self.pending.binary_search_by_key(&(si, idx), |p| (p.sheet, p.idx)).ok().and_then(|i| self.pending[i].renamed.as_deref())
+    }
+
     /// Writes the PivotTable parts. `fmt_id` maps a number format to its styles id.
     pub fn finish(self, wb: &Workbook, out: &mut Out, fmt_id: &dyn Fn(&NumFmt) -> Option<u32>) {
         for p in &self.pending {
-            let Some(pt) = wb.sheet(p.sheet).and_then(|s| s.pivots.get(p.idx)) else { continue };
-            let Some((_, _, _, cache)) = self.built.get(p.cache) else { continue };
-            let xml = table_xml(pt, p.idx, p.cache_id, cache, &p.axis_map, fmt_id);
+            let pt = &wb.sheets[p.sheet].pivots[p.idx];
+            let (_, _, _, cache) = &self.built[p.cache];
+            let xml = table_xml(pt, p.renamed.as_deref().unwrap_or(&pt.name), p.cache_id, cache, &p.axis_map, fmt_id);
             out.part(&p.part, Some(CT_PIVOT_TABLE), xml.into_bytes());
+        }
+    }
+}
+
+/// Reads only the root of a kept table; its records and item lists can be large.
+fn pivot_part_name(xml: &[u8]) -> Option<String> {
+    use quick_xml::events::Event;
+
+    let xml = crate::xml::to_utf8(xml);
+    let mut reader = quick_xml::Reader::from_reader(xml.as_ref());
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) | Event::Empty(e) => {
+                let attr = e.try_get_attribute("name").ok()??;
+                return attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).ok().map(Cow::into_owned);
+            }
+            Event::Eof => return None,
+            _ => {}
         }
     }
 }
@@ -1029,23 +1197,20 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
     let mut axis_maps: Vec<AxisMap> = Vec::with_capacity(tables.len());
     for (pt, _) in tables {
         let mut axis_map: AxisMap = Vec::with_capacity(pt.rows.len() + pt.columns.len());
+        // Rows take precedence over Columns; keep holes for offsets and sort scopes.
+        let mut on_axis = HashSet::new();
         for pf in pt.rows.iter().chain(pt.columns.iter()) {
             let Some(b) = find(&fields, &pf.source_col) else {
                 axis_map.push(None);
                 continue;
             };
             let grouped = fields.iter().position(|f| f.group.as_ref().is_some_and(|g| g.base == b && g.by == pf.date_group));
-            match grouped {
-                Some(i) if pf.date_group != PivotDateGroup::None => axis_map.push(Some(i)),
-                _ => {
-                    if let Some(f) = fields.get_mut(b)
-                        && f.group.is_none()
-                    {
-                        f.itemized = true;
-                    }
-                    axis_map.push(Some(b));
-                }
+            let i = grouped.unwrap_or(b);
+            let first = on_axis.insert(i);
+            if first && fields[i].group.is_none() {
+                fields[i].itemized = true;
             }
+            axis_map.push(first.then_some(i));
         }
         axis_maps.push(axis_map);
         // Page fields (filters not on an axis) need items too.
@@ -1066,9 +1231,7 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
         }
     }
     for f in fields.iter_mut() {
-        if f.group.is_some() {
-            f.itemized = false;
-        } else if f.col.is_some() && (f.stats.text || f.stats.boolean || f.stats.error) {
+        if f.col.is_some() && (f.group.is_some() || f.stats.strings()) {
             f.itemized = true;
         }
     }
@@ -1093,16 +1256,13 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
             for f in fields.iter().filter(|f| f.col.is_some()) {
                 let c = r.start.col + f.col.unwrap_or(0);
                 let v = sh.value(CellRef::new(row, c)).scalar();
-                if f.itemized {
-                    match f.index.get(&key(&v)) {
-                        Some(i) => {
-                            let _ = write!(s, "<x v=\"{i}\"/>");
-                        }
-                        None => s.push_str(&item_xml(&v, wb.date_system, false)),
-                    }
-                } else {
-                    s.push_str(&item_xml(&v, wb.date_system, f.group.is_some()));
+                if f.itemized
+                    && let Some(i) = f.index.get(&key(&v))
+                {
+                    let _ = write!(s, "<x v=\"{i}\"/>");
+                    continue;
                 }
+                s.push_str(&item_xml(&v, wb.date_system, f.group.is_some()));
             }
             s.push_str("</r>");
         }
@@ -1212,15 +1372,11 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
         let st = &f.stats;
         if f.col.is_some() {
             s.push_str("<sharedItems");
-            if let Some(g) = &f.group {
+            if f.group.is_some() {
                 s.push_str(" containsSemiMixedTypes=\"0\" containsNonDate=\"0\" containsDate=\"1\" containsString=\"0\"");
-                if st.blank {
-                    s.push_str(" containsBlank=\"1\"");
-                }
                 if let (Some(a), Some(b)) = (iso(sys, st.min), iso(sys, st.max)) {
                     let _ = write!(s, " minDate=\"{a}\" maxDate=\"{b}\"");
                 }
-                let _ = g;
             } else {
                 if !st.strings() && !st.blank {
                     s.push_str(" containsSemiMixedTypes=\"0\"");
@@ -1248,7 +1404,7 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
             if f.itemized {
                 let _ = write!(s, " count=\"{}\">", f.items.len());
                 for v in &f.items {
-                    s.push_str(&item_xml(v, sys, false));
+                    s.push_str(&item_xml(v, sys, f.group.is_some()));
                 }
                 s.push_str("</sharedItems>");
             } else {
@@ -1298,7 +1454,7 @@ fn written_order(labels: &[String], af: Option<&PivotField>) -> Vec<usize> {
     order
 }
 
-fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, axis_map: &[Option<usize>], fmt_id: &dyn Fn(&NumFmt) -> Option<u32>) -> String {
+fn table_xml(pt: &PivotTable, name: &str, cache_id: u32, c: &Cache, axis_map: &[Option<usize>], fmt_id: &dyn Fn(&NumFmt) -> Option<u32>) -> String {
     let find_db = |name: &str| c.fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
     let row_idx: Vec<usize> = axis_map.iter().take(pt.rows.len()).filter_map(|x| *x).collect();
     let col_idx: Vec<usize> = axis_map.iter().skip(pt.rows.len()).filter_map(|x| *x).collect();
@@ -1329,10 +1485,9 @@ fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, axis_map: &[
         pt.values.iter().filter_map(|v| find_db(&v.source_col).or_else(|| find_calc(&v.source_col)).map(|i| (i, v))).collect();
 
     let compact = pt.layout == PivotLayout::Compact;
-    let name = if pt.name.trim().is_empty() { format!("PivotTable{}", idx + 1) } else { pt.name.clone() };
     let mut s = format!(
         "{XML_DECL}<pivotTableDefinition xmlns=\"{NS_MAIN}\" name=\"{}\" cacheId=\"{cache_id}\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"{}\"",
-        esc_attr(&name),
+        esc_attr(name),
         esc_attr(pt.data_caption.as_deref().unwrap_or("Values"))
     );
     if let Some(c) = &pt.grand_total_caption {
@@ -1418,7 +1573,7 @@ fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, axis_map: &[
     axis_fields_xml(&mut s, "rowFields", &row_idx, row_values);
     axis_fields_xml(&mut s, "colFields", &col_idx, col_values);
     write_page_fields(&mut s, c, &pages);
-    write_data_fields(&mut s, c, &vals, &row_idx, &col_idx, fmt_id);
+    write_data_fields(&mut s, pt, c, &vals, (axis_map, &row_idx, &col_idx), fmt_id);
     s.push_str("<pivotTableStyleInfo");
     if !pt.style.is_empty() {
         let _ = write!(s, " name=\"{}\"", esc_attr(&pt.style));
@@ -1433,7 +1588,7 @@ fn table_xml(pt: &PivotTable, idx: usize, cache_id: u32, c: &Cache, axis_map: &[
         u8::from(o.show_col_stripes),
         u8::from(o.show_last_column),
     );
-    let overridden = pt.rows.iter().chain(&pt.columns).any(|f| f.subtotal.is_some_and(|own| own != pt.subtotals));
+    let overridden = pt.rows.iter().chain(&pt.columns).zip(axis_map).any(|(f, i)| i.is_some() && f.subtotal.is_some_and(|own| own != pt.subtotals));
     if !pt.show_values_row || overridden {
         s.push_str("<extLst>");
         if !pt.show_values_row {
@@ -1456,10 +1611,10 @@ fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)
     let find = |fields: &[CField], name: &str| fields.iter().position(|f| f.col.is_some() && same(&f.name, name));
     let groupable = |f: &CField| {
         let s = &f.stats;
+        // Excel can't range-group a database field with blanks (MS-OI29500 §18.10.1.78).
         s.number
-            && !s.text
-            && !s.boolean
-            && !s.error
+            && !s.blank
+            && !s.strings()
             && datetime_from_serial(date_system, s.min).is_some()
             && datetime_from_serial(date_system, s.max).is_some()
     };
@@ -1481,8 +1636,8 @@ fn apply_date_groupings(fields: &mut Vec<CField>, used: &[(&str, PivotDateGroup)
     }
     for (b, list) in groupings.iter_mut() {
         list.sort_by_key(|g| g.coarseness());
-        let (min, max) = fields.get(*b).map(|f| (f.stats.min, f.stats.max)).unwrap_or((0.0, 0.0));
-        let (start, end) = (min.floor(), max.floor() + 1.0);
+        let st = &fields[*b].stats;
+        let (start, end) = (st.min.floor(), st.max.floor() + 1.0);
         let make = |by: PivotDateGroup| Group { by, base: *b, par: None, start, end, items: group_items(date_system, by, start, end) };
         let mut prev = *b;
         for (k, by) in list.iter().enumerate() {
@@ -1531,10 +1686,7 @@ fn write_pivot_fields(
     hidden: &HashMap<usize, &PivotFilter>,
     fmt_id: &dyn Fn(&NumFmt) -> Option<u32>,
 ) {
-    let axis_field = |i: usize| -> Option<&PivotField> {
-        let p = axis_map.iter().position(|x| *x == Some(i))?;
-        pt.rows.iter().chain(pt.columns.iter()).nth(p)
-    };
+    let field_at = |i| axis_field(pt, axis_map, i);
     let _ = write!(s, "<pivotFields count=\"{}\">", c.fields.len());
     for (i, f) in c.fields.iter().enumerate() {
         s.push_str("<pivotField");
@@ -1561,9 +1713,10 @@ fn write_pivot_fields(
             PivotLayout::Outline => s.push_str(" compact=\"0\""),
             PivotLayout::Tabular => s.push_str(" compact=\"0\" outline=\"0\""),
         }
+        let af = field_at(i);
         if f.group.is_some() {
             s.push_str(" numFmtId=\"14\"");
-        } else if let Some(id) = axis_field(i).and_then(|f| f.number_format.as_ref()).and_then(fmt_id) {
+        } else if let Some(id) = af.and_then(|f| f.number_format.as_ref()).and_then(fmt_id) {
             let _ = write!(s, " numFmtId=\"{id}\"");
         }
         let filter = hidden.get(&i).copied();
@@ -1581,7 +1734,6 @@ fn write_pivot_fields(
             s.push_str(" multipleItemSelectionAllowed=\"1\"");
         }
         s.push_str(" showAll=\"0\"");
-        let af = axis_field(i);
         if let Some(af) = af {
             match af.sort {
                 PivotSort::Asc => s.push_str(" sortType=\"ascending\""),
@@ -1600,31 +1752,8 @@ fn write_pivot_fields(
             s.push_str(" subtotalTop=\"0\"");
         }
         if axis.is_some() || ((f.itemized || f.group.is_some()) && (hidden.contains_key(&i) || c.slicer_fields.contains(&i))) {
-            let collapsed: &[String] = af.map(|f| f.collapsed_items.as_slice()).unwrap_or(&[]);
-            let captions: &[(String, String)] = af.map(|f| f.item_captions.as_slice()).unwrap_or(&[]);
-            // Items in display order: the manual order (unlisted items after), else cache order.
-            let order = written_order(&labels, af);
-            let count = labels.len() + usize::from(subtotals);
-            let _ = write!(s, "><items count=\"{count}\">");
-            for x in order {
-                let Some(l) = labels.get(x) else { continue };
-                let _ = write!(s, "<item");
-                if let Some((_, n)) = captions.iter().find(|(il, _)| same(il, l)) {
-                    let _ = write!(s, " n=\"{}\"", esc_attr(n));
-                }
-                let _ = write!(s, " x=\"{x}\"");
-                if hide.get(x).copied().unwrap_or(false) {
-                    s.push_str(" h=\"1\"");
-                }
-                if collapsed.iter().any(|cl| same(cl, l)) {
-                    s.push_str(" sd=\"0\"");
-                }
-                s.push_str("/>");
-            }
-            if subtotals {
-                s.push_str("<item t=\"default\"/>");
-            }
-            s.push_str("</items>");
+            s.push('>');
+            write_field_items(s, af, &labels, &hide, subtotals);
             // Sort by a value field: the scope references the Values field's data item, then
             // the other axis's items it takes the values from (index into their `<items>`), as
             // the engine resolves them: outer field first, up to the first field it doesn't
@@ -1640,6 +1769,41 @@ fn write_pivot_fields(
         }
     }
     s.push_str("</pivotFields>");
+}
+
+fn axis_field<'a>(pt: &'a PivotTable, axis_map: &[Option<usize>], i: usize) -> Option<&'a PivotField> {
+    let p = axis_map.iter().position(|x| *x == Some(i))?;
+    pt.rows.iter().chain(&pt.columns).nth(p)
+}
+
+fn write_field_items(s: &mut String, af: Option<&PivotField>, labels: &[String], hide: &[bool], subtotals: bool) {
+    let count = labels.len() + usize::from(subtotals);
+    // CT_PivotField makes items optional; CT_Items requires at least one child.
+    if count == 0 {
+        return;
+    }
+    let collapsed: &[String] = af.map(|f| f.collapsed_items.as_slice()).unwrap_or(&[]);
+    let captions: &[(String, String)] = af.map(|f| f.item_captions.as_slice()).unwrap_or(&[]);
+    let _ = write!(s, "<items count=\"{count}\">");
+    for x in written_order(labels, af) {
+        let l = &labels[x];
+        s.push_str("<item");
+        if let Some((_, n)) = captions.iter().find(|(il, _)| same(il, l)) {
+            let _ = write!(s, " n=\"{}\"", esc_attr(n));
+        }
+        let _ = write!(s, " x=\"{x}\"");
+        if hide[x] {
+            s.push_str(" h=\"1\"");
+        }
+        if collapsed.iter().any(|cl| same(cl, l)) {
+            s.push_str(" sd=\"0\"");
+        }
+        s.push_str("/>");
+    }
+    if subtotals {
+        s.push_str("<item t=\"default\"/>");
+    }
+    s.push_str("</items>");
 }
 
 fn write_auto_sort_scope(
@@ -1660,7 +1824,7 @@ fn write_auto_sort_scope(
         let on_rows = pt.rows.iter().any(|r| std::ptr::eq(r, af));
         let (others, base) = if on_rows { (&pt.columns, pt.rows.len()) } else { (&pt.rows, 0) };
         for (q, o) in others.iter().enumerate() {
-            // A field without a source column isn't on the axis (the engine skips it too).
+            // Missing and duplicate fields were removed from the written axes.
             let Some(j) = axis_map.get(base + q).copied().flatten() else { continue };
             let Some(e) = af.sort_scope.iter().find(|e| e.is_of(o)) else { break };
             let labels = c.fields.get(j).map(CField::item_labels).unwrap_or_default();
@@ -1701,35 +1865,36 @@ fn write_page_fields(s: &mut String, c: &Cache, pages: &[(usize, &PivotFilter)])
 
 fn write_data_fields(
     s: &mut String,
+    pt: &PivotTable,
     c: &Cache,
     vals: &[(usize, &PivotValue)],
-    row_idx: &[usize],
-    col_idx: &[usize],
+    (axis_map, row_idx, col_idx): (&[Option<usize>], &[usize], &[usize]),
     fmt_id: &dyn Fn(&NumFmt) -> Option<u32>,
 ) {
     if vals.is_empty() {
         return;
     }
     let _ = write!(s, "<dataFields count=\"{}\">", vals.len());
-    let mut used: Vec<String> = Vec::new();
+    let mut names = Names::default();
+    for f in &c.fields {
+        names.block(&f.name);
+    }
+    for caption in row_idx.iter().chain(col_idx).filter_map(|&i| axis_field(pt, axis_map, i)?.caption.as_deref()) {
+        names.block(caption);
+    }
+    names.block(pt.data_caption.as_deref().unwrap_or("Values"));
+    for (_, v) in vals {
+        names.reserve(&v.name);
+    }
+    let base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
     for (i, v) in vals {
-        let base = if v.name.trim().is_empty() {
-            format!("{} of {}", func_caption(v.func), c.fields.get(*i).map(|f| f.name.as_str()).unwrap_or(""))
-        } else {
-            v.name.clone()
-        };
-        let mut n = base.clone();
-        let mut j = 2;
-        while used.iter().any(|u| same(u, &n)) {
-            n = format!("{base}{j}");
-            j += 1;
-        }
-        used.push(n.clone());
-        let _ = write!(s, "<dataField name=\"{}\" fld=\"{i}\"", esc_attr(&n));
+        let explicit = !v.name.trim().is_empty();
+        let base = if explicit { Cow::Borrowed(v.name.as_str()) } else { Cow::Owned(format!("{} of {}", func_caption(v.func), c.fields[*i].name)) };
+        let name = names.claim(base, explicit);
+        let _ = write!(s, "<dataField name=\"{}\" fld=\"{i}\"", esc_attr(&name));
         if v.func != PivotFunc::Sum {
             let _ = write!(s, " subtotal=\"{}\"", func_name(v.func));
         }
-        let base_field = row_idx.first().or(col_idx.first()).copied().unwrap_or(0);
         match v.show_as {
             PivotShowAs::Normal => s.push_str(" baseField=\"0\" baseItem=\"0\""),
             PivotShowAs::PercentOfGrandTotal => s.push_str(" showDataAs=\"percentOfTotal\" baseField=\"0\" baseItem=\"0\""),
@@ -1763,24 +1928,15 @@ fn write_data_fields(
 
 fn source_fields_and_rows(sh: &gridcraft_model::Sheet, r: RangeRef) -> (Vec<CField>, Vec<u32>) {
     let mut fields: Vec<CField> = Vec::new();
-    // Lower-case names taken, and the next suffix for each header (linear for repeated headers).
-    let mut taken = std::collections::HashSet::new();
-    let mut next_suffix: HashMap<String, usize> = HashMap::new();
+    let mut names = Names::default();
     for (k, c) in (r.start.col..=r.end.col).enumerate() {
         let mut h = header_text(&sh.value(CellRef::new(r.start.row, c)).scalar());
         if h.is_empty() {
             h = format!("Column{}", k + 1);
         }
-        let mut n = h.clone();
-        let mut i = next_suffix.get(&h.to_lowercase()).copied().unwrap_or(2);
-        while taken.contains(&n.to_lowercase()) {
-            n = format!("{h}{i}");
-            i += 1;
-        }
-        next_suffix.insert(h.to_lowercase(), i);
-        taken.insert(n.to_lowercase());
+        let name = names.claim(Cow::Owned(h), false).into_owned();
         fields.push(CField {
-            name: n,
+            name,
             col: Some(k as u32),
             stats: Stats::default(),
             items: vec![],

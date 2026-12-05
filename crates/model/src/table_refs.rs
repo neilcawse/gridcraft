@@ -438,7 +438,15 @@ mod tests {
 
     fn book() -> Workbook {
         let mut wb = Workbook::new();
-        let col = |n: &str| TableColumn { name: n.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+        let col = |n: &str| TableColumn {
+            name: n.into(),
+            totals: TotalsFn::None,
+            totals_label: None,
+            formula: None,
+            unique_name: None,
+            query_field_id: None,
+            xml: None,
+        };
         let sh = wb.sheet_mut(0).unwrap();
         sh.name = "Data".into();
         sh.tables.push(Table {
@@ -458,6 +466,7 @@ mod tests {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         wb

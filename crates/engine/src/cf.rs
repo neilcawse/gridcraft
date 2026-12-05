@@ -23,13 +23,22 @@ pub struct CfLook {
 
 /// Precomputed statistics per rule (min/max/percentiles/top-N thresholds/duplicates), each
 /// table's visible edges, and a per-sheet spatial index over conditional-format ranges.
-/// The grid and print keep one per paint.
+///
+/// Callers either create a fresh `CfCache` per operation/paint or bind its lifetime to
+/// `Weak<Sheet>` `Arc` identity (as the grid does, so sheet edits produce a new `Arc<Sheet>`
+/// and drop the cache). Index freshness relies on that invariant rather than deep-diffing
+/// individual rules or values.
 #[derive(Default)]
 pub struct CfCache {
-    stats: HashMap<(u32, StatsNeed), RuleStats>,
-    stats_cells_scanned: usize,
+    /// Cached per-`(group_id, need)` statistics; `None` marks a group skipped because
+    /// `MAX_TOTAL_STATS_SCAN` was already exhausted.
+    stats: HashMap<(u32, StatsNeed), Option<RuleStats>>,
     table_edges: HashMap<RangeRef, crate::tables::ShownEdges>,
+    stats_cells_scanned: usize,
     index: Option<SheetCfIndex>,
+    no_num_fmt: Option<(usize, usize)>,
+    scratch_groups: Vec<u32>,
+    scratch_ranks: Vec<u32>,
 }
 
 struct RuleMeta {
@@ -57,7 +66,7 @@ struct IntervalNode {
 
 /// Spatial index over one sheet's conditional formats:
 /// - identical `sqref` lists across rules are grouped once (`RangeGroup`);
-/// - exact 1×1 ranges live in `single_cells` (`HashMap`) plus sorted `single_keys`;
+/// - exact 1×1 ranges live in `single_cells` (`HashMap`);
 /// - multi-cell ranges live in a balanced row interval tree (`multi_tree`).
 struct SheetCfIndex {
     sheet: usize,
@@ -67,8 +76,6 @@ struct SheetCfIndex {
     rules: Vec<RuleMeta>,
     groups: Vec<RangeGroup>,
     single_cells: HashMap<CellRef, Vec<u32>>,
-    single_keys: Vec<CellRef>,
-    unique_multi: Vec<(RangeRef, u32)>,
     multi_tree: Vec<IntervalNode>,
 }
 
@@ -80,7 +87,7 @@ impl SheetCfIndex {
         let mut rules = Vec::with_capacity(order.len());
         let mut any_num_fmt = false;
         for &(orig_idx, _) in &order {
-            let sets_num_fmt = rule_style(&sh.cond_formats[orig_idx].rule).is_some_and(style_sets_num_fmt);
+            let sets_num_fmt = sh.cond_formats[orig_idx].rule.style().is_some_and(style_sets_num_fmt);
             any_num_fmt |= sets_num_fmt;
             rules.push(RuleMeta { orig_idx, group_id: u32::MAX, first: None, sets_num_fmt });
         }
@@ -140,20 +147,20 @@ impl SheetCfIndex {
             }
         }
 
-        let mut single_keys: Vec<CellRef> = single_cells.keys().copied().collect();
-        single_keys.sort_unstable();
-        let multi_tree = build_interval_tree(unique_multi.clone());
+        let multi_tree = build_interval_tree(unique_multi);
 
-        Self { sheet, rule_count: sh.cond_formats.len(), bbox, any_num_fmt, rules, groups, single_cells, single_keys, unique_multi, multi_tree }
+        Self { sheet, rule_count: sh.cond_formats.len(), bbox, any_num_fmt, rules, groups, single_cells, multi_tree }
     }
 
-    fn query_point_groups(&self, c: CellRef, mut emit: impl FnMut(u32)) {
+    fn query_point_groups(&self, c: CellRef, mut emit: impl FnMut(u32) -> bool) {
         if !self.bbox.is_some_and(|b| b.contains(c)) {
             return;
         }
         if let Some(gs) = self.single_cells.get(&c) {
             for &g in gs {
-                emit(g);
+                if !emit(g) {
+                    return;
+                }
             }
         }
         if self.multi_tree.is_empty() {
@@ -164,8 +171,8 @@ impl SheetCfIndex {
             let node = &self.multi_tree[ni];
             if node.is_leaf {
                 for &(r, g) in &node.by_start {
-                    if r.contains(c) {
-                        emit(g);
+                    if r.contains(c) && !emit(g) {
+                        return;
                     }
                 }
                 break;
@@ -175,8 +182,8 @@ impl SheetCfIndex {
                     if r.start.row > c.row {
                         break;
                     }
-                    if c.col >= r.start.col && c.col <= r.end.col {
-                        emit(g);
+                    if c.col >= r.start.col && c.col <= r.end.col && !emit(g) {
+                        return;
                     }
                 }
                 node_idx = node.left;
@@ -185,73 +192,18 @@ impl SheetCfIndex {
                     if r.end.row < c.row {
                         break;
                     }
-                    if c.col >= r.start.col && c.col <= r.end.col {
-                        emit(g);
+                    if c.col >= r.start.col && c.col <= r.end.col && !emit(g) {
+                        return;
                     }
                 }
                 node_idx = node.right;
             } else {
                 for &(r, g) in &node.by_start {
-                    if c.col >= r.start.col && c.col <= r.end.col {
-                        emit(g);
+                    if c.col >= r.start.col && c.col <= r.end.col && !emit(g) {
+                        return;
                     }
                 }
                 break;
-            }
-        }
-    }
-
-    fn query_block_multi(&self, block: RangeRef, mut emit: impl FnMut(RangeRef, u32)) {
-        if self.multi_tree.is_empty() || !self.bbox.is_some_and(|b| b.intersects(&block)) {
-            return;
-        }
-        let mut stack = vec![0usize];
-        while let Some(ni) = stack.pop() {
-            let node = &self.multi_tree[ni];
-            if node.is_leaf {
-                for &(r, g) in &node.by_start {
-                    if let Some(sub) = r.intersection(&block) {
-                        emit(sub, g);
-                    }
-                }
-                continue;
-            }
-            if block.end.row < node.center {
-                for &(r, g) in &node.by_start {
-                    if r.start.row > block.end.row {
-                        break;
-                    }
-                    if let Some(sub) = r.intersection(&block) {
-                        emit(sub, g);
-                    }
-                }
-                if let Some(l) = node.left {
-                    stack.push(l);
-                }
-            } else if block.start.row > node.center {
-                for &(r, g) in &node.by_end {
-                    if r.end.row < block.start.row {
-                        break;
-                    }
-                    if let Some(sub) = r.intersection(&block) {
-                        emit(sub, g);
-                    }
-                }
-                if let Some(r) = node.right {
-                    stack.push(r);
-                }
-            } else {
-                for &(r, g) in &node.by_start {
-                    if let Some(sub) = r.intersection(&block) {
-                        emit(sub, g);
-                    }
-                }
-                if let Some(l) = node.left {
-                    stack.push(l);
-                }
-                if let Some(r) = node.right {
-                    stack.push(r);
-                }
             }
         }
     }
@@ -264,7 +216,10 @@ impl SheetCfIndex {
             return true;
         }
         let mut hit = false;
-        self.query_point_groups(c, |_| hit = true);
+        self.query_point_groups(c, |_| {
+            hit = true;
+            false
+        });
         hit
     }
 
@@ -276,7 +231,9 @@ impl SheetCfIndex {
         self.query_point_groups(c, |g| {
             if self.groups[g as usize].has_num_fmt {
                 hit = true;
+                return false;
             }
+            true
         });
         hit
     }
@@ -352,20 +309,12 @@ fn stats_need(rule: &CfRule) -> Option<StatsNeed> {
 }
 
 impl RuleStats {
-    #[cfg(test)]
-    fn build(sh: &Sheet, ranges: &[RangeRef], need: StatsNeed) -> RuleStats {
-        Self::build_capped(sh, ranges, need, STATS_SCAN_LIMIT).0
-    }
-
-    fn build_capped(sh: &Sheet, ranges: &[RangeRef], need: StatsNeed, max_cells: usize) -> (RuleStats, usize) {
-        if max_cells == 0 {
-            return (RuleStats::default(), 0);
-        }
-        let (sorted, counts, visited) = numbers_in(sh, ranges, need, max_cells);
+    fn build(sh: &Sheet, ranges: &[RangeRef], need: StatsNeed, limit: usize) -> (RuleStats, usize) {
+        let (sorted, counts, scanned) = numbers_in(sh, ranges, need, limit);
         let n = sorted.len().max(1) as f64;
         let avg = sorted.iter().sum::<f64>() / n;
         let std = (sorted.iter().map(|x| (x - avg).powi(2)).sum::<f64>() / n).sqrt();
-        (RuleStats { sorted, avg, std, counts }, visited)
+        (RuleStats { sorted, avg, std, counts }, scanned)
     }
 }
 
@@ -373,6 +322,8 @@ impl RuleStats {
 thread_local! {
     /// Cells `numbers_in` visited on this thread (tests count the work a lookup does).
     static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Conditional-format rules `CfCache::look` evaluated on this thread.
+    static RULES_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -385,14 +336,30 @@ pub(crate) fn scanned_count() -> usize {
     SCANNED.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+fn reset_rules_evaluated() {
+    RULES_EVALUATED.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+fn rules_evaluated_count() -> usize {
+    RULES_EVALUATED.with(std::cell::Cell::get)
+}
+
+/// Most conditional-format rules evaluated for any single cell in [`CfCache::look`]: bounds
+/// hostile sheets stacking hundreds or thousands of overlapping rules (e.g. `sqref="A:XFD"`)
+/// across every caller (screen paint, autofit, filters, exports, PDF) while keeping normal sheets
+/// unaffected.
+const MAX_CF_RULES_PER_CELL: usize = 64;
+
 /// Most cells one rule's statistics visit, across all of its ranges together: a rule repeating
 /// the same range many times must not multiply the scan.
 const STATS_SCAN_LIMIT: usize = 2_000_000;
+/// Aggregate cells scanned across all distinct `(group_id, need)` statistics builds in one
+/// `CfCache`. Sized at 16x `STATS_SCAN_LIMIT` so legitimate multi-column workbooks never starve,
+/// while hostile sheets with thousands of distinct overlapping full-column stats rules stay bounded.
+const MAX_TOTAL_STATS_SCAN: usize = 16 * STATS_SCAN_LIMIT;
 
-/// Most cells all distinct `(group_id, StatsNeed)` statistics builds together may visit in one
-/// [`CfCache`]: overlapping distinct-range statistics rules (`A:A`, `A1:A1048575`, …) stay
-/// bounded instead of multiplying full-column scans across hundreds of rules.
-const MAX_TOTAL_STATS_SCAN: usize = 2_000_000;
 /// Steps through the spilled cells inside `r`, row-major: `Some(cell)` for each, and `None` for a
 /// jump past the spills left or right of the columns on a row (one step per row, however many
 /// there are), so unrelated spills between a narrow range's corners cost little.
@@ -464,14 +431,12 @@ fn count_value(v: &Value, counts: &mut HashMap<String, usize>, key: &mut String)
     }
 }
 
-fn numbers_in(sh: &Sheet, ranges: &[RangeRef], need: StatsNeed, max_cells: usize) -> (Vec<f64>, HashMap<String, usize>, usize) {
-    if max_cells == 0 {
-        return (Vec::new(), HashMap::new(), 0);
-    }
+fn numbers_in(sh: &Sheet, ranges: &[RangeRef], need: StatsNeed, limit: usize) -> (Vec<f64>, HashMap<String, usize>, usize) {
     let mut nums = Vec::new();
     let mut counts = HashMap::new();
     let mut key = String::new();
-    let mut budget = max_cells;
+    let mut budget = limit.min(STATS_SCAN_LIMIT);
+    let initial_budget = budget;
     let mut seen: HashSet<RangeRef> = HashSet::new();
     let used = sh.used_range();
     let has_spills = !sh.spill.is_empty();
@@ -536,7 +501,7 @@ fn numbers_in(sh: &Sheet, ranges: &[RangeRef], need: StatsNeed, max_cells: usize
         SCANNED.with(|n| n.set(n.get() + scanned_here));
     }
     nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    (nums, counts, max_cells - budget)
+    (nums, counts, initial_budget - budget)
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -685,9 +650,10 @@ impl CfCache {
         let stale = self.index.as_ref().is_none_or(|idx| idx.sheet != sheet || idx.rule_count != sh.cond_formats.len());
         if stale {
             // Group IDs are reassigned whenever the index is rebuilt, so cached `(group_id, need)`
-            // statistics and their scan counter must reset together with the index.
+            // statistics must reset together with the index.
             self.stats.clear();
             self.stats_cells_scanned = 0;
+            self.no_num_fmt = None;
             self.index = Some(SheetCfIndex::build(sh, sheet));
         }
     }
@@ -702,124 +668,42 @@ impl CfCache {
         self.index.as_ref().is_some_and(|idx| idx.matches_any(c))
     }
 
-    /// Deduplicated `(single_cells, multi_ranges)` of rules on `sh` matching `rule_pred`,
-    /// optionally clipped to `block`. Uses the cached spatial index so repeated `sqref` lists
-    /// across many rules are scanned once.
-    pub(crate) fn indexed_ranges(
-        &mut self,
-        sh: &Sheet,
-        sheet: usize,
-        block: Option<RangeRef>,
-        rule_pred: impl Fn(&CfRule) -> bool,
-    ) -> (Vec<CellRef>, Vec<RangeRef>) {
-        if sh.cond_formats.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        self.ensure_index(sh, sheet);
-        let Some(index) = self.index.as_ref() else { return (Vec::new(), Vec::new()) };
-        if let Some(b) = block
-            && !index.bbox.is_some_and(|bb| bb.intersects(&b))
-        {
-            return (Vec::new(), Vec::new());
-        }
-        let mut group_ok = vec![false; index.groups.len()];
-        let mut any_group = false;
-        for (gid, grp) in index.groups.iter().enumerate() {
-            if grp.rule_ranks.iter().any(|&rank| rule_pred(&sh.cond_formats[index.rules[rank as usize].orig_idx].rule)) {
-                group_ok[gid] = true;
-                any_group = true;
-            }
-        }
-        if !any_group {
-            return (Vec::new(), Vec::new());
-        }
-        let mut singles = Vec::new();
-        match block {
-            Some(b) => {
-                let lo = index.single_keys.partition_point(|c| c.row < b.start.row);
-                let hi = index.single_keys.partition_point(|c| c.row <= b.end.row);
-                for &c in &index.single_keys[lo..hi] {
-                    if c.col >= b.start.col
-                        && c.col <= b.end.col
-                        && index.single_cells.get(&c).is_some_and(|gs| gs.iter().any(|&g| group_ok[g as usize]))
-                    {
-                        singles.push(c);
-                    }
-                }
-            }
-            None => {
-                for &c in &index.single_keys {
-                    if index.single_cells.get(&c).is_some_and(|gs| gs.iter().any(|&g| group_ok[g as usize])) {
-                        singles.push(c);
-                    }
-                }
-            }
-        }
-        let mut multi = Vec::new();
-        let mut seen_multi = HashSet::new();
-        match block {
-            Some(b) => {
-                index.query_block_multi(b, |sub, g| {
-                    if group_ok[g as usize] && seen_multi.insert(sub) {
-                        multi.push(sub);
-                    }
-                });
-            }
-            None => {
-                for &(r, g) in &index.unique_multi {
-                    if group_ok[g as usize] && seen_multi.insert(r) {
-                        multi.push(r);
-                    }
-                }
-            }
-        }
-        (singles, multi)
-    }
-
-    /// Conditional look of `c`, or `None` when no rule applies.
+    /// Conditional look of `c`, or `None` when no rule applies. Evaluates at most
+    /// [`MAX_CF_RULES_PER_CELL`] highest-priority covering rules per cell.
     pub fn look(&mut self, wb: &Workbook, sheet: usize, c: CellRef) -> Option<CfLook> {
-        self.look_inner(wb, sheet, c, None)
-    }
-
-    /// Conditional look of `c`, bounded by a remaining rule-evaluation work budget. Returns `None`
-    /// immediately once `*budget == 0`.
-    pub(crate) fn look_budgeted(&mut self, wb: &Workbook, sheet: usize, c: CellRef, budget: &mut usize) -> Option<CfLook> {
-        self.look_inner(wb, sheet, c, Some(budget))
-    }
-
-    fn look_inner(&mut self, wb: &Workbook, sheet: usize, c: CellRef, mut budget: Option<&mut usize>) -> Option<CfLook> {
-        if let Some(rem) = budget.as_deref()
-            && *rem == 0
-        {
-            return None;
-        }
         let sh = wb.sheet(sheet)?;
         if sh.cond_formats.is_empty() {
             return None;
         }
         self.ensure_index(sh, sheet);
         let index = self.index.as_ref()?;
-        let mut matched_groups: Vec<u32> = Vec::new();
-        index.query_point_groups(c, |g| matched_groups.push(g));
+        let matched_groups = &mut self.scratch_groups;
+        matched_groups.clear();
+        index.query_point_groups(c, |g| {
+            matched_groups.push(g);
+            true
+        });
         if matched_groups.is_empty() {
-            if let Some(rem) = budget.as_deref_mut() {
-                *rem = rem.saturating_sub(1);
-            }
             return None;
         }
-        let owned_ranks: Vec<u32>;
         let rule_ranks: &[u32] = if matched_groups.len() == 1 {
-            &index.groups[matched_groups[0] as usize].rule_ranks
+            let g_ranks = &index.groups[matched_groups[0] as usize].rule_ranks;
+            &g_ranks[..g_ranks.len().min(MAX_CF_RULES_PER_CELL)]
         } else {
             matched_groups.sort_unstable();
             matched_groups.dedup();
-            let mut ranks = Vec::new();
-            for g in matched_groups {
-                ranks.extend_from_slice(&index.groups[g as usize].rule_ranks);
+            let ranks = &mut self.scratch_ranks;
+            ranks.clear();
+            for &g in matched_groups.iter() {
+                let g_ranks = &index.groups[g as usize].rule_ranks;
+                ranks.extend_from_slice(&g_ranks[..g_ranks.len().min(MAX_CF_RULES_PER_CELL)]);
+            }
+            if ranks.len() > MAX_CF_RULES_PER_CELL {
+                ranks.select_nth_unstable(MAX_CF_RULES_PER_CELL);
+                ranks.truncate(MAX_CF_RULES_PER_CELL);
             }
             ranks.sort_unstable();
-            owned_ranks = ranks;
-            &owned_ranks
+            ranks.as_slice()
         };
         let mut out = CfLook::default();
         let mut any = false;
@@ -830,24 +714,28 @@ impl CfCache {
         let stats_map = &mut self.stats;
         let stats_scanned = &mut self.stats_cells_scanned;
         for &rank in rule_ranks {
-            if let Some(rem) = budget.as_deref_mut() {
-                if *rem == 0 {
-                    break;
-                }
-                *rem -= 1;
-            }
+            #[cfg(test)]
+            RULES_EVALUATED.with(|n| n.set(n.get() + 1));
             let meta = &index.rules[rank as usize];
             let idx = meta.orig_idx;
             let cf = &sh.cond_formats[idx];
             let first = meta.first.unwrap_or(c);
             let st: &RuleStats = match stats_need(&cf.rule) {
-                Some(need) => stats_map.entry((meta.group_id, need)).or_insert_with(|| {
-                    let remaining = MAX_TOTAL_STATS_SCAN.saturating_sub(*stats_scanned);
-                    let cap = remaining.min(STATS_SCAN_LIMIT);
-                    let (built, scanned) = RuleStats::build_capped(sh, &cf.ranges, need, cap);
-                    *stats_scanned = stats_scanned.saturating_add(scanned);
-                    built
-                }),
+                Some(need) => {
+                    let cached = stats_map.entry((meta.group_id, need)).or_insert_with(|| {
+                        let remaining = MAX_TOTAL_STATS_SCAN.saturating_sub(*stats_scanned);
+                        if remaining == 0 {
+                            return None;
+                        }
+                        let (built, scanned) = RuleStats::build(sh, &cf.ranges, need, remaining.min(STATS_SCAN_LIMIT));
+                        *stats_scanned = stats_scanned.saturating_add(scanned);
+                        Some(built)
+                    });
+                    let Some(st) = cached.as_ref() else {
+                        continue;
+                    };
+                    st
+                }
                 None => &no_stats,
             };
             let context = RuleEval { wb, sheet, cell: c, first, value: &v, text: &text, text_lower: &text_lower, stats: st };
@@ -866,12 +754,12 @@ impl CfCache {
                     _ => None,
                 },
                 CfRule::AboveAverage { below, equal, std_dev, style } => match v.as_f64() {
-                    Some(n) => {
+                    Some(n) if !st.sorted.is_empty() => {
                         let thr = st.avg + if *below { -1.0 } else { 1.0 } * st.std * *std_dev as f64;
                         let ok = if *below { n < thr || (*equal && n == thr) } else { n > thr || (*equal && n == thr) };
                         ok.then_some(style.as_ref())
                     }
-                    None => None,
+                    _ => None,
                 },
                 CfRule::TimePeriod { period, style } => match v.as_f64() {
                     Some(n) if time_period_matches(wb, period, n) => Some(style.as_ref()),
@@ -983,7 +871,17 @@ impl CfCache {
         if sh.cond_formats.is_empty() {
             return std::borrow::Cow::Borrowed(base);
         }
-        self.ensure_index(sh, sheet);
+        let key = (sheet, sh.cond_formats.len());
+        if self.index.as_ref().is_none_or(|idx| (idx.sheet, idx.rule_count) != key) {
+            if self.no_num_fmt == Some(key) {
+                return std::borrow::Cow::Borrowed(base);
+            }
+            if !sh.cond_formats.iter().any(|cf| cf.rule.style().is_some_and(style_sets_num_fmt)) {
+                self.no_num_fmt = Some(key);
+                return std::borrow::Cow::Borrowed(base);
+            }
+            self.ensure_index(sh, sheet);
+        }
         if !self.index.as_ref().is_some_and(|idx| idx.has_num_fmt_at(c)) {
             return std::borrow::Cow::Borrowed(base);
         }
@@ -1010,28 +908,7 @@ pub(crate) fn has_num_fmt_rule(sh: &Sheet, c: CellRef) -> bool {
     if sh.cond_formats.is_empty() {
         return false;
     }
-    sh.cond_formats.iter().any(|cf| rule_style(&cf.rule).is_some_and(style_sets_num_fmt) && cf.ranges.iter().any(|r| r.contains(c)))
-}
-
-fn rule_style(rule: &CfRule) -> Option<&Style> {
-    match rule {
-        CfRule::CellIs { style, .. }
-        | CfRule::Expression { style, .. }
-        | CfRule::ContainsText { style, .. }
-        | CfRule::NotContainsText { style, .. }
-        | CfRule::BeginsWith { style, .. }
-        | CfRule::EndsWith { style, .. }
-        | CfRule::Blanks { style }
-        | CfRule::NoBlanks { style }
-        | CfRule::Errors { style }
-        | CfRule::NoErrors { style }
-        | CfRule::Duplicate { style }
-        | CfRule::Unique { style }
-        | CfRule::Top10 { style, .. }
-        | CfRule::AboveAverage { style, .. }
-        | CfRule::TimePeriod { style, .. } => Some(style.as_ref()),
-        CfRule::ColorScale { .. } | CfRule::DataBar { .. } | CfRule::IconSet { .. } => None,
-    }
+    sh.cond_formats.iter().any(|cf| cf.rule.style().is_some_and(style_sets_num_fmt) && cf.ranges.iter().any(|r| r.contains(c)))
 }
 
 /// Adds the parts `lower` sets that `style` leaves unset (differential styles: default parts
@@ -1238,9 +1115,9 @@ mod tests {
         let sh = d.wb.sheet(0).unwrap();
         for ranges in ["A1:B6", "A1:A3", "B2:B9", "D1:E4", "A1:A2"].map(|r| vec![RangeRef::parse(r).unwrap()]) {
             let full = all_stats_before(sh, &ranges);
-            let numbers = RuleStats::build(sh, &ranges, StatsNeed::Numbers);
+            let (numbers, _) = RuleStats::build(sh, &ranges, StatsNeed::Numbers, STATS_SCAN_LIMIT);
             assert_eq!((numbers.sorted, numbers.avg.to_bits(), numbers.std.to_bits()), (full.sorted, full.avg.to_bits(), full.std.to_bits()));
-            assert_eq!(RuleStats::build(sh, &ranges, StatsNeed::Counts).counts, full.counts);
+            assert_eq!(RuleStats::build(sh, &ranges, StatsNeed::Counts, STATS_SCAN_LIMIT).0.counts, full.counts);
         }
     }
 
@@ -1318,12 +1195,12 @@ mod tests {
         let dense = RangeRef::parse("A1:XFD1048576").unwrap();
         let small = RangeRef::parse("A1:A3").unwrap();
         SCANNED.with(|n| n.set(0));
-        let st = RuleStats::build(sh, &vec![small; 1000], StatsNeed::Numbers);
+        let (st, _) = RuleStats::build(sh, &vec![small; 1000], StatsNeed::Numbers, STATS_SCAN_LIMIT);
         assert_eq!(st.sorted, vec![1.0, 2.0, 3.0]);
         assert_eq!(SCANNED.with(|n| n.get()), 3);
         let shifted: Vec<RangeRef> = (0..50).map(|i| RangeRef::new(CellRef::new(i, 0), dense.end)).collect();
         SCANNED.with(|n| n.set(0));
-        RuleStats::build(sh, &shifted, StatsNeed::Numbers);
+        let _ = RuleStats::build(sh, &shifted, StatsNeed::Numbers, STATS_SCAN_LIMIT);
         assert!(SCANNED.with(|n| n.get()) <= STATS_SCAN_LIMIT);
     }
 
@@ -1339,7 +1216,7 @@ mod tests {
         let sh = d.wb.sheet(0).unwrap();
         let ranges = [RangeRef::parse("A1:A1048576").unwrap(), RangeRef::parse("B1:B1048576").unwrap()];
         SCANNED.with(|n| n.set(0));
-        let st = RuleStats::build(sh, &ranges, StatsNeed::Counts);
+        let (st, _) = RuleStats::build(sh, &ranges, StatsNeed::Counts, STATS_SCAN_LIMIT);
         assert_eq!(st.counts.get("7"), Some(&2));
         assert_eq!(SCANNED.with(|n| n.get()), 2);
     }
@@ -1464,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn spatial_index_handles_interval_tree_single_cells_numfmt_and_budget() {
+    fn spatial_index_handles_interval_tree_single_cells_and_numfmt() {
         let mut wb = Workbook::new();
         let mk_fill = |rgb: u32| Style { fill: gridcraft_model::Fill::solid(Color::Rgb(rgb)), ..Default::default() };
         let mut num_style = mk_fill(0x112233);
@@ -1509,16 +1386,9 @@ mod tests {
         // Cell outside all ranges returns None and may_apply == false.
         assert!(!cache.may_apply(&wb, 0, CellRef::new(10, 5)));
         assert!(cache.look(&wb, 0, CellRef::new(10, 5)).is_none());
-
-        // Budgeted lookup stops once exhausted.
-        let mut budget = 1usize;
-        assert!(cache.look_budgeted(&wb, 0, CellRef::new(10, 0), &mut budget).is_some());
-        assert_eq!(budget, 0);
-        assert!(cache.look_budgeted(&wb, 0, CellRef::new(10, 0), &mut budget).is_none());
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // tests run only off wasm, where the clock exists
     fn duplicate_stats_rules_share_group_cache_and_cap_total_scan_budget() {
         let mut wb = Workbook::new();
         let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Default::default() };
@@ -1526,7 +1396,7 @@ mod tests {
         for r in 0..100_000u32 {
             sh.set_value(CellRef::new(r, 0), Value::text(format!("k{}", r % 1000)));
         }
-        // Variant 1: 200 duplicateValues rules sharing identical sqref A:A must share ONE scan.
+        // 200 duplicateValues rules sharing identical sqref A:A must share ONE scan.
         for i in 0..200u32 {
             sh.cond_formats.push(CondFormat {
                 ranges: vec![RangeRef::cols(0, 0)],
@@ -1548,7 +1418,7 @@ mod tests {
         let pdf = crate::cmd::print::render_pdf(&wb, &[first_page], "", "").unwrap();
         assert_eq!(pdf.pages, 1);
 
-        // Variant 2: 200 duplicateValues rules on distinct overlapping ranges A1:A100000, A2:A100000, ...
+        // Distinct, overlapping ranges must also stay bounded through the grid and PDF paths.
         let sh = wb.sheet_mut(0).unwrap();
         sh.cond_formats.clear();
         for i in 0..200u32 {
@@ -1565,11 +1435,120 @@ mod tests {
         assert_eq!(hit.fill.fg, Color::Rgb(0xFF0000));
         let scanned_look = scanned_count();
         assert!(scanned_look <= MAX_TOTAL_STATS_SCAN, "distinct overlapping stats rules exceeded per-cache scan budget: {scanned_look}");
-        let lay = crate::cmd::print::layout_sheet(&wb, 0, &crate::cmd::print::PrintOptions::default(), None).unwrap();
-        let mut first_page = lay.clone();
+        let mut first_page = crate::cmd::print::layout_sheet(&wb, 0, &crate::cmd::print::PrintOptions::default(), None).unwrap();
         first_page.pages.truncate(1);
         let pdf = crate::cmd::print::render_pdf(&wb, &[first_page], "", "").unwrap();
         assert_eq!(pdf.pages, 1);
+    }
+
+    #[test]
+    fn distinct_column_duplicate_rules_do_not_starve_each_other() {
+        let mut wb = Workbook::new();
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Default::default() };
+        const ROWS: u32 = 700_000;
+        let sh = wb.sheet_mut(0).unwrap();
+        let fill_val = Value::text("fill");
+        let dup_val = Value::text("dup");
+        let unique_val = Value::text("only_once");
+        for col in 0..3u32 {
+            sh.set_value(CellRef::new(0, col), dup_val.clone());
+            for r in 1..(ROWS - 2) {
+                sh.set_value(CellRef::new(r, col), fill_val.clone());
+            }
+            sh.set_value(CellRef::new(ROWS - 2, col), unique_val.clone());
+            sh.set_value(CellRef::new(ROWS - 1, col), dup_val.clone());
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::cols(col, col)],
+                rule: CfRule::Duplicate { style: Box::new(red_fill.clone()) },
+                priority: col + 1,
+                stop_if_true: false,
+            });
+        }
+        // 3 distinct columns x 700,000 cells = 2,100,000 cells (> STATS_SCAN_LIMIT if pooled):
+        // each group gets its own per-group scan limit so later columns are never starved.
+        reset_scanned();
+        let mut cache = CfCache::new();
+        for col in 0..3u32 {
+            let bottom = cache
+                .look(&wb, 0, CellRef::new(ROWS - 1, col))
+                .and_then(|l| l.style)
+                .unwrap_or_else(|| panic!("col {col} bottom duplicate must be highlighted"));
+            assert_eq!(bottom.fill.fg, Color::Rgb(0xFF0000));
+            assert!(cache.look(&wb, 0, CellRef::new(ROWS - 2, col)).is_none(), "col {col} unique cell must not match duplicate rule");
+        }
+        assert_eq!(scanned_count(), 3 * ROWS as usize);
+    }
+
+    #[test]
+    fn distinct_overlapping_stats_rules_respect_aggregate_scan_cap() {
+        let mut wb = Workbook::new();
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Style::default() };
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            for r in 0..200u32 {
+                sh.set_value(CellRef::new(r, 0), Value::Number(f64::from(r % 50)));
+            }
+            for i in 0..20u32 {
+                sh.cond_formats.push(CondFormat {
+                    ranges: vec![RangeRef::new(CellRef::new(i, 0), CellRef::new(1_048_575, 0))],
+                    rule: CfRule::Duplicate { style: Box::new(red_fill.clone()) },
+                    priority: i + 1,
+                    stop_if_true: false,
+                });
+            }
+        }
+        // Simulate a cache already near MAX_TOTAL_STATS_SCAN: further distinct overlapping stats
+        // groups must stop scanning once the aggregate cap is reached rather than scaling unboundedly.
+        reset_scanned();
+        let mut cache = CfCache::new();
+        cache.ensure_index(wb.sheet(0).unwrap(), 0);
+        cache.stats_cells_scanned = MAX_TOTAL_STATS_SCAN - 500;
+        let _ = cache.look(&wb, 0, CellRef::new(25, 0));
+        assert_eq!(cache.stats_cells_scanned, MAX_TOTAL_STATS_SCAN);
+        assert!(scanned_count() <= 500, "aggregate cap must bound distinct overlapping groups (scanned {})", scanned_count());
+    }
+
+    #[test]
+    fn exhausted_stats_cap_skips_stats_rules_without_blocking_lower_priority_rules() {
+        let mut wb = Workbook::new();
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Style::default() };
+        let green_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0x00FF00)), ..Style::default() };
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            // True mean is 15.0: A1 (10.0) is below average, but 10.0 > 0.0 would falsely match if
+            // exhausted stats fell back to RuleStats::default() (avg = 0.0).
+            sh.set_value(CellRef::new(0, 0), Value::Number(10.0));
+            sh.set_value(CellRef::new(1, 0), Value::Number(20.0));
+            let range = vec![RangeRef::new(CellRef::new(0, 0), CellRef::new(1, 0))];
+            sh.cond_formats.push(CondFormat {
+                ranges: range.clone(),
+                rule: CfRule::AboveAverage { below: false, equal: false, std_dev: 0, style: Box::new(red_fill) },
+                priority: 1,
+                stop_if_true: true,
+            });
+            sh.cond_formats.push(CondFormat {
+                ranges: range,
+                rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(green_fill) },
+                priority: 2,
+                stop_if_true: false,
+            });
+        }
+        // Exhausted cache: priority-1 AboveAverage must be skipped (neither matching against avg=0.0
+        // nor triggering stop_if_true), so priority-2 CellIs still applies on both lookups.
+        reset_scanned();
+        let mut cache = CfCache::new();
+        cache.ensure_index(wb.sheet(0).unwrap(), 0);
+        cache.stats_cells_scanned = MAX_TOTAL_STATS_SCAN;
+        let a1 = cache.look(&wb, 0, CellRef::new(0, 0)).and_then(|l| l.style).expect("priority-2 CellIs must apply to A1");
+        assert_eq!(a1.fill.fg, Color::Rgb(0x00FF00));
+        let a2 = cache.look(&wb, 0, CellRef::new(1, 0)).and_then(|l| l.style).expect("priority-2 CellIs must apply to A2");
+        assert_eq!(a2.fill.fg, Color::Rgb(0x00FF00));
+        assert_eq!(scanned_count(), 0);
+
+        // Sanity check: a non-exhausted cache evaluates true mean (15.0): A1 gets green, A2 gets red.
+        let mut fresh = CfCache::new();
+        assert_eq!(fresh.look(&wb, 0, CellRef::new(0, 0)).and_then(|l| l.style).unwrap().fill.fg, Color::Rgb(0x00FF00));
+        assert_eq!(fresh.look(&wb, 0, CellRef::new(1, 0)).and_then(|l| l.style).unwrap().fill.fg, Color::Rgb(0xFF0000));
     }
 
     #[test]
@@ -1599,5 +1578,144 @@ mod tests {
         assert_eq!(cache.look(&wb, 0, CellRef::new(0, 0)).and_then(|l| l.style).unwrap().fill.fg, Color::Rgb(0xFF0000));
         assert_eq!(cache.look(&wb, 0, CellRef::new(1, 0)).and_then(|l| l.style).unwrap().fill.fg, Color::Rgb(0xFF0000));
         assert_eq!(cache.look(&wb, 0, CellRef::new(2, 0)).and_then(|l| l.style).unwrap().fill.fg, Color::Rgb(0x0000FF));
+    }
+
+    #[test]
+    fn fill_only_cf_rules_skip_index_and_stats_during_effective_num_fmt_and_fit_imported_rows() {
+        let mut wb = Workbook::new();
+        let mut wrap_style = Style::default();
+        wrap_style.align.wrap = true;
+        let wrap_id = wb.styles.intern(wrap_style);
+        let red_fill = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)), ..Style::default() };
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            for r in 0..200u32 {
+                let c = CellRef::new(r, 0);
+                sh.set_value(c, Value::text("line one\nline two\nline three"));
+                sh.set_style(c, wrap_id);
+            }
+            for i in 0..500u32 {
+                sh.cond_formats.push(CondFormat {
+                    ranges: vec![RangeRef::cols(0, 0)],
+                    rule: CfRule::Duplicate { style: Box::new(red_fill.clone()) },
+                    priority: i * 2 + 1,
+                    stop_if_true: false,
+                });
+                sh.cond_formats.push(CondFormat {
+                    ranges: vec![RangeRef::cols(0, 0)],
+                    rule: CfRule::Top10 { bottom: false, percent: false, rank: 10, style: Box::new(red_fill.clone()) },
+                    priority: i * 2 + 2,
+                    stop_if_true: false,
+                });
+            }
+        }
+        reset_scanned();
+        let mut cache = CfCache::new();
+        let sh = wb.sheet(0).unwrap();
+        for r in 0..200u32 {
+            assert_eq!(cache.effective_num_fmt(&wb, 0, sh, CellRef::new(r, 0)).as_ref(), "General");
+        }
+        assert!(cache.index.is_none(), "fill-only CF rules must not build SheetCfIndex during effective_num_fmt");
+        assert_eq!(scanned_count(), 0, "fill-only CF rules must perform 0 stats scans during effective_num_fmt");
+
+        let default_h = wb.sheet(0).unwrap().default_row_height;
+        reset_scanned();
+        crate::io::fit_imported_rows(&mut wb);
+        assert_eq!(scanned_count(), 0, "fit_imported_rows with fill-only CF rules must perform 0 stats scans");
+        assert!(wb.sheet(0).unwrap().rows.get(&0).and_then(|i| i.size).is_some_and(|h| h > default_h), "wrapped multi-line row must still auto-fit");
+
+        // When a stats rule DOES set numFmt, fit_imported_rows must share one CfCache across all rows
+        // (scanning the sheet's range once rather than once per row).
+        let mut wb_nf = Workbook::new();
+        let mut wrap_style_nf = Style::default();
+        wrap_style_nf.align.wrap = true;
+        let wrap_id_nf = wb_nf.styles.intern(wrap_style_nf);
+        {
+            let sh = wb_nf.sheet_mut(0).unwrap();
+            for r in 0..100u32 {
+                let c = CellRef::new(r, 0);
+                sh.set_value(c, Value::Number(f64::from(r + 1)));
+                sh.set_style(c, wrap_id_nf);
+            }
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::new(CellRef::new(0, 0), CellRef::new(99, 0))],
+                rule: CfRule::Top10 {
+                    bottom: false,
+                    percent: false,
+                    rank: 10,
+                    style: Box::new(Style { num_fmt: gridcraft_model::NumFmt::new("0.0000000000000000"), ..Style::default() }),
+                },
+                priority: 1,
+                stop_if_true: false,
+            });
+        }
+        reset_scanned();
+        crate::io::fit_imported_rows(&mut wb_nf);
+        assert_eq!(scanned_count(), 100, "fit_imported_rows must share one CfCache per sheet (1 scan across all rows)");
+    }
+
+    #[test]
+    fn look_bounds_overlapping_full_sheet_rules_per_cell() {
+        let full_sheet = RangeRef::cols(0, gridcraft_core::MAX_COLS - 1);
+        let green_fill =
+            Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0x00FF00)), num_fmt: gridcraft_model::NumFmt::new("0.00%"), ..Style::default() };
+        let late_marker = Style {
+            fill: gridcraft_model::Fill::solid(Color::Rgb(0xFF0000)),
+            font: gridcraft_model::Font { bold: true, ..Default::default() },
+            num_fmt: gridcraft_model::NumFmt::new("0.000%"),
+            ..Style::default()
+        };
+        let non_matching_style = Style { fill: gridcraft_model::Fill::solid(Color::Rgb(0x0000FF)), ..Style::default() };
+
+        // Case 1: 500 overlapping full-sheet A:XFD rules sharing one RangeGroup.
+        // Priorities 1..=63 do not match; priority 64 sets green fill + 0.00%;
+        // priorities 65..=500 match unconditionally with bold + red fill.
+        let mut wb = Workbook::new();
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            sh.set_value(CellRef::new(0, 0), Value::Number(0.5));
+            for p in 1..=500u32 {
+                let rule = if p < MAX_CF_RULES_PER_CELL as u32 {
+                    CfRule::CellIs { op: CfOperator::Greater, a: "100".into(), b: None, style: Box::new(non_matching_style.clone()) }
+                } else if p == MAX_CF_RULES_PER_CELL as u32 {
+                    CfRule::NoBlanks { style: Box::new(green_fill.clone()) }
+                } else {
+                    CfRule::NoBlanks { style: Box::new(late_marker.clone()) }
+                };
+                sh.cond_formats.push(CondFormat { ranges: vec![full_sheet], rule, priority: p, stop_if_true: false });
+            }
+        }
+        let mut cache = CfCache::new();
+        reset_rules_evaluated();
+        let st = cache.look(&wb, 0, CellRef::new(0, 0)).and_then(|l| l.style).expect("rule 64 must match");
+        assert_eq!(rules_evaluated_count(), MAX_CF_RULES_PER_CELL);
+        assert_eq!(st.fill.fg, Color::Rgb(0x00FF00));
+        assert!(!st.font.bold, "rules past MAX_CF_RULES_PER_CELL must not be evaluated");
+        assert_eq!(cache.effective_num_fmt(&wb, 0, wb.sheet(0).unwrap(), CellRef::new(0, 0)).as_ref(), "0.00%");
+
+        // Case 2: 500 distinct overlapping shifted full-width ranges (multi-group path in CfCache::look).
+        let mut wb_multi = Workbook::new();
+        let target = CellRef::new(600, 0);
+        {
+            let sh = wb_multi.sheet_mut(0).unwrap();
+            sh.set_value(target, Value::Number(0.5));
+            for p in 1..=500u32 {
+                let r = RangeRef::new(CellRef::new(p - 1, 0), CellRef::new(gridcraft_core::MAX_ROWS - 1, gridcraft_core::MAX_COLS - 1));
+                let rule = if p < MAX_CF_RULES_PER_CELL as u32 {
+                    CfRule::CellIs { op: CfOperator::Greater, a: "100".into(), b: None, style: Box::new(non_matching_style.clone()) }
+                } else if p == MAX_CF_RULES_PER_CELL as u32 {
+                    CfRule::NoBlanks { style: Box::new(green_fill.clone()) }
+                } else {
+                    CfRule::NoBlanks { style: Box::new(late_marker.clone()) }
+                };
+                sh.cond_formats.push(CondFormat { ranges: vec![r], rule, priority: p, stop_if_true: false });
+            }
+        }
+        let mut cache_multi = CfCache::new();
+        reset_rules_evaluated();
+        let st_multi = cache_multi.look(&wb_multi, 0, target).and_then(|l| l.style).expect("rule 64 must match across groups");
+        assert_eq!(rules_evaluated_count(), MAX_CF_RULES_PER_CELL);
+        assert_eq!(st_multi.fill.fg, Color::Rgb(0x00FF00));
+        assert!(!st_multi.font.bold, "rules past MAX_CF_RULES_PER_CELL across groups must not be evaluated");
     }
 }

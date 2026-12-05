@@ -167,19 +167,19 @@ fn complete_sheet_ids(xml: &[u8]) -> Option<HashSet<String>> {
                 let name = e.local_name();
                 let name = name.as_ref();
                 match (depth, name) {
-                    (0, b"workbook") if !root => root = true,
+                    (0, "workbook") if !root => root = true,
                     (0, _) => return None,
-                    (1, b"sheets") if !listed => {
+                    (1, "sheets") if !listed => {
                         listed = true;
                         in_sheets = opens;
                     }
-                    (1, b"sheets") => return None,
-                    (2, b"sheet") if in_sheets => {
+                    (1, "sheets") => return None,
+                    (2, "sheet") if in_sheets => {
                         if !ids.insert(sheet_relationship_id(&reader, &e)?) {
                             return None;
                         }
                     }
-                    (_, b"sheet") => return None,
+                    (_, "sheet") => return None,
                     _ if in_sheets => return None,
                     _ => {}
                 }
@@ -191,7 +191,7 @@ fn complete_sheet_ids(xml: &[u8]) -> Option<HashSet<String>> {
                     in_sheets = false;
                 }
             }
-            Event::Text(text) if (depth == 0 || in_sheets) && !text.iter().all(u8::is_ascii_whitespace) => return None,
+            Event::Text(text) if (depth == 0 || in_sheets) && !text.as_bytes().iter().all(u8::is_ascii_whitespace) => return None,
             Event::DocType(_) => return None,
             Event::Eof => return (depth == 0 && !ids.is_empty()).then_some(ids),
             _ => {}
@@ -206,9 +206,9 @@ fn sheet_relationship_id(reader: &quick_xml::NsReader<&[u8]>, sheet: &quick_xml:
     for a in sheet.attributes() {
         let a = a.ok()?;
         let (ns, key) = reader.resolver().resolve_attribute(a.key);
-        if key.as_ref() == b"id"
+        if key.as_ref() == "id"
             && matches!(ns, ResolveResult::Bound(ns) if matches!(ns.as_ref(),
-                b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" | b"http://purl.oclc.org/ooxml/officeDocument/relationships"))
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships" | "http://purl.oclc.org/ooxml/officeDocument/relationships"))
         {
             if id.is_some() {
                 return None;

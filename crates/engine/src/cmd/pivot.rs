@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Field",
             [],
             None,
-            "{pivot?, field, area: rows|columns|values|filters, func?: sum|count|average|max|min|product|countNumbers|distinctCount|stdDev|stdDevP|var|varP, name?, position?: index, replace?}",
+            "{pivot?, field, area: rows|columns|values|filters, func?: sum|count|average|max|min|product|countNumbers|distinctCount|stdDev|stdDevP|var|varP, name?, position?: storage index | panePosition?: visible index, replace?}",
             has_doc,
             add_field
         ),
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Field",
             [],
             None,
-            "{pivot?, field (or value caption), area?: rows|columns|values|filters, replace?}",
+            "{pivot?, field: source field or value caption | index: zero-based field index (requires area), area?: rows|columns|values|filters, replace?}",
             has_doc,
             remove_field
         ),
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Field",
             [],
             None,
-            "{pivot?, field (\"Σ Values\" moves the value fields between rows and columns; in columns it stays after the last field), from: rows|columns|values|filters, to: rows|columns|values|filters, position?: index, replace?}",
+            "{pivot?, field: source field, value caption, or Σ Values | index: zero-based field index, from: rows|columns|values|filters, to: rows|columns|values|filters, position?: storage index | panePosition?: visible index after removal (Σ Values is last in columns), replace?}",
             has_doc,
             move_field
         ),

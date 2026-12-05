@@ -50,14 +50,23 @@ impl<'a> SheetKept<'a> {
         proxies.anchors.iter().filter_map(|a| remap(a, &ids)).collect()
     }
 
-    /// The table `id` (in the model) with the parts that hang off its table part, when
-    /// its columns `cols` are still those of the file: a column that showed a query field must
-    /// still be there, or the query table would point at nothing and the table is written without
-    /// it.
-    pub fn table_binding(&self, id: u32, cols: &[String]) -> Option<TableBinding<'a>> {
-        let table = self.p?.tables.iter().find(|t| t.id == id)?;
-        let (ids, fields) = match_columns(&table.columns, cols)?;
+    /// The parts behind a table whose opaque dependencies still have all their required columns.
+    pub fn table_binding(&self, model: &Table, cols: &[String]) -> Option<TableBinding<'a>> {
+        let table = self.p?.tables.iter().find(|t| t.id == model.id)?;
+        let (mut ids, fields) = match_columns(&table.columns, cols)?;
+        // Positional IDs follow column order when the field XML is editable. Preserve original
+        // nonpositional IDs and those used by opaque dependencies.
+        if model.query_table.is_some() && table.columns.iter().enumerate().all(|(i, c)| c.id == i as u32 + 1) {
+            for (i, id) in ids.iter_mut().enumerate() {
+                *id = i as u32 + 1;
+            }
+        }
         Some(TableBinding { table, ids, fields })
+    }
+
+    /// A table resize shrank its on-sheet rectangle, not just its modeled column metadata.
+    pub fn narrowed_table(&self, model: &Table) -> bool {
+        self.p.and_then(|p| p.tables.iter().find(|t| t.id == model.id)).is_some_and(|t| (model.range.width() as usize) < t.columns.len())
     }
 
     /// The sheet's kept content.
@@ -201,15 +210,53 @@ impl TableBinding<'_> {
         self.ids.get(i).copied()
     }
 
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    fn query_target(&self) -> Option<&str> {
+        self.table.rels.iter().find(|r| !r.external && is_kind(r, &["queryTable"])).map(|r| r.target.as_str())
+    }
+
+    pub fn has_query(&self) -> bool {
+        self.query_target().is_some()
+    }
+
     /// `queryTableFieldId` of column `i`.
     pub fn query_field_id(&self, i: usize) -> Option<u32> {
         self.fields.get(i).copied().flatten()
     }
 
-    /// Writes the parts behind the table part `table_part` and the relationships to them.
-    pub fn write(&self, table_part: &str, out: &mut Out) {
-        let names = write_parts(out, &self.table.parts);
-        out.part(&rels_part_name(table_part), None, part_rels_xml(&self.table.rels, &names).into_bytes());
+    /// Writes the kept graph, replacing the query XML when the model changed it.
+    pub fn write(&self, table_part: &str, out: &mut Out, query: Option<Cow<'_, str>>, ordinal: u32) {
+        let (query, replacement) = match (query, self.query_target()) {
+            (Some(query), Some(target)) => (None, {
+                let key = normalize(target);
+                self.table
+                    .parts
+                    .iter()
+                    .find(|p| normalize(&p.name) == key && p.data.as_ref() != query.as_bytes())
+                    .map(|original| (key, PreservedPart { data: Arc::from(query.into_owned().into_bytes()), ..original.clone() }))
+            }),
+            (query, _) => (query, None),
+        };
+        let parts = self.table.parts.iter().map(|p| match &replacement {
+            Some((key, part)) if normalize(&p.name) == *key => part,
+            _ => p,
+        });
+        let mut names = write_parts(out, parts);
+        let mut rels = Cow::Borrowed(self.table.rels.as_slice());
+        if let Some(query) = query {
+            let name = out.kept.claim(&format!("xl/queryTables/queryTable{ordinal}.xml"));
+            out.part(&name, Some(crate::write::CT_QUERY_TABLE), query.into_owned().into_bytes());
+            let mut id = "rIdQueryTable".to_string();
+            while rels.iter().any(|r| r.id == id) {
+                id.push('_');
+            }
+            names.insert(normalize(&name), name.clone());
+            rels.to_mut().push(PreservedRel { id, rel_type: format!("{NS_REL}/queryTable"), target: name, external: false });
+        }
+        out.part(&rels_part_name(table_part), None, part_rels_xml(&rels, &names).into_bytes());
     }
 }
 

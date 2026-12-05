@@ -109,7 +109,7 @@ const NS_GC: &str = "https://github.com/storytold/gridcraft/ns/pivot/2026";
 
 pub(crate) fn is_x14_cache_definition(ns: &quick_xml::name::NamespaceResolver, e: &quick_xml::events::BytesStart<'_>) -> bool {
     let (resolved, name) = ns.resolve_element(e.name());
-    name.as_ref() == b"pivotCacheDefinition" && matches!(resolved, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == NS_X14.as_bytes())
+    name.as_ref() == "pivotCacheDefinition" && matches!(resolved, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == NS_X14)
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

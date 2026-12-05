@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::create::source_param;
 use super::fields::{canonical, shift_values, update};
 use super::params::{group_param, layout_name};
@@ -114,28 +116,18 @@ pub(super) fn collapse(s: &mut Session, p: &Json) -> Result<Json> {
     let items: Option<Vec<String>> =
         p.get("items").and_then(Json::as_array).map(|a| a.iter().take(100_000).filter_map(|x| x.as_str().map(str::to_string)).collect());
     update(s, p, |pt, src, wb| {
-        let all = match &items {
-            Some(v) => v.clone(),
-            None => {
-                let f = pt.rows.iter().chain(pt.columns.iter()).find(|f| f.source_col.eq_ignore_ascii_case(&field));
-                let g = f.map(|f| f.date_group).unwrap_or_default();
-                match src.col(&field) {
-                    Some(c) => pv::distinct_labels(wb, src, c, g, 100_000),
-                    None => vec![],
-                }
-            }
-        };
         let f = axis_field(C, pt, &field)?;
-        if on {
-            for it in all {
-                if !f.collapsed_items.iter().any(|x| x.eq_ignore_ascii_case(&it)) {
-                    f.collapsed_items.push(it);
-                }
+        let items = items.or_else(|| on.then(|| src.col(&field).map(|c| pv::distinct_labels(wb, src, c, f.date_group, 100_000)).unwrap_or_default()));
+        match items {
+            Some(all) if on => {
+                let mut keys: HashSet<_> = f.collapsed_items.iter().map(|label| label.to_lowercase()).collect();
+                f.collapsed_items.extend(all.into_iter().filter(|label| keys.insert(label.to_lowercase())));
             }
-        } else if items.is_none() {
-            f.collapsed_items.clear();
-        } else {
-            f.collapsed_items.retain(|x| !all.iter().any(|a| a.eq_ignore_ascii_case(x)));
+            Some(all) => {
+                let keys: HashSet<_> = all.iter().map(|label| label.to_lowercase()).collect();
+                f.collapsed_items.retain(|label| !keys.contains(&label.to_lowercase()));
+            }
+            None => f.collapsed_items.clear(),
         }
         Ok(json!({"collapsed": f.collapsed_items}))
     })
@@ -235,13 +227,12 @@ pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
             let count = cx.wb.sheet(si).map(|sh| sh.pivots.len()).unwrap_or(0);
             for pi in 0..count {
                 let name = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).map(|p| p.name.clone()).unwrap_or_default();
-                match pv::refresh(&mut cx.wb, si, pi, replace) {
+                match cx.refresh_pivot_report(si, pi, replace) {
                     Ok(_) => n += 1,
                     Err(e) => errors.push(json!({"pivot": name, "error": e})),
                 }
             }
         }
-        cx.structural = n > 0;
         Ok(json!({"refreshed": n, "errors": errors}))
     })
 }
@@ -252,15 +243,14 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad(C, "missing `source`"));
     }
     let source = source_param(s, p)?;
-    let (si, _) = find_pivot(s, p)?;
-    // What the new text stands for, found as reading a file finds it (a qualified workbook name
-    // or table too): the PivotTable is then bound to that, never to what it stood for before
-    // (undo brings the old binding back).
-    let wb = &s.doc()?.wb;
-    let binding = wb.bind_pivot_source(&source, si);
-    let probe = gridcraft_model::PivotTable { source: source.clone(), binding: binding.clone(), ..Default::default() };
-    let src = pv::read_pivot_source(wb, &probe, si).map_err(other)?;
-    update(s, p, move |pt, _, _| {
+    let (si, pi) = find_pivot(s, p)?;
+    let replace = bool_param(p, "replace").unwrap_or(false);
+    edit(s, |cx| {
+        // Bind and read only the replacement: the old source may be missing or invalid.
+        let binding = cx.wb.bind_pivot_source(&source, si);
+        let probe = gridcraft_model::PivotTable { source: source.clone(), binding: binding.clone(), ..Default::default() };
+        let src = pv::read_pivot_source(&cx.wb, &probe, si).map_err(other)?;
+        let pt = cx.sheet_mut(si)?.pivots.get_mut(pi).ok_or_else(|| other("There's no such PivotTable."))?;
         pt.binding = binding;
         pt.source = source.clone();
         let mut dropped: Vec<String> = vec![];
@@ -285,9 +275,12 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
                 }
             }
         }
-        pt.values.retain(|f| keep(&f.source_col, &mut dropped));
+        let calculated = &pt.calculated_fields;
+        pt.values.retain(|f| calculated.iter().any(|c| c.name.eq_ignore_ascii_case(f.source_col.trim())) || keep(&f.source_col, &mut dropped));
         pt.filters.retain(|f| keep(&f.source_col, &mut dropped));
-        Ok(json!({"source": source, "dropped": dropped}))
+        drop(src);
+        let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
+        Ok(json!({"source": source, "dropped": dropped, "range": area.a1()}))
     })
 }
 
@@ -308,6 +301,7 @@ pub(super) fn delete(s: &mut Session, p: &Json) -> Result<Json> {
             crate::cmd::slicer::drop_pivot(&mut cx.wb, &sheet, &name);
         }
         pv::clear_output(&mut cx.wb, si, pi);
+        cx.pivot_write_allowed = true;
         let sh = cx.sheet_mut(si)?;
         if pi < sh.pivots.len() {
             sh.pivots.remove(pi);

@@ -4,6 +4,14 @@ use super::special::{ev_shape, linked_parts, resized_sum_range, resizes_sum_rang
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, OneCellReading, Pipe, Value, compare, err};
 use std::sync::Arc;
 
+/// A LET/LAMBDA variable can shadow a newer function, but not its qualified file spelling.
+pub(super) fn bound_future_lambda<'a>(env: &'a [(String, Ev)], name: &str) -> Option<&'a Arc<Lambda>> {
+    match env.iter().rev().find(|(key, _)| gridcraft_formula::same_name(key, name)) {
+        Some((_, Ev::L(l))) if gridcraft_formula::file_prefix(name).is_some() => Some(l),
+        _ => None,
+    }
+}
+
 impl<'h> Evaluator<'h> {
     /// `IF` with an array condition: element-wise.
     pub(super) fn if_elementwise(&mut self, arr: &Array, args: &[Expr]) -> Ev {
@@ -36,8 +44,7 @@ impl<'h> Evaluator<'h> {
         // its name: Excel gives 5 for `LET(vstack,LAMBDA(x,5),vstack(1))` (Batch 5,
         // `x30-lambda-collisions` A6). Older functions keep the built-in (unmeasured).
         if qualified.is_none()
-            && let Some((_, Ev::L(l))) = self.env.iter().rev().find(|(k, _)| gridcraft_formula::same_name(k, name))
-            && gridcraft_formula::file_prefix(name).is_some()
+            && let Some(l) = bound_future_lambda(&self.env, name)
         {
             let l = Arc::clone(l);
             return self.apply_lambda(&l, args);
@@ -378,19 +385,21 @@ impl Evaluator<'_> {
         self.builtin_with_pre(name, args, Vec::new())
     }
 
+    /// Resolves a call with no built-in implementation. `_xludf.` only names workbook names.
+    pub(super) fn non_builtin_callee(&mut self, name: &str) -> Ev {
+        match gridcraft_formula::user_defined_name(name) {
+            Some(defined) => self.defined_name(defined),
+            // Future built-ins without an implementation cannot call defined names.
+            None if gridcraft_formula::file_prefix(name).is_some() => self.local_name(name).unwrap_or_else(|| err(CellError::Name)),
+            None => self.name(name),
+        }
+    }
+
     pub(super) fn builtin_with_pre(&mut self, name: &str, args: &[Expr], mut pre: Vec<(usize, Ev)>) -> Ev {
         let Some(spec) = gridcraft_functions::lookup(name) else {
-            // A defined name holding a LAMBDA, or a LET-bound lambda. `_xludf.` names a workbook
-            // name, never a variable or a built-in.
-            let callee = match gridcraft_formula::user_defined_name(name) {
-                Some(defined) => Some(self.defined_name(defined)),
-                // Future built-ins without an implementation cannot call defined names.
-                None if gridcraft_formula::file_prefix(name).is_some() => self.local_name(name),
-                None => Some(self.name(name)),
-            };
-            return match callee {
-                Some(Ev::L(l)) => self.apply_lambda(&l, args),
-                Some(Ev::V(Value::Error(x))) => err(x),
+            return match self.non_builtin_callee(name) {
+                Ev::L(l) => self.apply_lambda(&l, args),
+                Ev::V(Value::Error(x)) => err(x),
                 _ => err(CellError::Name),
             };
         };
@@ -430,12 +439,9 @@ impl Evaluator<'_> {
             {
                 criteria = Some(*area);
             }
-            // Range parameters of the *IF(S) family take only references, and not references into
-            // a linked workbook: Excel answers `#VALUE!` (or the cell's error) while the source
-            // workbook is closed. A written error (`#REF!` left by a deleted range, here or in a
-            // linked workbook: `[1]Data!#REF!`) is that error, and so is an error computed where
-            // the reference should be (`COUNTIF(INDIRECT("bad"),…)` is `#REF!`, not a count over
-            // a one-cell range holding the error).
+            // The *IF(S) range parameters reject links to closed workbooks. Propagate argument
+            // errors, including deleted or off-grid references and computed errors such as
+            // COUNTIF(INDIRECT("bad"), …), rather than counting them as range contents.
             let linked = matches!(&ev, Ev::R(areas) if areas.iter().any(|x| linked_parts(x.sheet).is_some()));
             if takes_reference(spec.name, i)
                 && (linked || matches!(ev, Ev::V(Value::Error(_))) || matches!(a, Expr::Error(_) | Expr::LinkedRefError(_)))
@@ -552,13 +558,12 @@ impl Evaluator<'_> {
     /// Adds one area to `acc`; `Err` is the result the function ends with.
     fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut Acc) -> Result<(), Ev> {
         if !a.range.is_single() && linked_parts(a.sheet).is_none() {
-            // Adding the block's remembered sum to anything but +0.0 would add in another order.
-            // COUNT never reads the sum, so it may reuse every block.
-            if (kind == Agg::Count || acc.sum.to_bits() == 0)
-                && let Some((sum, count)) = self.host.range_sum(a.sheet, a.range)
+            // Only COUNT reuses a remembered block count. SUM walks to retain its last
+            // addend for snapping; AVERAGE walks to keep the unsnapped addition order.
+            if kind == Agg::Count
+                && let Some((_, count)) = self.host.range_sum(a.sheet, a.range)
             {
-                acc.sum = sum;
-                acc.count = acc.count.saturating_add(count);
+                acc.add_range_sum(0.0, count);
                 return Ok(());
             }
             // Folded without building an array, but still walked: the part inside the used
@@ -583,20 +588,21 @@ impl Evaluator<'_> {
         self.aggregate_value(kind, value, true, acc)
     }
 
-    /// Adds one argument's value by calling `SUM` and `COUNT` on it, so coercion and error rules
-    /// stay in one place (`AVERAGE` of an argument is its `SUM` over its `COUNT`).
+    /// Adds one argument's value with `SUM`'s numbers and a call to `COUNT`, so coercion and error
+    /// rules stay in one place (`AVERAGE` of an argument is its `SUM` over its `COUNT`). The numbers
+    /// are added one by one so `SUM` can snap only its last addition.
     fn aggregate_value(&mut self, kind: Agg, value: Value, from_ref: bool, acc: &mut Acc) -> Result<(), Ev> {
         if !from_ref && !self.spend_on(&value) {
             return Err(err(CellError::Calc));
         }
-        let (Some(sum), Some(count)) = (gridcraft_functions::lookup("SUM"), gridcraft_functions::lookup("COUNT")) else {
+        let Some(count) = gridcraft_functions::lookup("COUNT") else {
             return Err(err(CellError::Name));
         };
         let args = [Arg { value, from_ref, blank_value: false, full_shape: None }];
         if kind != Agg::Count {
-            match gridcraft_functions::call(sum, &args, &mut FnCtx { ev: self, criteria: None, lambda: None }) {
-                Value::Number(n) => acc.sum += n,
-                other => return Err(Ev::V(other)),
+            match gridcraft_functions::numbers(&args) {
+                Ok(ns) => ns.into_iter().for_each(|n| acc.add(n)),
+                Err(e) => return Err(err(e)),
             }
         }
         if kind != Agg::Sum {

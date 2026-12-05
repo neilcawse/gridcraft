@@ -507,7 +507,7 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
     let t = Tokens::get(ui.ctx());
     let on_sheet = id == egui::Id::unique("gridcraft.cell_editor");
     let formula_editing = ed.text.starts_with('=');
-    let (cell_text_color, cell_underline, cell_strike) = if on_sheet && !formula_editing {
+    let (cell_text_color, cell_underline, cell_strike, cell_slant) = if on_sheet && !formula_editing {
         app.session
             .active()
             .and_then(|d| {
@@ -516,11 +516,12 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
                 let col = st.font.color.resolve(&d.wb.theme).map(theme::color32).unwrap_or(t.cell_text);
                 let ul = if st.font.underline != gridcraft_engine::model::Underline::None { egui::Stroke::new(1.0, col) } else { egui::Stroke::NONE };
                 let strike = if st.font.strike { egui::Stroke::new(1.0, col) } else { egui::Stroke::NONE };
-                Some((col, ul, strike))
+                let slant = st.font.italic && theme::slants_italic(ui.ctx(), &st.font.name, st.font.bold);
+                Some((col, ul, strike, slant))
             })
-            .unwrap_or((t.cell_text, egui::Stroke::NONE, egui::Stroke::NONE))
+            .unwrap_or((t.cell_text, egui::Stroke::NONE, egui::Stroke::NONE, false))
     } else {
-        (if on_sheet { t.cell_text } else { t.text }, egui::Stroke::NONE, egui::Stroke::NONE)
+        (if on_sheet { t.cell_text } else { t.text }, egui::Stroke::NONE, egui::Stroke::NONE, false)
     };
     let font2 = font.clone();
     let reading_order = cell_reading_order(app, ed.sheet, ed.cell);
@@ -534,6 +535,7 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
         let mut base_fmt = egui::TextFormat::simple(font2.clone(), cell_text_color);
         base_fmt.underline = cell_underline;
         base_fmt.strikethrough = cell_strike;
+        base_fmt.italics = cell_slant;
         let mut pos = 0usize;
         let mut spans: Vec<(usize, usize, usize)> = refs.iter().filter(|r| r.1 <= s.len()).map(|r| (r.0, r.1, r.4)).collect();
         spans.sort();
@@ -850,6 +852,13 @@ fn editor_arrow_keys(
 fn editor_other_shortcuts(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, ed: &mut crate::editor::EditState) {
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F4)) {
         cycle_anchor(ed);
+    }
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F3)) {
+        app.editor = Some(ed.clone());
+        app.open_dialog("insertFunction", json!({}));
+        if let Some(back) = app.editor.take() {
+            *ed = back;
+        }
     }
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F3)) {
         app.open_dialog("pasteName", json!({"shortcut": true}));

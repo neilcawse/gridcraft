@@ -12,8 +12,8 @@ use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 
-const CONFIG: &[u8] = b"urn:oasis:names:tc:opendocument:xmlns:config:1.0";
-const OFFICE: &[u8] = b"urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+const CONFIG: &str = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
+const OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 /// Sheets whose views are read; more is not a real document.
 const MAX_TABLES: usize = 4096;
 
@@ -52,7 +52,7 @@ impl Items {
 fn config_name(reader: &NsReader<&[u8]>, e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         let (ns, local) = reader.resolver().resolve_attribute(a.key);
-        (matches!(ns, ResolveResult::Bound(n) if n.as_ref() == CONFIG) && local.as_ref() == b"name")
+        (matches!(ns, ResolveResult::Bound(n) if n.as_ref() == CONFIG) && local.as_ref() == "name")
             .then(|| a.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.into_owned()))
             .flatten()
     })
@@ -79,10 +79,10 @@ pub(crate) fn frozen_panes(bytes: &[u8]) -> HashMap<String, Frozen> {
                 let config = matches!(ns, ResolveResult::Bound(n) if n.as_ref() == CONFIG);
                 let office = matches!(ns, ResolveResult::Bound(n) if n.as_ref() == OFFICE);
                 // A flat document's body follows its settings.
-                if office && local.as_ref() == b"body" {
+                if office && local.as_ref() == "body" {
                     break;
                 }
-                let local = if config { local.as_ref().to_vec() } else { vec![] };
+                let local = if config { local.as_ref().as_bytes().to_vec() } else { vec![] };
                 let name = if config { config_name(&reader, &e) } else { None };
                 let in_views = stack.iter().any(|(l, n)| l == b"config-item-set" && n.as_deref() == Some("ooo:view-settings"))
                     && stack.last().is_some_and(|(l, n)| l == b"config-item-map-indexed" && n.as_deref() == Some("Views"));
@@ -99,11 +99,7 @@ pub(crate) fn frozen_panes(bytes: &[u8]) -> HashMap<String, Frozen> {
                 }
                 stack.push((local, name));
             }
-            Event::Text(t) if item.is_some() && text.len() < 64 => {
-                if let Ok(s) = t.xml_content(XmlVersion::Explicit1_0) {
-                    text.push_str(&s);
-                }
-            }
+            Event::Text(t) if item.is_some() && text.len() < 64 => text.push_str(&t.xml_content(XmlVersion::Explicit1_0)),
             Event::End(_) => {
                 let Some((local, _)) = stack.pop() else { break };
                 if local == b"config-item"

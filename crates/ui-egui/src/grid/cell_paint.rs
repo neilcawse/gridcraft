@@ -120,7 +120,7 @@ pub(super) fn merged_edges(wb: &Workbook, si: usize, sh: &Sheet, geo: &Geo, area
     }
     let (rs, re) = (m.start.row.max(rows.0), m.end.row.min(rows.1));
     for row in rs..=re {
-        if sh.row_height(row) == 0.0 {
+        if geo.row_height(sh, row) == 0.0 {
             continue;
         }
         let (y0, y1) = (geo.y(sh, row), geo.y_end(sh, row));
@@ -133,7 +133,7 @@ pub(super) fn merged_edges(wb: &Workbook, si: usize, sh: &Sheet, geo: &Geo, area
 }
 
 /// One cell's text as a layout job, wrapped at `wrap` (`f32::INFINITY`: one line). `slant` draws it
-/// oblique, for an italic cell whose font has no italic face (see [`crate::fonts::is_slanted`]).
+/// oblique, for an italic cell whose font has no italic face (see [`theme::slants_italic`]).
 pub(super) fn cell_job(text: String, font: FontId, color: Color32, wrap: f32, slant: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::simple(text, font, color, wrap);
     for section in &mut job.sections {
@@ -145,8 +145,8 @@ pub(super) fn cell_job(text: String, font: FontId, color: Color32, wrap: f32, sl
 /// A rich text cell's runs as one layout job, wrapped at `wrap` (`f32::INFINITY`: one line, its
 /// line breaks dropped as for plain text). Each run shows the cell's font `base` with what the run
 /// states; a run that states no colour takes `color`, the cell's text colour. A run's underline
-/// and strikethrough are drawn with it.
-pub(super) fn rich_job(rich: &RichText, base: &Font, wb: &Workbook, color: Color32, z: f32, wrap: f32) -> egui::text::LayoutJob {
+/// and strikethrough are drawn with it, and an italic run is slanted when its font has no italic face.
+pub(super) fn rich_job(p: &Painter, rich: &RichText, base: &Font, wb: &Workbook, color: Color32, z: f32, wrap: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob { wrap: egui::text::TextWrapping { max_width: wrap, ..Default::default() }, ..Default::default() };
     for r in &rich.runs {
         if r.text.is_empty() {
@@ -163,7 +163,7 @@ pub(super) fn rich_job(rich: &RichText, base: &Font, wb: &Workbook, color: Color
         let format = egui::TextFormat {
             font_id: FontId::new(size, theme::cell_family(&f.name, f.bold, f.italic)),
             color: ink,
-            italics: f.italic && crate::fonts::is_slanted(&f.name, f.bold),
+            italics: f.italic && theme::slants_italic(p.ctx(), &f.name, f.bold),
             underline: if f.underline == Underline::None { Stroke::NONE } else { line },
             strikethrough: if f.strike { line } else { Stroke::NONE },
             ..Default::default()

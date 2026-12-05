@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use gridcraft_core::parse::parse_number_text;
-use gridcraft_core::{CellError, Value, compare_numbers, compare_text, text_eq};
+use gridcraft_core::{CellError, Value, compare_numbers, compare_text};
 
 /// Longest text criterion COUNTIF and its relatives accept, in UTF-16 code units as Excel
 /// counts them (😀 is two units); a longer one is `#VALUE!`.
@@ -24,10 +24,11 @@ enum Operand {
     Number(f64),
     Bool(bool),
     Error(CellError),
-    /// Plain text without wildcards.
+    /// Text (lower-cased chars kept for wildcard matching).
     Text(String),
     /// Wildcard pattern (`*`, `?`, `~` escapes), pre-compiled for `=` and `<>`.
     Wildcard(CompiledWildcard),
+    /// A criterion cut to its first 255 UTF-16 units in the middle of a surrogate pair: the
     /// complete characters before the cut, followed (in Excel) by a lone high surrogate.
     ///
     /// No cell text holds a lone surrogate, so `=` matches nothing and `<>` everything, as
@@ -151,11 +152,15 @@ impl Criterion {
         }
     }
 
-    /// Matches `v` against a literal text operand without wildcards.
     fn matches_text(&self, v: &Value, pat: &str) -> bool {
         match self.op {
             Op::Eq | Op::Ne => {
-                let m = matches!(v, Value::Text(t) if text_eq(t, pat));
+                // Blank cells hold no text: `"*"` skips them and `"<>*"` counts them.
+                let cell_text = match v {
+                    Value::Text(t) => Some(t.to_string()),
+                    _ => None,
+                };
+                let m = cell_text.is_some_and(|t| wildcard_match(pat, &t));
                 if self.op == Op::Eq { m } else { !m }
             }
             _ => match v {
@@ -558,7 +563,7 @@ pub(crate) fn lookup_equal(needle: &Value, hay: &Value, wild: bool) -> bool {
             if wild {
                 wildcard_match(p, t)
             } else {
-                text_eq(p, t)
+                compare_text(p, t) == Ordering::Equal
             }
         }
         (Value::Number(a), Value::Number(b)) => a == b,

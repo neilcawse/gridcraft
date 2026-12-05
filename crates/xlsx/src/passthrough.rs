@@ -59,6 +59,10 @@
 //! format), which are written from the model: what they refer to is kept
 //! ([`PreservedSheet::indexes`]) and the indexes given anew on save.
 //!
+//! Table-linked query parts are held by the table model because the table part is rewritten.
+//!
+//! Table-linked query parts are held by the table model because the table part is rewritten.
+//!
 //! On write, kept parts get fresh part names where needed and new relationship ids; the `r:id`s in
 //! kept XML are rewritten to match. Kept content is conservative:
 //! - Anything whose relationship graph reaches a part GridCraft reads and rewrites (worksheets,

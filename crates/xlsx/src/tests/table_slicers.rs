@@ -32,7 +32,7 @@ fn save(wb: &Workbook) -> Result<(Vec<u8>, Vec<String>), Box<dyn std::error::Err
 }
 
 fn column(name: &str) -> TableColumn {
-    TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None }
+    TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, query_field_id: None, xml: None }
 }
 
 /// "Data" holds table "Sales" (A1:C5: Amount, Region, Channel) with Region filtered to East and
@@ -67,6 +67,7 @@ fn workbook() -> Workbook {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     let selected = vec!["East".to_string(), "West".to_string()];
     data.autofilter =

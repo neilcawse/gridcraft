@@ -23,6 +23,29 @@ fn arabic_face_available() -> bool {
 }
 
 #[test]
+fn editing_page_boundaries_follow_paper_and_orientation_without_changing_print_range() {
+    let mut wb = Workbook::new();
+    wb.sheet_mut(0).unwrap().print.paper = "A4".into();
+    let overlay = |wb: &Workbook| {
+        let layout = layout_sheet(wb, 0, &PrintOptions::default(), None).unwrap();
+        let original = (layout.area, layout.row_bands.clone(), layout.col_bands.clone(), layout.pages.clone());
+        let (rows, cols) = page_break_bands(wb.sheet(0).unwrap(), &layout);
+        assert_eq!((layout.area, layout.row_bands.clone(), layout.col_bands.clone(), layout.pages.clone()), original);
+        assert_eq!(layout.row_bands.len(), 1);
+        assert_eq!(layout.col_bands.len(), 1);
+        (rows[0].1, cols[0].1)
+    };
+    let portrait = overlay(&wb);
+    assert!(portrait.0 > 0 && portrait.1 > 0, "an empty one-page sheet still shows its capacity");
+    wb.sheet_mut(0).unwrap().print.orientation = Orientation::Landscape;
+    let landscape = overlay(&wb);
+    assert!(landscape.1 > portrait.1 && landscape.0 < portrait.0);
+    wb.sheet_mut(0).unwrap().print.paper = "A3".into();
+    let larger = overlay(&wb);
+    assert!(larger.0 > landscape.0 && larger.1 > landscape.1);
+}
+
+#[test]
 fn right_to_left_sheets_mirror_link_rectangles_and_targets() {
     fn numbers_after(pdf: &[u8], key: &str, n: usize) -> Vec<f32> {
         let text = String::from_utf8_lossy(pdf);
@@ -63,6 +86,43 @@ fn chart_data_table_prints_formatted_values_and_follows_recalculation() {
     let (updated, _) = pdf_of(&mut s, json!({"fitToPage": true}));
     assert!(!contains(&updated, "(1,234.00) Tj"));
     assert!(count(&updated, "(1,111.00) Tj") >= 2, "cell and chart data table both print the new value");
+}
+
+#[test]
+fn print_range_covers_text_overflowing_the_last_column() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "AAAAAAAAAAAAAAAAAAAA"})).unwrap();
+    let pv = s.execute("file.printPreview", json!({})).unwrap();
+    assert_eq!(pv["pageList"][0]["range"], "A1:C1");
+    // Text from an earlier column that runs past the last used one counts too.
+    s.execute("cell.set", json!({"cell": "B2", "input": "x"})).unwrap();
+    let pv = s.execute("file.printPreview", json!({})).unwrap();
+    assert_eq!(pv["pageList"][0]["range"], "A1:C2");
+    // A print area set by the user is kept as it is.
+    s.execute("pageLayout.pageSetup", json!({"printArea": "A1:B2"})).unwrap();
+    let pv = s.execute("file.printPreview", json!({})).unwrap();
+    assert_eq!(pv["pageList"][0]["range"], "A1:B2");
+}
+
+#[test]
+fn print_range_ignores_overflowing_text_in_hidden_rows_and_columns() {
+    let long = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut rows = s();
+    rows.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+    rows.execute("cell.set", json!({"cell": "A2", "input": long})).unwrap();
+    rows.execute("home.hideRows", json!({"rows": "2:2"})).unwrap();
+    let pv = rows.execute("file.printPreview", json!({})).unwrap();
+    assert_eq!(pv["pageList"][0]["range"], "A1");
+    rows.execute("home.unhideRows", json!({"rows": "2:2"})).unwrap();
+    let pv = rows.execute("file.printPreview", json!({})).unwrap();
+    assert_ne!(pv["pageList"][0]["columns"], "A:A", "visible long text still widens the range");
+
+    let mut cols = s();
+    cols.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+    cols.execute("cell.set", json!({"cell": "C1", "input": long})).unwrap();
+    cols.execute("home.hideColumns", json!({"cols": "C:C"})).unwrap();
+    let pv = cols.execute("file.printPreview", json!({})).unwrap();
+    assert_eq!(pv["pageList"][0]["range"], "A1");
 }
 
 #[test]
@@ -390,7 +450,7 @@ fn page_count_300_rows_letter_portrait() {
     let mut s = s();
     let rows: Vec<Vec<Json>> = (1..=300).map(|i| vec![json!(i)]).collect();
     s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
-    // Calibri 11pt 600-dpi row height is 14.52pt (121 dots): 683.04pt / 14.52pt = 47 rows per page → 7 pages.
+    // Modeled Calibri 11pt 600-dpi row height is 14.52pt (121 dots): 683.04pt / 14.52pt = 47 rows per page → 7 pages.
     let (pdf, pages) = pdf_of(&mut s, json!({}));
     assert_eq!(pages, 7);
     assert!(pdf.starts_with(b"%PDF-1.7"));
@@ -916,6 +976,9 @@ fn page_setup_edits_settings() {
 fn japanese_paper_sizes_are_jis() {
     for (name, w, h) in [
         ("A4", 595.28, 841.89), // unchanged
+        ("A2", 1190.55, 1683.78),
+        ("a1", 1683.78, 2383.94),
+        ("A0", 2383.94, 3370.39),
         ("B4", 728.50, 1031.81),
         ("B5", 515.91, 728.50),
         ("B6", 362.83, 515.91),
@@ -1372,6 +1435,97 @@ fn equations_print_with_the_symbol_font() {
     assert!(contains(&pdf, "(?) Tj"));
 }
 
+/// Printing the workbook leaves out sheets marked not to print, unless every sheet is.
+#[test]
+fn workbook_printing_skips_excluded_sheets() {
+    use gridcraft_core::Value;
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.sheets.clear();
+    for name in ["One", "Two"] {
+        let mut sh = gridcraft_model::Sheet::new(name);
+        sh.set_value(CellRef::new(0, 0), Value::Text(name.into()));
+        wb.sheets.push(std::sync::Arc::new(sh));
+    }
+    let all = super::layout::PrintOptions { all_sheets: true, ..Default::default() };
+    let printed = |wb: &gridcraft_model::Workbook| super::layout::layouts(wb, &all).iter().map(|l| l.sheet).collect::<Vec<_>>();
+    assert_eq!(printed(&wb), vec![0, 1]);
+    std::sync::Arc::make_mut(&mut wb.sheets[0]).print.excluded = true;
+    assert_eq!(printed(&wb), vec![1]);
+    // Printing the active sheet alone still prints it.
+    let active = super::layout::PrintOptions::default();
+    assert_eq!(super::layout::layouts(&wb, &active).iter().map(|l| l.sheet).collect::<Vec<_>>(), vec![0]);
+    std::sync::Arc::make_mut(&mut wb.sheets[1]).print.excluded = true;
+    assert_eq!(printed(&wb), vec![0, 1]);
+}
+
+/// Page Setup's `excluded` marks the sheet; whole-workbook PDF export then skips it.
+#[test]
+fn page_setup_excluded_leaves_the_sheet_out_of_workbook_export() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Two"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "two"})).unwrap();
+    let (_, both) = pdf_of(&mut s, json!({"sheets": "all"}));
+    assert_eq!(both, 2);
+    assert!(s.execute("pageLayout.pageSetup", json!({})).unwrap().get("excluded").is_none());
+    let r = s.execute("pageLayout.pageSetup", json!({"sheet": "Two", "excluded": true})).unwrap();
+    assert_eq!(r["excluded"], true);
+    let (pdf, one) = pdf_of(&mut s, json!({"sheets": "all"}));
+    assert_eq!(one, 1);
+    assert!(contains(&pdf, "(one) Tj") && !contains(&pdf, "(two) Tj"));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pdf_of(&mut s, json!({"sheets": "all"})).1, 2);
+}
+
+/// Workbook printing never falls back to an excluded sheet when every other sheet is empty, and a
+/// range given for an excluded active sheet still prints.
+#[test]
+fn excluded_active_sheet_is_not_the_empty_fallback_but_prints_an_explicit_range() {
+    use gridcraft_core::Value;
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.sheets.clear();
+    let mut one = gridcraft_model::Sheet::new("One");
+    one.set_value(CellRef::new(0, 0), Value::Text("One".into()));
+    one.print.excluded = true;
+    wb.sheets.push(std::sync::Arc::new(one));
+    wb.sheets.push(std::sync::Arc::new(gridcraft_model::Sheet::new("Two")));
+    assert_eq!(wb.active_sheet(), 0);
+    let sheets_of = |opts: &super::layout::PrintOptions| super::layout::layouts(&wb, opts).iter().map(|l| l.sheet).collect::<Vec<_>>();
+    // One is excluded, Two is blank: Two's blank page, not One.
+    let all = super::layout::PrintOptions { all_sheets: true, ..Default::default() };
+    assert_eq!(sheets_of(&all), vec![1]);
+    // An explicit range for the (excluded) active sheet prints it.
+    let ranged = super::layout::PrintOptions {
+        all_sheets: true,
+        ranges: gridcraft_core::RangeRef::parse("A1:B2").into_iter().collect(),
+        ..Default::default()
+    };
+    let lays = super::layout::layouts(&wb, &ranged);
+    assert_eq!(lays.iter().map(|l| (l.sheet, l.area)).collect::<Vec<_>>(), vec![(0, gridcraft_core::RangeRef::parse("A1:B2").unwrap())]);
+}
+
+/// When every visible sheet is excluded they all print, with or without a range for the active one.
+#[test]
+fn every_sheet_excluded_prints_them_all_also_with_a_range() {
+    use gridcraft_core::Value;
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.sheets.clear();
+    for name in ["One", "Two"] {
+        let mut sh = gridcraft_model::Sheet::new(name);
+        sh.set_value(CellRef::new(0, 0), Value::Text(name.into()));
+        sh.print.excluded = true;
+        wb.sheets.push(std::sync::Arc::new(sh));
+    }
+    let sheets_of = |opts: &super::layout::PrintOptions| super::layout::layouts(&wb, opts).iter().map(|l| l.sheet).collect::<Vec<_>>();
+    assert_eq!(sheets_of(&super::layout::PrintOptions { all_sheets: true, ..Default::default() }), vec![0, 1]);
+    let ranged = super::layout::PrintOptions {
+        all_sheets: true,
+        ranges: gridcraft_core::RangeRef::parse("A1:B2").into_iter().collect(),
+        ..Default::default()
+    };
+    assert_eq!(sheets_of(&ranged), vec![0, 1]);
+}
+
 #[test]
 fn chart_budget_counts_path_points_and_drops_charts_that_do_not_fit() {
     use gridcraft_chart::Prim;
@@ -1398,6 +1552,111 @@ fn chart_budget_counts_path_points_and_drops_charts_that_do_not_fit() {
     assert!(pics.charts.is_empty() && pics.rejected_charts.contains(&(0, 1)));
 }
 
+/// Saving as .xlsx, which can't hold the `excluded` mark, says so in the result; the format that
+/// keeps it, a plain copy, and a workbook without the mark save quietly.
+#[test]
+fn saving_reports_an_excluded_mark_the_format_drops() {
+    let dir = std::env::temp_dir().join(format!("gridcraft-save-losses-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let excluded = |path: &str| {
+        let mut s = Session::new();
+        s.execute("file.open", json!({"path": path})).unwrap();
+        s.doc().unwrap().wb.sheets.iter().any(|sh| sh.print.excluded)
+    };
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "one"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Two"})).unwrap();
+    for r in [s.execute("file.saveAs", json!({"path": at("plain.xlsx")})), s.execute("file.save", json!({})), s.execute("file.saveBytes", json!({}))]
+    {
+        assert!(r.unwrap().get("warnings").is_none(), "nothing is lost");
+    }
+    s.execute("pageLayout.pageSetup", json!({"sheet": "Two", "excluded": true})).unwrap();
+    let saved = s.execute("file.save", json!({})).unwrap();
+    assert!(saved["warnings"][0].as_str().is_some_and(|w| w.contains("Two")), "{saved}");
+    assert!(!excluded(&at("plain.xlsx")), "the mark is gone once the file is reopened");
+    for r in [
+        s.execute("file.saveAs", json!({"path": at("marked.xlsm")})),
+        s.execute("file.saveBytes", json!({"format": "xlsx"})),
+        s.execute_headless("file.save", json!({"path": at("headless.xlsx")})),
+    ] {
+        assert!(r.unwrap()["warnings"][0].as_str().is_some_and(|w| w.contains("Two")));
+    }
+    assert!(s.take_ui_requests().is_empty(), "a programmatic save never asks");
+    assert!(s.execute("file.saveAs", json!({"path": at("copy.csv")})).unwrap().get("warnings").is_none());
+    assert!(s.execute("file.saveAs", json!({"path": at("kept.json")})).unwrap().get("warnings").is_none());
+    assert!(excluded(&at("kept.json")), "GridCraft's own format keeps it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn preview_ranges(s: &mut Session, p: Json) -> Vec<String> {
+    let r = s.execute("file.printPreview", p).unwrap();
+    r["pageList"].as_array().unwrap().iter().map(|pg| pg["range"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_range_prints_instead_of_the_print_area_and_each_area_gets_its_own_pages() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
+    s.execute("cell.set", json!({"cell": "H20", "input": "y"})).unwrap();
+    s.execute("pageLayout.pageSetup", json!({"printArea": "F10:H20"})).unwrap();
+    assert_eq!(preview_ranges(&mut s, json!({})), ["F10:H20"]);
+    assert_eq!(preview_ranges(&mut s, json!({"range": "A1:B2"})), ["A1:B2"]);
+    // Several areas, like a multi-area selection: one run of pages each, in the order given.
+    assert_eq!(preview_ranges(&mut s, json!({"range": "D4:E5,A1:B2"})), ["D4:E5", "A1:B2"]);
+    assert_eq!(preview_ranges(&mut s, json!({"range": "Sheet1!A1:B2, D4:E5"})), ["A1:B2", "D4:E5"]);
+    let (_, pages) = pdf_of(&mut s, json!({"range": "A1:B2,D4:E5"}));
+    assert_eq!(pages, 2);
+    for bad in ["A1:B2,", "A1:B2,nope", ","] {
+        assert!(s.execute("file.printPreview", json!({"range": bad})).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_sheet_qualifier_on_a_later_area_does_not_swallow_the_earlier_ones() {
+    let mut s = s();
+    assert_eq!(preview_ranges(&mut s, json!({"range": "A1:B2,Sheet1!D4:E5"})), ["A1:B2", "D4:E5"]);
+    assert_eq!(preview_ranges(&mut s, json!({"range": "Sheet1!A1:B2,Sheet1!D4:E5"})), ["A1:B2", "D4:E5"]);
+    // A comma inside a quoted sheet name is not an area separator.
+    assert_eq!(preview_ranges(&mut s, json!({"range": "A1:B2,'a,b'!D4:E5"})), ["A1:B2", "D4:E5"]);
+}
+
+/// XLSX id 34 is ISO B5 (176 × 250 mm), not the Letter fallback of the old name.
+#[test]
+fn imported_xlsx_b5_envelope_uses_iso_b5_print_dimensions() {
+    use std::io::{Cursor, Read, Write};
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.sheet_mut(0).unwrap().set_value(CellRef::new(0, 0), gridcraft_core::Value::Text("x".into()));
+    wb.sheet_mut(0).unwrap().print.paper = "Legal".into();
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let mut input = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..input.len() {
+        let mut part = input.by_index(i).unwrap();
+        let mut data = Vec::new();
+        part.read_to_end(&mut data).unwrap();
+        let name = part.name().unwrap().to_string();
+        if name == "xl/worksheets/sheet1.xml" {
+            let xml = String::from_utf8(data).unwrap();
+            assert!(xml.contains(r#"paperSize="5""#));
+            // Set the input id independently of the shared paper-name mapping under test.
+            data = xml.replace(r#"paperSize="5""#, r#"paperSize="34""#).into_bytes();
+        }
+        output.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        output.write_all(&data).unwrap();
+    }
+    let bytes = output.finish().unwrap().into_inner();
+    let mut s = Session::new();
+    s.execute("file.open", json!({"name": "iso-b5.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
+    let preview = s.execute("file.printPreview", json!({})).unwrap();
+    let page = &preview["pageList"][0];
+    assert!((page["width"].as_f64().unwrap() - 498.90).abs() < 0.01, "{page}");
+    assert!((page["height"].as_f64().unwrap() - 708.66).abs() < 0.01, "{page}");
+    let (pdf, pages) = pdf_of(&mut s, json!({}));
+    assert_eq!(pages, 1);
+    assert!(contains(&pdf, "/MediaBox [0 0 498.9 708.66]"));
+}
+
 #[test]
 fn empty_invisibly_styled_cells_do_not_blow_up_pagination() {
     let mut wb = Workbook::new();
@@ -1408,7 +1667,7 @@ fn empty_invisibly_styled_cells_do_not_blow_up_pagination() {
 
     let mut filled = Style::default();
     filled.fill.pattern = PatternType::Solid;
-    filled.fill.fg = Color::Rgb(0x25477B);
+    filled.fill.fg = Color::Rgb(0x336699);
     let filled_id = wb.styles.intern(filled);
 
     let mut bordered = Style::default();
@@ -1462,7 +1721,7 @@ fn column_width_geometry_matches_excel_normal_font_pagination() {
     // (0.7" side margins => 511.2 pt printable width):
     // cols A,B = 178 px (25.5 chars), col C = 213 px (30.5 chars), col D = 101 px (14.5 chars).
     // At legacy 0.75 pt/px all 4 columns summed to 502.5 pt and leaked col D onto page 1;
-    // with Excel's 600-dpi Arial 10pt MDW (46 dots = 5.52 pt/char), A..C = 448.7 pt and A..D = 528.3 pt > 511.2 pt,
+    // with modeled 600-dpi Arial 10pt MDW (46 dots = 5.52 pt/char), A..C = 448.7 pt and A..D = 528.3 pt > 511.2 pt,
     // so col D cleanly breaks to page 2.
     let mut normal = Style::default();
     normal.font.name = "Arial".into();
@@ -1483,7 +1742,7 @@ fn contiguous_solid_fill_banner_coalesces_into_one_rect_without_seams() {
     let mut wb = Workbook::new();
     let mut banner = Style::default();
     banner.fill.pattern = PatternType::Solid;
-    banner.fill.fg = Color::Rgb(0x25477B);
+    banner.fill.fg = Color::Rgb(0x336699);
     let banner_id = wb.styles.intern(banner);
 
     let sh = wb.sheet_mut(0).unwrap();
@@ -1647,11 +1906,331 @@ fn unwrapped_text_overflowing_past_right_edge_expands_print_range_and_survives_t
 }
 
 #[test]
+fn absolute_anchor_on_page_two_below_autofit_delta_row_is_drawn_at_exact_coords() {
+    let mut wb = Workbook::new();
+    let big_font = wb.styles.intern(Style { font: gridcraft_model::Font { size: 36.0, ..Default::default() }, ..Default::default() });
+    let sh = wb.sheet_mut(0).unwrap();
+    // Row 2 has a 36pt font without customHeight, creating a large auto-fit row delta on page 1.
+    for r in 0..70 {
+        sh.set_value(CellRef::new(r, 0), Value::Number(r as f64));
+    }
+    sh.set_style(CellRef::new(2, 0), big_font);
+    let lays0 = layouts(&wb, &PrintOptions::default());
+    assert!(!lays0[0].row_deltas.is_empty(), "expected auto-fit delta on page 1");
+    assert!(lays0[0].row_bands.len() >= 2, "expected at least 2 vertical pages");
+    let p2_first_row = lays0[0].row_bands[1].0;
+
+    // Place an Absolute-anchored red rectangle right at the top of page 2 (row = p2_first_row).
+    let dx = 24.0_f32;
+    let dy = 8.0_f32;
+    let w = 80.0_f32;
+    let h = 20.0_f32;
+    wb.sheet_mut(0).unwrap().shapes.push(gridcraft_model::Shape {
+        id: 7,
+        kind: ShapeKind::Rectangle,
+        anchor: Anchor { cell: CellRef::new(p2_first_row, 0), dx, dy, width: w, height: h, mode: gridcraft_model::AnchorMode::Absolute },
+        fill: Color::Rgb(0xFF0000),
+        line: Color::Auto,
+        text: String::new(),
+        format: gridcraft_model::ShapeFormat::default(),
+        rotation: 0.0,
+        math: gridcraft_model::EquationCache::default(),
+    });
+
+    let lays = layouts(&wb, &PrintOptions::default());
+    assert_eq!(lays[0].pages.len(), 2);
+    let pdf = render_pdf(&wb, &lays, "", "").unwrap().bytes;
+    let doc = String::from_utf8_lossy(&pdf);
+    // Extract each page's content stream (`stream\n...\nendstream`).
+    let streams: Vec<&str> = doc.split("\nstream\n").skip(1).filter_map(|s| s.split("\nendstream").next()).collect();
+    assert_eq!(streams.len(), 2, "expected 2 page content streams");
+    fn find_red_poly(stream: &str) -> Option<&str> {
+        let lines: Vec<&str> = stream.lines().collect();
+        lines.windows(2).find_map(|w| (w[0] == "1 0 0 rg" && w[1].ends_with(" h f")).then_some(w[1]))
+    }
+    assert!(find_red_poly(streams[0]).is_none(), "page-2 Absolute shape must not leak onto page 1");
+    let poly_line = find_red_poly(streams[1]).expect("page-2 Absolute shape must emit a filled red polygon path on page 2");
+    // Parse `x0 y0 m x1 y1 l x2 y2 l x3 y3 l h f` directly.
+    let tokens: Vec<&str> = poly_line.split_whitespace().collect();
+    assert_eq!(tokens.len(), 14, "unexpected polygon operator: {poly_line}");
+    assert_eq!((tokens[2], tokens[5], tokens[8], tokens[11], tokens[12], tokens[13]), ("m", "l", "l", "l", "h", "f"));
+    let x0: f32 = tokens[0].parse().unwrap();
+    let y0_pdf: f32 = tokens[1].parse().unwrap();
+    let x1: f32 = tokens[3].parse().unwrap();
+    let y2_pdf: f32 = tokens[7].parse().unwrap();
+
+    let lay = &lays[0];
+    let expected_x0 = lay.margins[0] + layout::GRID_EDGE_INSET_PT + dx * PX_TO_PT * lay.scale;
+    let expected_x1 = expected_x0 + w * PX_TO_PT * lay.scale;
+    let expected_y0 = lay.margins[2] + layout::GRID_EDGE_INSET_PT + dy * PX_TO_PT * lay.scale;
+    let expected_y1 = expected_y0 + h * PX_TO_PT * lay.scale;
+    // PDF y-axis is bottom-up (`page_h - y`).
+    let expected_y0_pdf = lay.page_h - expected_y0;
+    let expected_y1_pdf = lay.page_h - expected_y1;
+    assert!((x0 - expected_x0).abs() < 0.05, "x0={x0} vs expected {expected_x0} in `{poly_line}`");
+    assert!((x1 - expected_x1).abs() < 0.05, "x1={x1} vs expected {expected_x1} in `{poly_line}`");
+    assert!((y0_pdf - expected_y0_pdf).abs() < 0.05, "y0_pdf={y0_pdf} vs expected {expected_y0_pdf} in `{poly_line}`");
+    assert!((y2_pdf - expected_y1_pdf).abs() < 0.05, "y2_pdf={y2_pdf} vs expected {expected_y1_pdf} in `{poly_line}`");
+}
+
+#[test]
+fn overflowing_text_with_columns_hidden_to_xfd_terminates_fast_with_exact_bounds() {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    // Hide every column from E (col 4) through XFD (MAX_COLS - 1), except col 10,000 is left visible on one test below.
+    for c in 4..MAX_COLS {
+        sh.cols.insert(c, gridcraft_model::LineInfo { hidden: true, ..Default::default() });
+    }
+    // Add many overflowing text rows in col D (col 3) + many unrelated merges to exercise indexed merge lookup.
+    let long_text = "Long overflowing text that would otherwise scan 16,380 hidden columns out to XFD";
+    for r in 0..400 {
+        sh.set_value(CellRef::new(r, 3), Value::text(long_text));
+        sh.merges.push(RangeRef::new(CellRef::new(r, 0), CellRef::new(r, 1)));
+    }
+    let lays = layouts(&wb, &PrintOptions::default());
+    let pdf = render_pdf(&wb, &lays, "", "").unwrap().bytes;
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert_eq!(lays[0].hidden_col_runs, vec![(4, MAX_COLS - 1)]);
+    assert_eq!(layout::next_visible_col(&lays[0].hidden_col_runs, 4), None);
+    assert_eq!(lays[0].area.end.col, 3, "hidden columns E..=XFD must not expand print bounds");
+
+    // Unhide a single distant column (col 10,000) and verify overflow jumps straight to it cleanly.
+    wb.sheet_mut(0).unwrap().cols.remove(&10_000);
+    let lay_gap = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+    assert_eq!(layout::next_visible_col(&lay_gap.hidden_col_runs, 4), Some(10_000));
+    assert_eq!(lay_gap.area.end.col, 10_000, "overflow must jump past hidden run 4..=9999 into visible col 10,000");
+}
+
+#[test]
+fn center_across_title_extends_print_range_and_retains_spanned_pages() {
+    let mut wb = Workbook::new();
+    let center_across =
+        wb.styles.intern(Style { align: gridcraft_model::Alignment { h: HAlign::CenterAcross, ..Default::default() }, ..Default::default() });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_value(CellRef::new(0, 0), Value::text("Title"));
+    for c in 0..=5 {
+        sh.set_style(CellRef::new(0, c), center_across);
+    }
+    // Unrelated empty CenterAcross cells on a blank row without a leading content cell must not expand bounds.
+    for c in 0..=10 {
+        sh.set_style(CellRef::new(15, c), center_across);
+    }
+    for r in 1..10 {
+        for c in 0..=2 {
+            sh.set_value(CellRef::new(r, c), Value::Number((r * 10 + c) as f64));
+        }
+    }
+    let range = layout::sheet_print_range(&wb, 0, wb.sheet(0).unwrap()).unwrap();
+    assert_eq!(range, RangeRef::new(CellRef::new(0, 0), CellRef::new(9, 5)), "CenterAcross A1:F1 must extend print range to A1:F10");
+    let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+    assert_eq!(lay.area, RangeRef::new(CellRef::new(0, 0), CellRef::new(9, 5)));
+
+    // Now span a CenterAcross title across a horizontal page break (A1:L1) over 2-page-tall A2:C60 data:
+    // page (0, 1) holds part of the centered title span and must be kept, while blank trailing (1, 1) is trimmed.
+    let mut wb2 = Workbook::new();
+    let ca2 = wb2.styles.intern(Style { align: gridcraft_model::Alignment { h: HAlign::CenterAcross, ..Default::default() }, ..Default::default() });
+    let sh2 = wb2.sheet_mut(0).unwrap();
+    sh2.set_value(CellRef::new(0, 0), Value::text("Wide Centered Report Title"));
+    for c in 0..=11 {
+        sh2.set_style(CellRef::new(0, c), ca2);
+    }
+    for r in 1..60 {
+        for c in 0..=2 {
+            sh2.set_value(CellRef::new(r, c), Value::Number(r as f64));
+        }
+    }
+    let lay2 = layout_sheet(&wb2, 0, &PrintOptions::default(), None).unwrap();
+    assert_eq!(lay2.area, RangeRef::new(CellRef::new(0, 0), CellRef::new(59, 11)));
+    assert_eq!(lay2.row_bands.len(), 2);
+    assert_eq!(lay2.col_bands.len(), 2);
+    assert_eq!(lay2.pages, vec![(0, 0), (1, 0), (0, 1)], "page (0, 1) holding CenterAcross span must be kept; blank (1, 1) trimmed");
+}
+
+#[test]
+fn short_indented_text_triggers_overflow_beyond_column_width() {
+    let mut wb = Workbook::new();
+    let indented = wb.styles.intern(Style { align: gridcraft_model::Alignment { indent: 8, ..Default::default() }, ..Default::default() });
+    let sh = wb.sheet_mut(0).unwrap();
+    // Default col width is 64px (~46-48 pt). "Hi" has len*size*0.85 = 2*11*0.85 = 18.7 pt <= cell_w,
+    // but with indent=8 (54 pt) + padding (3 pt) + text_width, it clearly overflows into col B.
+    sh.cells.set(CellRef::new(0, 0), gridcraft_model::Cell::styled(Value::text("Hi"), indented));
+    let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+    assert!(lay.area.end.col >= 1, "indented short text must overflow past col A, got {:?}", lay.area);
+}
+
+#[test]
+fn overflowing_text_draws_continuation_on_adjacent_horizontal_pages() {
+    let mut wb = Workbook::new();
+    let right_align = wb.styles.intern(Style { align: Alignment { h: HAlign::Right, ..Default::default() }, ..Default::default() });
+    let sh = wb.sheet_mut(0).unwrap();
+    for c in 0..10 {
+        sh.cols.entry(c).or_default().size = Some(80.0);
+    }
+    let right_msg = "OverflowRightContinuationMarker across page break into column H and I";
+    // Row 0: G1 (col 6, last col on page 1) overflows rightward onto an otherwise-empty page 2 (cols H..).
+    sh.set_value(CellRef::new(0, 0), Value::text("Start"));
+    sh.set_value(CellRef::new(0, 6), Value::text(right_msg));
+
+    let lays_right = layouts(&wb, &PrintOptions::default());
+    assert_eq!(lays_right[0].col_bands.len(), 2, "expected 2 horizontal pages, got {:?}", lays_right[0].col_bands);
+    assert_eq!(lays_right[0].col_bands[0].1, 6, "G (col 6) must be the last column on page 1");
+    assert_eq!(lays_right[0].col_bands[1].0, 7, "H (col 7) must be the first column on page 2");
+    assert_eq!(lays_right[0].pages.len(), 2, "overflow-only page 2 must be retained");
+    let pdf_right = render_pdf(&wb, &lays_right, "", "").unwrap().bytes;
+    let doc_right = String::from_utf8_lossy(&pdf_right);
+    let streams_right: Vec<&str> = doc_right.split("\nstream\n").skip(1).filter_map(|s| s.split("\nendstream").next()).collect();
+    assert_eq!(streams_right.len(), 2, "expected 2 page content streams");
+    assert!(streams_right[0].contains("OverflowRightContinuationMarker"), "page 1 must draw rightward overflow source G1");
+    assert!(streams_right[1].contains("OverflowRightContinuationMarker"), "page 2 must draw rightward overflow continuation from G1");
+
+    // Row 2: H3 (col 7, first col on page 2) is right-aligned and overflows leftward into G3/F3 (page 1).
+    let left_msg = "OverflowLeftContinuationMarker across page break into column G and F";
+    wb.sheet_mut(0).unwrap().cells.set(CellRef::new(2, 7), gridcraft_model::Cell::styled(Value::text(left_msg), right_align));
+    let lays = layouts(&wb, &PrintOptions::default());
+    assert_eq!(lays[0].col_bands.len(), 2);
+    assert_eq!(lays[0].pages.len(), 2);
+    let pdf = render_pdf(&wb, &lays, "", "").unwrap().bytes;
+    let doc = String::from_utf8_lossy(&pdf);
+    let streams: Vec<&str> = doc.split("\nstream\n").skip(1).filter_map(|s| s.split("\nendstream").next()).collect();
+    assert_eq!(streams.len(), 2);
+    assert!(streams[0].contains("OverflowRightContinuationMarker"), "page 1 must draw rightward overflow source G1");
+    assert!(streams[1].contains("OverflowRightContinuationMarker"), "page 2 must draw rightward overflow continuation from G1");
+    assert!(streams[1].contains("OverflowLeftContinuationMarker"), "page 2 must draw leftward overflow source H3");
+    assert!(streams[0].contains("OverflowLeftContinuationMarker"), "page 1 must draw leftward overflow continuation from H3");
+}
+
+#[test]
+fn center_across_title_draws_continuation_on_second_horizontal_page() {
+    // 1. Short banner centered across A1:L1 sits entirely on page 1 (midpoint around col F/G,
+    // page break after col I): page 2 must NOT emit an invisible clipped copy of the text.
+    let mut wb_short = Workbook::new();
+    let ca_short = wb_short.styles.intern(Style { align: Alignment { h: HAlign::CenterAcross, ..Default::default() }, ..Default::default() });
+    let sh_short = wb_short.sheet_mut(0).unwrap();
+    sh_short.set_value(CellRef::new(0, 0), Value::text("ShortCenterAcrossBanner"));
+    for c in 0..=11 {
+        sh_short.set_style(CellRef::new(0, c), ca_short);
+    }
+    let lays_short = layouts(&wb_short, &PrintOptions::default());
+    assert_eq!(lays_short[0].col_bands.len(), 2);
+    assert_eq!(lays_short[0].pages.len(), 2);
+    let pdf_short = render_pdf(&wb_short, &lays_short, "", "").unwrap().bytes;
+    let doc_short = String::from_utf8_lossy(&pdf_short);
+    let streams_short: Vec<&str> = doc_short.split("\nstream\n").skip(1).filter_map(|s| s.split("\nendstream").next()).collect();
+    assert_eq!(streams_short.len(), 2);
+    assert!(streams_short[0].contains("ShortCenterAcrossBanner"), "page 1 must draw short CenterAcross title");
+    assert!(
+        !streams_short[1].contains("ShortCenterAcrossBanner"),
+        "page 2 must not emit invisible clipped copy of CenterAcross title that does not reach page 2"
+    );
+
+    // 2. Banner centered across A1:R1 (18 equal columns, 9 on page 1 and 9 on page 2) has its
+    // center right on the page 1 / page 2 break, so it visibly crosses onto page 2.
+    let mut wb = Workbook::new();
+    let ca = wb.styles.intern(Style { align: Alignment { h: HAlign::CenterAcross, ..Default::default() }, ..Default::default() });
+    let banner = "CenterAcrossPageBreakBanner";
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_value(CellRef::new(0, 0), Value::text(banner));
+    for c in 0..=17 {
+        sh.set_style(CellRef::new(0, c), ca);
+    }
+    let lays = layouts(&wb, &PrintOptions::default());
+    let lay = &lays[0];
+    assert_eq!(lay.col_bands.len(), 2, "expected 2 horizontal pages, got {:?}", lay.col_bands);
+    assert_eq!(lay.pages.len(), 2);
+    let pdf = render_pdf(&wb, &lays, "", "").unwrap().bytes;
+    let doc = String::from_utf8_lossy(&pdf);
+    let streams: Vec<&str> = doc.split("\nstream\n").skip(1).filter_map(|s| s.split("\nendstream").next()).collect();
+    assert_eq!(streams.len(), 2);
+    assert!(streams[0].contains(banner), "page 1 must draw CenterAcross title");
+    assert!(streams[1].contains(banner), "page 2 must draw visible CenterAcross title continuation");
+
+    // Verify the banner's exact horizontal placement on page 2 crosses page 2's left clip edge.
+    let p2_lines: Vec<&str> = streams[1].lines().collect();
+    let tj_idx = p2_lines.iter().position(|l| l.contains(banner)).expect("page 2 banner Tj line");
+    let tm_line = p2_lines[..tj_idx].iter().rev().find(|l| l.ends_with(" Tm")).expect("page 2 banner Tm line");
+    let tokens: Vec<&str> = tm_line.split_whitespace().collect();
+    assert_eq!(tokens.len(), 7, "unexpected Tm operator: {tm_line}");
+    let tx_p2: f32 = tokens[4].parse().unwrap();
+    let sh = wb.sheet(0).unwrap();
+    let st = wb.styles.get(ca);
+    let font = Font::styled(Font::family_for(&st.font.name), st.font.bold, st.font.italic);
+    let size = st.font.size * lay.scale;
+    let tw = gridcraft_pdf::text_width(font, size, banner);
+    let kx = lay.col_px_to_pt * lay.scale;
+    let page2_clip_l = lay.margins[0] + layout::GRID_EDGE_INSET_PT;
+    let a1_x_on_p2 = page2_clip_l + (sh.col_left(0) - sh.col_left(lay.col_bands[1].0)) as f32 * kx;
+    let span_w = (sh.col_left(18) - sh.col_left(0)) as f32 * kx;
+    let expected_tx_p2 = a1_x_on_p2 + (span_w - tw) / 2.0;
+    assert!((tx_p2 - expected_tx_p2).abs() < 0.05, "page 2 banner x={tx_p2} vs expected {expected_tx_p2} (Tm: `{tm_line}`)");
+    assert!(tx_p2 < page2_clip_l && tx_p2 + tw > page2_clip_l, "banner [{tx_p2}, {}] must straddle page 2 left edge {page2_clip_l}", tx_p2 + tw);
+}
+
+#[test]
+fn explicit_print_area_excludes_overflow_from_outside_cells() {
+    let mut wb = Workbook::new();
+    let right_align = wb.styles.intern(Style { align: Alignment { h: HAlign::Right, ..Default::default() }, ..Default::default() });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.print.print_area = Some(RangeRef::parse("C1:F20").unwrap());
+    sh.set_value(CellRef::new(0, 1), Value::text("OutsideLeftOverflowMarker extending well into C1 and D1"));
+    sh.cells
+        .set(CellRef::new(0, 6), gridcraft_model::Cell::styled(Value::text("OutsideRightOverflowMarker extending well into F1 and E1"), right_align));
+    sh.set_value(CellRef::new(1, 3), Value::text("InsidePrintAreaMarker"));
+
+    let lays = layouts(&wb, &PrintOptions::default());
+    assert_eq!(lays[0].area, RangeRef::parse("C1:F20").unwrap());
+    let pdf = render_pdf(&wb, &lays, "", "").unwrap().bytes;
+    let doc = String::from_utf8_lossy(&pdf);
+    assert!(doc.contains("InsidePrintAreaMarker"), "printed area cell must appear in PDF");
+    assert!(!doc.contains("OutsideLeftOverflowMarker"), "cell B1 outside print_area must not overflow into C1");
+    assert!(!doc.contains("OutsideRightOverflowMarker"), "cell G1 outside print_area must not overflow into F1");
+}
+
+#[test]
+fn range_override_excludes_overflow_from_outside_cells() {
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.set_value(CellRef::new(1, 1), Value::text("OutsideSelectionOverflowMarker extending well into C2 and D2"));
+    sh.set_value(CellRef::new(2, 3), Value::text("InsideSelectionMarker"));
+
+    let opts = PrintOptions { ranges: vec![RangeRef::parse("C2:F10").unwrap()], ..Default::default() };
+    let lays = layouts(&wb, &opts);
+    assert_eq!(lays[0].area, RangeRef::parse("C2:F10").unwrap());
+    let pdf = render_pdf(&wb, &lays, "", "").unwrap().bytes;
+    let doc = String::from_utf8_lossy(&pdf);
+    assert!(doc.contains("InsideSelectionMarker"), "selected cell must appear in PDF");
+    assert!(!doc.contains("OutsideSelectionOverflowMarker"), "cell B2 outside range_override must not overflow into C2");
+}
+
+#[test]
+fn leftward_text_overflow_widens_print_range_min_col() {
+    let mut wb = Workbook::new();
+    let right_align = wb.styles.intern(Style { align: Alignment { h: HAlign::Right, ..Default::default() }, ..Default::default() });
+    let center_align = wb.styles.intern(Style { align: Alignment { h: HAlign::Center, ..Default::default() }, ..Default::default() });
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.cells.set(
+        CellRef::new(0, 3),
+        gridcraft_model::Cell::styled(Value::text("Long right-aligned text overflowing leftward across C1 and B1"), right_align),
+    );
+    let range = layout::sheet_print_range(&wb, 0, wb.sheet(0).unwrap()).unwrap();
+    assert!(range.start.col < 3, "right-aligned overflow from D1 must widen print range leftward, got {range:?}");
+    assert_eq!(range.end.col, 3);
+
+    // Centered text in D3 with empty neighbours widens both start.col and end.col.
+    wb.sheet_mut(0).unwrap().cells.set(
+        CellRef::new(2, 3),
+        gridcraft_model::Cell::styled(Value::text("Long centered text overflowing both leftward and rightward across columns"), center_align),
+    );
+    let lay = layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+    assert!(lay.area.start.col < 3, "centered overflow must widen min_col leftward, got {:?}", lay.area);
+    assert!(lay.area.end.col > 3, "centered overflow must widen max_col rightward, got {:?}", lay.area);
+}
+
+#[test]
 fn conditional_format_persists_on_final_page_of_large_multipage_pdf() {
     let mut wb = Workbook::new();
     let sh = wb.sheet_mut(0).unwrap();
     // 50,000 rows x 2 columns = 100,000 drawn cells (> 60k) with 5 cellIs > 0 rules on A:B
-    // (500,000 total rule evaluations across the PDF, well past the old 250k sheet-wide draw cap).
+    // (500,000 total rule evaluations across the PDF).
     for r in 0..50_000u32 {
         sh.set_value(CellRef::new(r, 0), Value::Number(1.0));
         sh.set_value(CellRef::new(r, 1), Value::Number(2.0));
@@ -1711,72 +2290,4 @@ fn full_row_and_full_column_merges_do_not_explode_print_pagination() {
     assert_eq!(lay_col.area.end.col, 4, "full-col merge area col extent: {:?}", lay_col.area);
     assert_eq!(lay_col.area.end.row, 4, "full-col merge must not expand area to 1048576: {:?}", lay_col.area);
     assert_eq!(lay_col.pages.len(), 1, "full-col merge sheet should paginate to 1 page, not explode to MAX_PAGES");
-}
-
-fn preview_ranges(s: &mut Session, p: Json) -> Vec<String> {
-    let r = s.execute("file.printPreview", p).unwrap();
-    r["pageList"].as_array().unwrap().iter().map(|pg| pg["range"].as_str().unwrap().to_string()).collect()
-}
-
-#[test]
-fn a_range_prints_instead_of_the_print_area_and_each_area_gets_its_own_pages() {
-    let mut s = s();
-    s.execute("cell.set", json!({"cell": "A1", "input": "x"})).unwrap();
-    s.execute("cell.set", json!({"cell": "H20", "input": "y"})).unwrap();
-    s.execute("pageLayout.pageSetup", json!({"printArea": "F10:H20"})).unwrap();
-    assert_eq!(preview_ranges(&mut s, json!({})), ["F10:H20"]);
-    assert_eq!(preview_ranges(&mut s, json!({"range": "A1:B2"})), ["A1:B2"]);
-    // Several areas, like a multi-area selection: one run of pages each, in the order given.
-    assert_eq!(preview_ranges(&mut s, json!({"range": "D4:E5,A1:B2"})), ["D4:E5", "A1:B2"]);
-    assert_eq!(preview_ranges(&mut s, json!({"range": "Sheet1!A1:B2, D4:E5"})), ["A1:B2", "D4:E5"]);
-    let (_, pages) = pdf_of(&mut s, json!({"range": "A1:B2,D4:E5"}));
-    assert_eq!(pages, 2);
-    for bad in ["A1:B2,", "A1:B2,nope", ","] {
-        assert!(s.execute("file.printPreview", json!({"range": bad})).is_err(), "{bad}");
-    }
-}
-
-#[test]
-fn a_sheet_qualifier_on_a_later_area_does_not_swallow_the_earlier_ones() {
-    let mut s = s();
-    assert_eq!(preview_ranges(&mut s, json!({"range": "A1:B2,Sheet1!D4:E5"})), ["A1:B2", "D4:E5"]);
-    assert_eq!(preview_ranges(&mut s, json!({"range": "Sheet1!A1:B2,Sheet1!D4:E5"})), ["A1:B2", "D4:E5"]);
-    // A comma inside a quoted sheet name is not an area separator.
-    assert_eq!(preview_ranges(&mut s, json!({"range": "A1:B2,'a,b'!D4:E5"})), ["A1:B2", "D4:E5"]);
-}
-
-/// XLSX id 34 is ISO B5 (176 × 250 mm), not the Letter fallback of the old name.
-#[test]
-fn imported_xlsx_b5_envelope_uses_iso_b5_print_dimensions() {
-    use std::io::{Cursor, Read, Write};
-    let mut wb = gridcraft_model::Workbook::new();
-    wb.sheet_mut(0).unwrap().set_value(CellRef::new(0, 0), gridcraft_core::Value::Text("x".into()));
-    wb.sheet_mut(0).unwrap().print.paper = "Legal".into();
-    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
-    let mut input = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for i in 0..input.len() {
-        let mut part = input.by_index(i).unwrap();
-        let mut data = Vec::new();
-        part.read_to_end(&mut data).unwrap();
-        let name = part.name().unwrap().to_string();
-        if name == "xl/worksheets/sheet1.xml" {
-            let xml = String::from_utf8(data).unwrap();
-            assert!(xml.contains(r#"paperSize="5""#));
-            // Set the input id independently of the shared paper-name mapping under test.
-            data = xml.replace(r#"paperSize="5""#, r#"paperSize="34""#).into_bytes();
-        }
-        output.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        output.write_all(&data).unwrap();
-    }
-    let bytes = output.finish().unwrap().into_inner();
-    let mut s = Session::new();
-    s.execute("file.open", json!({"name": "iso-b5.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
-    let preview = s.execute("file.printPreview", json!({})).unwrap();
-    let page = &preview["pageList"][0];
-    assert!((page["width"].as_f64().unwrap() - 498.90).abs() < 0.01, "{page}");
-    assert!((page["height"].as_f64().unwrap() - 708.66).abs() < 0.01, "{page}");
-    let (pdf, pages) = pdf_of(&mut s, json!({}));
-    assert_eq!(pages, 1);
-    assert!(contains(&pdf, "/MediaBox [0 0 498.9 708.66]"));
 }

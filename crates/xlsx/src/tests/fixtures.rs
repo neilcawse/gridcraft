@@ -459,6 +459,63 @@ fn dxf_outline_font_survives_save() {
     assert_eq!(written, Some(format!(r#" count="3">{dxfs}"#).as_str()));
 }
 
+/// An explicit `"General"` differential number format (`<numFmt numFmtId="0" formatCode="General"/>`)
+/// round-trips through `write_xlsx` -> `read_xlsx` with `dxf_stated.num_fmt == true`, distinct from
+/// a dxf that leaves `numFmt` unset, so it continues to override a numeric/percent base cell format.
+#[test]
+fn explicit_general_dxf_num_fmt_roundtrips_through_xlsx() {
+    use gridcraft_model::{CfOperator, CondFormat, NumFmt, Style, Workbook};
+
+    let mut wb = Workbook::new();
+    let pct_style = wb.styles.intern(Style { num_fmt: NumFmt::new("0.00%"), ..Style::default() });
+    let mut explicit_general = Style::default();
+    explicit_general.dxf_stated.num_fmt = true;
+    let mut bold_only = Style::default();
+    bold_only.font.bold = true;
+
+    {
+        let sh = wb.sheet_mut(0).unwrap();
+        for row in 0..2 {
+            let c = CellRef::new(row, 0);
+            sh.set_value(c, Value::Number(0.25));
+            sh.set_style(c, pct_style);
+        }
+        sh.cond_formats.push(CondFormat {
+            ranges: vec![RangeRef::cell(at("A1"))],
+            priority: 1,
+            stop_if_true: false,
+            rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(explicit_general) },
+        });
+        sh.cond_formats.push(CondFormat {
+            ranges: vec![RangeRef::cell(at("A2"))],
+            priority: 2,
+            stop_if_true: false,
+            rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(bold_only) },
+        });
+    }
+
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let styles_xml = String::from_utf8(crate::package::Package::open(&bytes).unwrap().read("xl/styles.xml").unwrap().unwrap()).unwrap();
+    assert!(
+        styles_xml.contains(r#"<dxf><numFmt numFmtId="0" formatCode="General"/></dxf>"#),
+        "expected explicit General numFmt in styles.xml dxfs, got: {styles_xml}"
+    );
+
+    let (reopened, _) = read_xlsx(&bytes).unwrap();
+    let sh = reopened.sheet(0).unwrap();
+    assert_eq!(reopened.styles.get(sh.style_id(at("A1"))).num_fmt.as_str(), "0.00%");
+    assert_eq!(reopened.styles.get(sh.style_id(at("A2"))).num_fmt.as_str(), "0.00%");
+    assert_eq!(sh.cond_formats.len(), 2);
+
+    let st1 = sh.cond_formats[0].rule.style().expect("explicit General rule style");
+    assert_eq!(st1.num_fmt.as_str(), "General");
+    assert!(st1.dxf_stated.num_fmt, "explicit General dxf numFmt must survive write_xlsx -> read_xlsx");
+
+    let st2 = sh.cond_formats[1].rule.style().expect("bold-only rule style");
+    assert_eq!(st2.num_fmt.as_str(), "General");
+    assert!(!st2.dxf_stated.num_fmt, "unset dxf numFmt must stay unstated across round-trip");
+}
+
 /// A dxf writes its parts in schema order: the border comes before the protection.
 #[test]
 fn dxf_border_is_written_before_protection() {
@@ -1937,8 +1994,6 @@ fn doughnut_writes_every_series_as_a_ring_with_hole_and_angle() {
     assert_eq!((ch.kind, ch.series.len(), ch.hole_size, ch.first_slice_angle), (ChartKind::Doughnut, 2, 25, 180));
 }
 
-/// #377: a WordArt-style text box keeps its run size, bold, typeface, text fill and outline, its
-/// centring (horizontal and vertical) and its "no outline" shape line, through a round trip.
 #[test]
 fn text_box_formatting_is_read_and_written() {
     let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor>
@@ -2150,6 +2205,54 @@ fn custom_widths_equal_to_the_default_round_trip() {
 }
 
 #[test]
+fn pareto_chartex_parts() {
+    use gridcraft_model::{Chart, ChartKind, LegendPos, Series};
+    let mut wb = gridcraft_model::Workbook::new();
+    let mut sheet = gridcraft_model::Sheet::new("Data");
+    sheet.charts.push(Chart {
+        id: 1,
+        kind: ChartKind::Pareto,
+        anchor: Default::default(),
+        title: None,
+        series: vec![Series {
+            name: Some("Data!$B$1".into()),
+            categories: Some("Data!$A$2:$A$5".into()),
+            values: "Data!$B$2:$B$5".into(),
+            ..Default::default()
+        }],
+        legend: LegendPos::None,
+        data_labels: false,
+        data_table: None,
+        gridlines: true,
+        style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
+        x_title: None,
+        y_title: None,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: vec![],
+        area_style: Default::default(),
+        user_shapes: vec![],
+    });
+    wb.sheets = vec![std::sync::Arc::new(sheet)];
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let mut cx = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("xl/charts/chartEx1.xml").unwrap(), &mut cx).unwrap();
+    assert!(cx.contains("layoutId=\"clusteredColumn\""), "{cx}");
+    assert!(cx.contains("<cx:aggregation />") || cx.contains("<cx:aggregation/>"), "{cx}");
+    assert!(cx.contains("layoutId=\"paretoLine\" ownerIdx=\"0\""), "{cx}");
+    assert!(cx.contains("<cx:axisId val=\"1\"/>") && cx.contains("<cx:axisId val=\"2\"/>"), "{cx}");
+    assert!(cx.contains("<cx:units unit=\"percentage\"/>"), "{cx}");
+    assert!(cx.contains("<cx:valScaling max=\"1\" min=\"0\"/>"), "{cx}");
+    let (back, _) = crate::read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().charts[0].kind, ChartKind::Pareto);
+}
+
+#[test]
 fn every_skipped_drawing_object_is_reported() {
     let frame = |row: u32, rid: &str| {
         format!(
@@ -2200,10 +2303,11 @@ fn inline_dxf_number_formats_are_shared() {
 
 #[test]
 fn differential_number_formats_keep_regional_identity_without_overriding_literals() {
-    let styles = br#"<styleSheet><dxfs>
+    let styles = br#"<styleSheet><numFmts count="1"><numFmt numFmtId="15" formatCode="0.0000"/></numFmts><dxfs>
         <dxf><numFmt numFmtId="14"/></dxf>
         <dxf><numFmt numFmtId="22" formatCode="m/d/yyyy h:mm"/></dxf>
         <dxf><numFmt numFmtId="14" formatCode="0.00%"/></dxf>
+        <dxf><numFmt numFmtId="15"/></dxf>
     </dxfs></styleSheet>"#;
     let input = crate::styles::read_styles(&crate::xml::parse(styles).unwrap(), &[], &Default::default());
     let mut wb = gridcraft_model::Workbook::new();
@@ -2213,7 +2317,7 @@ fn differential_number_formats_keep_regional_identity_without_overriding_literal
     assert!(saved.contains("numFmtId=\"22\" formatCode=\"m/d/yyyy h:mm\""));
     let output = crate::styles::read_styles(&crate::xml::parse(saved.as_bytes()).unwrap(), &[], &Default::default());
     let formats: Vec<_> = output.dxfs.iter().map(|d| (d.num_fmt.builtin_id(), d.num_fmt.display_code(wb.region))).collect();
-    assert_eq!(formats, [(Some(14), "yyyy-mm-dd"), (Some(22), "yyyy-mm-dd h:mm"), (None, "0.00%")]);
+    assert_eq!(formats, [(Some(14), "yyyy-mm-dd"), (Some(22), "yyyy-mm-dd h:mm"), (None, "0.00%"), (None, "0.0000")]);
 }
 
 #[test]
@@ -2254,4 +2358,75 @@ fn two_column_groups_on_different_axes_preserve_secondary_and_kind() {
     assert!(!ch2.series[0].secondary);
     assert!(ch2.series[1].secondary);
     assert_eq!(ch2.series_kinds(), vec![gridcraft_model::ChartKind::ColumnClustered; 2]);
+}
+
+#[test]
+fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
+    use gridcraft_model::{Chart, ChartKind, LegendPos, Series};
+    // Excel 365 keeps the second value column as a hidden clusteredColumn plus its own
+    // paretoLine (observed by opening and re-saving such a chart). The writer must match.
+    let mut wb = gridcraft_model::Workbook::new();
+    let mut sheet = gridcraft_model::Sheet::new("Data");
+    sheet.charts.push(Chart {
+        id: 1,
+        kind: ChartKind::Pareto,
+        anchor: Default::default(),
+        title: None,
+        series: vec![
+            Series {
+                name: Some("Data!$B$1".into()),
+                categories: Some("Data!$A$2:$A$5".into()),
+                values: "Data!$B$2:$B$5".into(),
+                ..Default::default()
+            },
+            Series {
+                name: Some("Data!$C$1".into()),
+                categories: Some("Data!$A$2:$A$5".into()),
+                values: "Data!$C$2:$C$5".into(),
+                ..Default::default()
+            },
+        ],
+        legend: LegendPos::None,
+        data_labels: false,
+        data_table: None,
+        gridlines: true,
+        style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
+        x_title: None,
+        y_title: None,
+        source: None,
+        by_rows: false,
+        pivot: None,
+        axis_number_formats: Default::default(),
+        pivot_label_formats: vec![],
+        area_style: Default::default(),
+        user_shapes: vec![],
+    });
+    wb.sheets = vec![std::sync::Arc::new(sheet)];
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let mut cx = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("xl/charts/chartEx1.xml").unwrap(), &mut cx).unwrap();
+    assert_eq!(cx.matches("layoutId=\"clusteredColumn\"").count(), 2, "{cx}");
+    assert_eq!(cx.matches("hidden=\"1\"").count(), 1, "one column hidden, as Excel writes it: {cx}");
+    assert_eq!(cx.matches("layoutId=\"paretoLine\"").count(), 2, "a cumulative line per column, as Excel writes it: {cx}");
+    assert!(cx.contains("ownerIdx=\"0\"") && cx.contains("ownerIdx=\"2\""), "{cx}");
+    assert!(cx.contains("<cx:data id=\"1\">"), "the hidden column keeps its data: {cx}");
+    let (back, _) = crate::read_xlsx(&bytes).unwrap();
+    let after = &back.sheet(0).unwrap().charts[0];
+    assert_eq!(after.series.len(), 2, "the hidden column still carries its value series");
+    assert_eq!(
+        (after.series[1].name.as_deref(), after.series[1].categories.as_deref(), after.series[1].values.as_str()),
+        (Some("Data!$C$1"), Some("Data!$A$2:$A$5"), "Data!$C$2:$C$5")
+    );
+    // An explicit false hidden value means visible: the chartEx reader must keep its XML
+    // entry index-aligned with the parsed series, so each series keeps its own name and data.
+    let cleared = cx.replace("hidden=\"1\"", "hidden=\"0\"");
+    let chart = crate::chartex::read_chartex(&crate::xml::parse(cleared.as_bytes()).unwrap()).unwrap();
+    assert_eq!(chart.series.len(), 2, "hidden=\"0\" stays visible, not a second hidden column");
+    // names surface as the cached `<cx:v>` text through the pinned parser; the formulas stay in tx
+    assert_eq!(chart.series[0].name.as_deref(), Some("_xlchart.v1.4"));
+    assert_eq!(chart.series[1].name.as_deref(), Some("_xlchart.v1.5"));
+    assert_eq!(chart.series[1].values, "_xlchart.v1.3");
 }

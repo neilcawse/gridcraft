@@ -596,6 +596,204 @@ fn xml_maps_and_their_bindings_survive_a_round_trip() {
     );
 }
 
+/// A workbook with a table that is the result range of a query on a data connection.
+fn query_table_package() -> Vec<u8> {
+    let types = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/><Override PartName="/xl/connections.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"/><Override PartName="/xl/queryTables/queryTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"/></Types>"#;
+    let workbook = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let sheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Id</t></is></c><c r="B1" t="inlineStr"><is><t>Name</t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>x</t></is></c></row></sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#
+    );
+    let table = format!(
+        r#"<?xml version="1.0"?><table xmlns="{NS_MAIN}" id="1" name="Table_Query" displayName="Table_Query" ref="A1:B2" tableType="queryTable" connectionId="1" totalsRowShown="0"><tableColumns count="2"><tableColumn id="1" uniqueName="Id" name="Id" queryTableFieldId="1"/><tableColumn id="2" uniqueName="Name" name="Name" queryTableFieldId="2"/></tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#
+    );
+    let query = format!(
+        r#"<?xml version="1.0"?><queryTable xmlns="{NS_MAIN}" name="ExternalData_1" connectionId="1" autoFormatId="16" applyNumberFormats="0"><queryTableRefresh nextId="3"><queryTableFields count="2"><queryTableField id="1" name="Id" tableColumnId="1"/><queryTableField id="2" name="Name" tableColumnId="2"/></queryTableFields></queryTableRefresh></queryTable>"#
+    );
+    let root_rels = rels(&[("rId1", "officeDocument", "xl/workbook.xml")]);
+    let wb_rels = rels(&[("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "connections", "connections.xml")]);
+    let sheet_rels = rels(&[("rId1", "table", "../tables/table1.xml")]);
+    let table_rels = rels(&[("rId1", "queryTable", "../queryTables/queryTable1.xml")]);
+    make_zip(&[
+        ("[Content_Types].xml", types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+        ("xl/tables/table1.xml", table.as_bytes()),
+        ("xl/tables/_rels/table1.xml.rels", table_rels.as_bytes()),
+        ("xl/queryTables/queryTable1.xml", query.as_bytes()),
+        ("xl/connections.xml", CONNECTIONS.as_bytes()),
+    ])
+}
+
+#[test]
+fn a_table_keeps_its_query_table_on_save() {
+    let (wb, rep) = read_xlsx(&query_table_package()).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("query table")), "{:?}", rep.warnings);
+    let out = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&out);
+    u.assert_valid();
+    let sheet = sheet_part(&u, "Data");
+    let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+    let t = xml::parse(u.text(&table).as_bytes()).unwrap();
+    assert_eq!((t.attr("tableType"), t.attr("connectionId")), (Some("queryTable"), Some("1")));
+    let fields: Vec<_> = t.child("tableColumns").unwrap().kids("tableColumn").map(|c| c.attr("queryTableFieldId")).collect();
+    assert_eq!(fields, [Some("1"), Some("2")]);
+    // The table points at its query table, byte for byte, with the content type it needs.
+    let (_, query) = u.rels(&table).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/queryTable")).unwrap();
+    assert!(u.text(&query).contains("<queryTableField id=\"2\" name=\"Name\" tableColumnId=\"2\"/>"));
+    let types = u.text("[Content_Types].xml");
+    assert!(
+        types.contains(&format!("PartName=\"/{query}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml\"")),
+        "{types}"
+    );
+    // The connection it queries is kept too.
+    assert!(u.parts.contains_key("xl/connections.xml"));
+    // And it reads back the same.
+    let (again, _) = read_xlsx(&out).unwrap();
+    assert_eq!(again.sheets[0].tables[0].query_table, wb.sheets[0].tables[0].query_table);
+}
+
+#[test]
+fn a_query_table_that_cannot_be_kept_leaves_a_plain_table() {
+    for malformed in ["<queryTable".to_string(), format!("<queryTable xmlns=\"{NS_MAIN}\"><queryTableRefresh/>")] {
+        let mut zip = Unpacked::new(&query_table_package()).parts;
+        zip.insert("xl/queryTables/queryTable1.xml".to_string(), malformed.into_bytes());
+        let items: Vec<(&str, &[u8])> = zip.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        let (wb, rep) = read_xlsx(&make_zip(&items)).unwrap();
+        assert!(rep.warnings.iter().any(|w| w.contains("query table")), "{:?}", rep.warnings);
+        let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+        u.assert_valid();
+        let sheet = sheet_part(&u, "Data");
+        let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+        let t = xml::parse(u.text(&table).as_bytes()).unwrap();
+        assert_eq!(t.attr("tableType"), None);
+        assert!(t.child("tableColumns").unwrap().kids("tableColumn").all(|c| c.attr("queryTableFieldId").is_none()));
+    }
+}
+
+#[test]
+fn a_query_table_with_a_prefixed_root_and_a_formatted_prolog_is_kept() {
+    let mut zip = Unpacked::new(&query_table_package()).parts;
+    let query = format!("<?xml version=\"1.0\"?>\n<q:queryTable xmlns:q=\"{NS_MAIN}\" name=\"ExternalData_1\" connectionId=\"1\"/>");
+    zip.insert("xl/queryTables/queryTable1.xml".to_string(), query.into_bytes());
+    let items: Vec<(&str, &[u8])> = zip.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (wb, rep) = read_xlsx(&make_zip(&items)).unwrap();
+    assert!(!rep.warnings.iter().any(|w| w.contains("query table")), "{:?}", rep.warnings);
+    assert!(wb.sheets[0].tables[0].query_table.is_some());
+}
+
+#[test]
+fn a_query_table_root_outside_the_spreadsheet_namespace_leaves_a_plain_table() {
+    let mut zip = Unpacked::new(&query_table_package()).parts;
+    zip.insert("xl/queryTables/queryTable1.xml".to_string(), br#"<?xml version="1.0"?><queryTable name="ExternalData_1"/>"#.to_vec());
+    let items: Vec<(&str, &[u8])> = zip.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (wb, rep) = read_xlsx(&make_zip(&items)).unwrap();
+    assert!(rep.warnings.iter().any(|w| w.contains("query table")), "{:?}", rep.warnings);
+    assert_eq!(wb.sheets[0].tables[0].table_type, None);
+}
+
+#[test]
+fn a_query_table_keeps_its_field_links_when_columns_move() {
+    let (mut wb, _) = read_xlsx(&query_table_package()).unwrap();
+    Arc::make_mut(&mut wb.sheets[0]).tables[0].columns.swap(0, 1);
+    let out = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&out);
+    u.assert_valid();
+    let sheet = sheet_part(&u, "Data");
+    let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+    let (_, query) = u.rels(&table).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/queryTable")).unwrap();
+    // Id is now the second column, Name the first: each field follows its column to the new id.
+    let text = u.text(&query);
+    assert!(text.contains("<queryTableField id=\"1\" name=\"Id\" tableColumnId=\"2\"/>"), "{text}");
+    assert!(text.contains("<queryTableField id=\"2\" name=\"Name\" tableColumnId=\"1\"/>"), "{text}");
+}
+
+#[test]
+fn a_prefixed_query_table_keeps_its_field_links_when_columns_move() {
+    let mut zip = Unpacked::new(&query_table_package()).parts;
+    let query = format!(
+        "<?xml version=\"1.0\"?>\n<q:queryTable xmlns:q=\"{NS_MAIN}\" name=\"ExternalData_1\" connectionId=\"1\"><q:queryTableRefresh nextId=\"3\"><q:queryTableFields count=\"2\"><q:queryTableField id=\"1\" name=\"Id\" tableColumnId=\"1\"/><q:queryTableField id=\"2\" name=\"Name\" tableColumnId=\"2\"/></q:queryTableFields></q:queryTableRefresh></q:queryTable>"
+    );
+    zip.insert("xl/queryTables/queryTable1.xml".to_string(), query.into_bytes());
+    let items: Vec<(&str, &[u8])> = zip.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (mut wb, _) = read_xlsx(&make_zip(&items)).unwrap();
+    Arc::make_mut(&mut wb.sheets[0]).tables[0].columns.swap(0, 1);
+    let out = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&out);
+    let sheet = sheet_part(&u, "Data");
+    let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+    let (_, query) = u.rels(&table).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/queryTable")).unwrap();
+    let text = u.text(&query);
+    assert!(text.contains("<q:queryTableField id=\"1\" name=\"Id\" tableColumnId=\"2\"/>"), "{text}");
+    assert!(text.contains("<q:queryTableField id=\"2\" name=\"Name\" tableColumnId=\"1\"/>"), "{text}");
+}
+
+#[test]
+fn query_table_field_remapping_leaves_extensions_untouched() {
+    let mut zip = Unpacked::new(&query_table_package()).parts;
+    let query = format!(
+        r#"<q:queryTable xmlns:q="{NS_MAIN}" xmlns:x="urn:example"><q:queryTableRefresh><q:queryTableFields count="2"><q:queryTableField id="1" tableColumnId="1"/><q:queryTableField id="2" tableColumnId="2"/><x:queryTableField id="77" tableColumnId="99"/><q:extLst><q:queryTableField id="88" tableColumnId="98"/></q:extLst></q:queryTableFields></q:queryTableRefresh><q:extLst><x:queryTableFields count="42"><x:queryTableField id="99" tableColumnId="97"/></x:queryTableFields><q:queryTableRefresh><q:queryTableFields count="41"><q:queryTableField id="98" tableColumnId="96"/></q:queryTableFields></q:queryTableRefresh></q:extLst></q:queryTable>"#
+    );
+    zip.insert("xl/queryTables/queryTable1.xml".to_string(), query.into_bytes());
+    let items: Vec<(&str, &[u8])> = zip.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (mut wb, _) = read_xlsx(&make_zip(&items)).unwrap();
+    Arc::make_mut(&mut wb.sheets[0]).tables[0].columns.pop();
+    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let sheet = sheet_part(&u, "Data");
+    let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+    let (_, query) = u.rels(&table).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/queryTable")).unwrap();
+    let text = u.text(&query);
+    assert!(text.contains(r#"<q:queryTableFields count="1">"#), "{text}");
+    assert!(!text.contains(r#"id="2" tableColumnId="2""#), "{text}");
+    for retained in [
+        r#"<x:queryTableField id="77" tableColumnId="99"/>"#,
+        r#"<q:queryTableField id="88" tableColumnId="98"/>"#,
+        r#"<x:queryTableFields count="42"><x:queryTableField id="99" tableColumnId="97"/></x:queryTableFields>"#,
+        r#"<q:queryTableFields count="41"><q:queryTableField id="98" tableColumnId="96"/></q:queryTableFields>"#,
+    ] {
+        assert!(text.contains(retained), "missing {retained}: {text}");
+    }
+}
+
+#[test]
+fn a_query_field_whose_column_is_gone_is_dropped_on_save() {
+    let (mut wb, _) = read_xlsx(&query_table_package()).unwrap();
+    Arc::make_mut(&mut wb.sheets[0]).tables[0].columns.pop();
+    let out = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&out);
+    u.assert_valid();
+    let sheet = sheet_part(&u, "Data");
+    let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+    let (_, query) = u.rels(&table).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/queryTable")).unwrap();
+    let text = u.text(&query);
+    assert!(text.contains("<queryTableField id=\"1\" name=\"Id\" tableColumnId=\"1\"/>"), "{text}");
+    assert!(!text.contains("name=\"Name\""), "{text}");
+    assert!(text.contains("<queryTableFields count=\"1\">"), "{text}");
+}
+
+#[test]
+fn a_query_field_with_single_quoted_attributes_follows_its_column() {
+    let mut zip = Unpacked::new(&query_table_package()).parts;
+    let query = String::from_utf8(zip["xl/queryTables/queryTable1.xml"].clone()).unwrap().replace('"', "'");
+    zip.insert("xl/queryTables/queryTable1.xml".to_string(), query.into_bytes());
+    let items: Vec<(&str, &[u8])> = zip.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let (mut wb, _) = read_xlsx(&make_zip(&items)).unwrap();
+    Arc::make_mut(&mut wb.sheets[0]).tables[0].columns.swap(0, 1);
+    let out = write_xlsx(&wb).unwrap();
+    let u = Unpacked::new(&out);
+    u.assert_valid();
+    let sheet = sheet_part(&u, "Data");
+    let (_, table) = u.rels(&sheet).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/table")).unwrap();
+    let (_, query) = u.rels(&table).into_iter().map(|r| (r.1, r.2)).find(|(ty, _)| ty.ends_with("/queryTable")).unwrap();
+    let text = u.text(&query);
+    assert!(text.contains("<queryTableField id=\"1\" name=\"Id\" tableColumnId=\"2\"/>"), "{text}");
+    assert!(text.contains("<queryTableField id=\"2\" name=\"Name\" tableColumnId=\"1\"/>"), "{text}");
+}
+
 /// Where a link with `target`, in a workbook read from `from`, points once saved into `to`.
 #[cfg(unix)]
 fn rebased(target: &str, from: &str, to: &str) -> String {
@@ -843,7 +1041,7 @@ fn a_slicer_cache_names_its_pivot_sheet_by_the_written_sheet_id() {
     more.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "More".into(), name: "P1".into() }],
+            pivots: vec![SlicerPivot { sheet: "More".into(), name: "P1".into(), id: None }],
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: SlicerCrossFilter::default(),
@@ -1346,7 +1544,7 @@ fn pivot_tables_sharing_a_cache_on_another_workbook_keep_one_cache() {
 }
 
 #[test]
-fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
+fn written_pivots_do_not_reuse_kept_cache_ids_or_names() {
     use gridcraft_core::{CellRef, Value};
     use gridcraft_model::{Cell, PivotField, PivotTable, PivotValue};
     let (mut wb, _) = read_xlsx(&ext_pivot_package(false, false, "externalLinkPath")).unwrap();
@@ -1357,7 +1555,7 @@ fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
             more.cells.set(CellRef::parse(a).unwrap(), Cell::value(v));
         }
         more.pivots.push(PivotTable {
-            name: "Ours".into(),
+            name: "eXt1".into(),
             source: "More!$D$1:$E$2".into(),
             anchor: CellRef::parse("H3").unwrap(),
             rows: vec![PivotField { source_col: "K".into(), ..Default::default() }],
@@ -1373,11 +1571,15 @@ fn written_pivot_caches_do_not_reuse_kept_cache_ids() {
     assert_ne!(caches[0].0, caches[1].0, "{caches:?}");
     let ours = written_pivot_tables(&u, "More");
     assert_eq!(ours.len(), 1);
+    assert_eq!(attr_of(&u.text(&ours[0]), "pivotTableDefinition", "name"), "eXt12");
     let id = attr_of(&u.text(&ours[0]), "pivotTableDefinition", "cacheId");
     assert_ne!(id, "1");
     assert!(caches.iter().any(|(i, part)| *i == id && *part == u.rels(&ours[0])[0].2), "{caches:?}");
     let (back, _) = read_xlsx(&saved).unwrap();
-    assert_eq!(back.sheet(1).unwrap().pivots.len(), 1);
+    assert_eq!(back.sheet(1).unwrap().pivots[0].name, "eXt12");
+    let kept = written_pivot_tables(&u, "Report");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(attr_of(&u.text(&kept[0]), "pivotTableDefinition", "name"), "Ext1");
     assert_eq!(written_pivot_tables(&Unpacked::new(&write_xlsx(&back).unwrap()), "Report").len(), 1);
 }
 
@@ -2186,7 +2388,7 @@ fn formatted_chart_xml() -> String {
 
 /// Sheets "Data" (with the chart in its drawing) and "Notes" (the cell the chart's title shows).
 /// `chart_rels` are the chart part's relationships.
-fn embedded_chart_package(chart: &str, chart_rels: &[(&str, &str, &str)]) -> Vec<u8> {
+fn embedded_chart_package(chart: impl AsRef<[u8]>, chart_rels: &[(&str, &str, &str)]) -> Vec<u8> {
     let workbook = format!(
         r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>"#
     );
@@ -2214,7 +2416,7 @@ fn embedded_chart_package(chart: &str, chart_rels: &[(&str, &str, &str)]) -> Vec
         ("xl/worksheets/_rels/sheet1.xml.rels", rels(&[("rId1", "drawing", "../drawings/drawing1.xml")]).as_bytes()),
         ("xl/drawings/drawing1.xml", drawing.as_bytes()),
         ("xl/drawings/_rels/drawing1.xml.rels", rels(&[("rId1", "chart", "../charts/chart1.xml")]).as_bytes()),
-        ("xl/charts/chart1.xml", chart.as_bytes()),
+        ("xl/charts/chart1.xml", chart.as_ref()),
         ("xl/charts/_rels/chart1.xml.rels", rels(chart_rels).as_bytes()),
         ("xl/charts/style1.xml", CHART_STYLE.as_bytes()),
         ("xl/charts/colors1.xml", CHART_COLORS.as_bytes()),
@@ -2262,6 +2464,58 @@ fn an_unedited_embedded_chart_keeps_its_xml_and_parts_on_save() {
     let again = Unpacked::new(&write_xlsx(&wb2).unwrap());
     again.assert_valid();
     assert_eq!(again.text(&written_chart(&again)), chart);
+}
+
+#[test]
+fn pivot_chart_keeps_its_cross_sheet_binding_when_the_table_is_renamed() {
+    use gridcraft_core::CellRef;
+    use gridcraft_model::PivotTable;
+
+    let old_link = "[Source.xlsx]'nOtEs'!sUmMaRy";
+    let new_link = "[Workbook.xlsx]'nOtEs'!summary2";
+    let source = format!("<c:pivotSource><c:name>{old_link}</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>");
+    let chart = formatted_chart_xml().replacen("<c:chart>", &source, 1);
+    let encoded = |chart: &str, utf16| {
+        if utf16 {
+            let xml = chart.replacen("UTF-8", "UTF-16", 1);
+            [0xFF, 0xFE].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
+        } else {
+            chart.as_bytes().to_vec()
+        }
+    };
+    for (utf16, edited) in [(false, false), (false, true), (true, false)] {
+        let input = embedded_chart_package(encoded(&chart, utf16), CHART_RELS);
+        let (mut wb, _) = read_xlsx(&input).unwrap();
+        for (si, name) in [(0, "Summary"), (1, "summary")] {
+            wb.sheet_mut(si).unwrap().pivots.push(PivotTable {
+                name: name.into(),
+                source: "Data!$A$1:$B$4".into(),
+                anchor: CellRef::parse("K3").unwrap(),
+                ..PivotTable::default()
+            });
+        }
+        if edited {
+            // Editing the chart sends it through the model writer instead of copying its XML.
+            wb.sheet_mut(0).unwrap().charts[0].title = Some("Edited chart".into());
+        }
+        let bytes = write_xlsx(&wb).unwrap();
+        let u = Unpacked::new(&bytes);
+        let part = written_chart(&u);
+        let raw = &u.parts[&part];
+        let xml = crate::xml::parse(raw).unwrap();
+        assert_eq!(xml.path(&["pivotSource", "name"]).unwrap().text, new_link);
+        if !edited {
+            assert_eq!(raw, &encoded(&chart.replacen(old_link, new_link, 1), utf16));
+            assert!(u.rels(&part).iter().any(|(id, _, target, _)| id == "rId1" && u.text(target) == CHART_STYLE));
+        }
+        let (back, report) = read_xlsx(&bytes).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let data = back.sheet(0).unwrap();
+        let notes = back.sheet(1).unwrap();
+        assert_eq!(data.pivots[0].name, "Summary");
+        assert_eq!(notes.pivots[0].name, "summary2");
+        assert_eq!(data.charts[0].pivot.as_deref(), Some("'nOtEs'!summary2"));
+    }
 }
 
 #[test]

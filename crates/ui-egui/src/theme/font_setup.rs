@@ -123,6 +123,26 @@ pub fn has_bold_face(ctx: &egui::Context, font_name: &str, italic: bool) -> bool
     ctx.fonts(|f| defs_have_bold_face(f.definitions(), font_name, italic))
 }
 
+/// Whether `defs` has a real italic primary face for `font_name` and `bold`: the italic family
+/// starts with a face that is neither the upright one of its weight nor the regular one, which a
+/// missing bold-italic file falls back to.
+pub fn defs_have_italic_face(defs: &FontDefinitions, font_name: &str, bold: bool) -> bool {
+    let first = |fam: &FontFamily| defs.families.get(fam).and_then(|c| c.first());
+    let italic_fam = cell_family(font_name, bold, true);
+    let Some(italic) = first(&italic_fam) else { return false };
+    [cell_family(font_name, bold, false), cell_family(font_name, false, false)]
+        .iter()
+        .all(|upright| *upright != italic_fam && first(upright) != Some(italic))
+}
+
+/// Whether italic text in `font_name` has to be drawn oblique because no italic face is drawn: an
+/// installed family without one ([`crate::fonts::is_slanted`]), or a built-in role whose italic
+/// family starts with an upright face (a web build without the Latin role faces, the serif and
+/// monospace roles). The text then keeps the upright face's advances, as imitated bold does.
+pub fn slants_italic(ctx: &egui::Context, font_name: &str, bold: bool) -> bool {
+    crate::fonts::is_slanted(font_name, bold) || !ctx.fonts(|f| defs_have_italic_face(f.definitions(), font_name, bold))
+}
+
 /// Resolves a built-in role to its OFL Latin face (`Carlito` or `Caladea`) in `latin_fonts`.
 fn craft_role_font_from(role: &str, latin_fonts: &[(&str, &str, &'static [u8])]) -> Option<FontData> {
     let (family, style) = match role {
@@ -801,5 +821,39 @@ mod font_binding_tests {
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         assert!(has_bold_face(&ctx, "Calibri", false));
         assert!(!has_bold_face(&ctx, "Calibri", true));
+    }
+
+    /// An italic family that starts with the upright or regular face is slanted; a real italic
+    /// face is drawn as it is.
+    #[test]
+    fn slants_italic_only_without_a_real_italic_face() {
+        let _g = crate::fonts::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::fonts::set_bound(always_bound());
+        let ctx = egui::Context::default();
+        let apply = |defs: &FontDefinitions| {
+            ctx.set_fonts(defs.clone());
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        };
+
+        let mut defs = pinned_font_definitions();
+        apply(&defs);
+        for name in ["Calibri", "Times New Roman", "Courier New"] {
+            assert!(slants_italic(&ctx, name, false) && slants_italic(&ctx, name, true), "{name}: no italic face, so slanted");
+        }
+
+        let sample = defs.font_data.values().next().cloned().expect("default font data");
+        for key in ["distinct-regular", "distinct-bold", "distinct-italic"] {
+            defs.font_data.insert(key.into(), sample.clone());
+        }
+        for (role, key) in [(CELL, "distinct-regular"), (CELL_BOLD, "distinct-bold"), (CELL_ITALIC, "distinct-italic")] {
+            defs.families.entry(FontFamily::Name(role.into())).or_default().insert(0, key.into());
+        }
+        // Bold italic without a face of its own falls back to the regular face, as
+        // `build_role_chain` does: drawn upright unless slanted.
+        defs.families.entry(FontFamily::Name(CELL_BOLD_ITALIC.into())).or_default().insert(0, "distinct-regular".into());
+        apply(&defs);
+        assert!(!slants_italic(&ctx, "Calibri", false), "a real italic face is drawn as it is");
+        assert!(slants_italic(&ctx, "Calibri", true), "bold italic drawn in the regular face is slanted");
+        assert!(slants_italic(&ctx, "Times New Roman", false), "the serif role has no italic family");
     }
 }
