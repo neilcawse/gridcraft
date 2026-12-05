@@ -210,3 +210,73 @@ fn a_kept_chart_does_not_plot_a_sheet_name_only_repair_gave() {
     let expected = chart.replace("'Sheet1 (2)'!$B$1:$B$3", "#REF!").replace("'Sheet1 (2)'!$A$1:$A$3", "#REF!").replace("'Sheet1 (2)'!$B$1", "#REF!");
     assert_kept(&s, "Kept", &expected);
 }
+
+/// Batch 18 cross-lane path: a worksheet holds a form control whose stored markers the writer
+/// can't reproduce from its anchor (a `to` offset past its column, ECMA-376 Part 1 §20.5.2.34),
+/// and a kept chart sheet named `Data (2)` plots it. Copying the sheet (the copy skips the kept
+/// tab's name and carries the markers under its control's fresh id), renaming the original (the
+/// kept chart follows; the control keeps its markers) and moving the copy save both controls with
+/// the stored markers and the chart sheet with the renamed qualifier, and all of it reopens.
+#[test]
+fn copy_rename_and_move_keep_control_markers_beside_a_kept_chart() {
+    use gridcraft_core::CellRef;
+    use gridcraft_model::{Anchor, AnchorMode, ControlKind, FormControl};
+    const STORED: &str = "<xdr:col>2</xdr:col><xdr:colOff>2000000</xdr:colOff>";
+    let zipped = |parts: &std::collections::BTreeMap<String, String>| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in parts {
+            zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let control_markers = |parts: &std::collections::BTreeMap<String, String>| {
+        parts.iter().filter(|(name, text)| name.starts_with("xl/worksheets/sheet") && text.contains(STORED)).count()
+    };
+    let markers_of = |s: &Session, sheet: &str| {
+        let wb = &s.doc().unwrap().wb;
+        let sh = wb.sheets.iter().find(|sh| sh.name == sheet).unwrap();
+        let [c] = sh.controls.as_slice() else { panic!("{sheet}: one control expected") };
+        (c.anchor, sh.control_placement(c.id, c.anchor).cloned())
+    };
+
+    // A button on Data, saved, then its far marker rewritten to overshoot column C.
+    let mut s = opened("Data (2)");
+    let mut wb = (*s.doc().unwrap().wb).clone();
+    let anchor = Anchor { cell: CellRef::new(1, 1), dx: 3.0, dy: 4.0, width: 300.0, height: 40.0, mode: AnchorMode::MoveOnly };
+    wb.sheet_mut(1).unwrap().controls.push(FormControl { id: 1, kind: ControlKind::Button, anchor, text: "Go".into(), ..Default::default() });
+    let mut saving = Session::new();
+    saving.add_document(crate::DocState::from_saved(wb, None, "kept".into(), crate::Trust::FromFile));
+    let mut parts = saved(&saving);
+    let sheet =
+        parts.iter().find(|(name, text)| name.starts_with("xl/worksheets/sheet") && text.contains("<to>")).map(|(name, _)| name.clone()).unwrap();
+    let text = &parts[&sheet];
+    let at = text.find("<to>").unwrap() + "<to>".len();
+    let end = at + text[at..].find("<xdr:row>").unwrap();
+    let patched = format!("{}{STORED}{}", &text[..at], &text[end..]);
+    parts.insert(sheet, patched);
+    assert_eq!(control_markers(&parts), 1);
+    s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&zipped(&parts))})).unwrap();
+    assert_eq!(names(&s), ["Sheet1", "Data"]);
+    let (stored_anchor, stored) = markers_of(&s, "Data");
+    assert!(stored.is_some(), "the opened control holds its file markers");
+
+    s.execute("sheet.move", json!({"sheet": "Data", "to": 2, "copy": true})).unwrap();
+    s.execute("sheet.rename", json!({"sheet": "Data", "name": "Sales"})).unwrap();
+    s.execute("sheet.move", json!({"sheet": "Data (3)", "to": 0})).unwrap();
+    assert_eq!(names(&s), ["Data (3)", "Sheet1", "Sales"]);
+    for sheet in ["Sales", "Data (3)"] {
+        assert_eq!(markers_of(&s, sheet), (stored_anchor, stored.clone()), "{sheet} before save");
+    }
+    let parts = saved(&s);
+    assert!(parts["xl/workbook.xml"].contains(r#"<sheet name="Data (2)""#), "{}", parts["xl/workbook.xml"]);
+    assert!(parts.values().any(|text| *text == chart_xml("Sales!", "Sales!")), "the kept chart plots Sales");
+    assert_eq!(control_markers(&parts), 2, "both controls save the stored markers");
+
+    s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&zipped(&parts))})).unwrap();
+    assert_eq!(names(&s), ["Data (3)", "Sheet1", "Sales"]);
+    for sheet in ["Sales", "Data (3)"] {
+        assert_eq!(markers_of(&s, sheet), (stored_anchor, stored.clone()), "{sheet} after reopen");
+    }
+    assert_kept(&s, "Data (2)", &chart_xml("Sales!", "Sales!"));
+}
