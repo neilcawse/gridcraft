@@ -287,7 +287,7 @@ fn read_cache(
     part: &str,
     sheet_name: &str,
     connections: &HashMap<u32, bool>,
-    resolve_sheet: &dyn Fn(&str) -> String,
+    resolve_sheet: &dyn Fn(&str) -> Option<String>,
 ) -> Option<CacheIn> {
     // A cache that can't be read loses its PivotTable: say so instead of dropping it silently.
     // An oversized cache is refused before it inflates, so warning and opening the rest is safe.
@@ -348,7 +348,16 @@ fn read_cache(
     let name = ws.and_then(|w| w.attr("name")).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let keep_parts = name.is_some();
     // worksheetSource@sheet is ST_Xstring (ECMA-376 Part 1 §18.10.1.95).
-    let sheet = ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()).map(resolve_sheet);
+    let sheet = match ws.and_then(|w| w.attr("sheet")).filter(|s| !s.is_empty()) {
+        Some(raw) => match resolve_sheet(raw) {
+            Some(sheet) => Some(sheet),
+            None => {
+                cx.warn("a PivotTable's source names a sheet missing before repair; kept as plain cells");
+                return None;
+            }
+        },
+        None => None,
+    };
     let repaired_sheet = ws
         .and_then(|w| w.attr("sheet"))
         .zip(sheet.as_deref())
@@ -441,7 +450,7 @@ fn read_cached_source(
     x: &El,
     src: Option<&El>,
     sheet_name: &str,
-    resolve_sheet: &dyn Fn(&str) -> String,
+    resolve_sheet: &dyn Fn(&str) -> Option<String>,
 ) -> Option<CacheIn> {
     let kind = match src.and_then(|s| s.attr("type")) {
         Some("scenario") => PivotCacheKind::Scenario,
@@ -550,7 +559,12 @@ fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCach
 /// A `consolidation` element: its page fields and ranges, each range's reference written as a
 /// worksheet source's (`Data!$A$1:$C$9`, or a defined name). `resolve_sheet` maps a stored
 /// `rangeSet@sheet` to the sheet's final name; an unqualified cell range is on `sheet_name`.
-fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str, resolve_sheet: &dyn Fn(&str) -> String) -> Option<PivotConsolidation> {
+fn read_consolidation(
+    cx: &mut Ctx<'_>,
+    c: Option<&El>,
+    sheet_name: &str,
+    resolve_sheet: &dyn Fn(&str) -> Option<String>,
+) -> Option<PivotConsolidation> {
     let Some(c) = c else {
         cx.warn("a PivotTable's consolidation source names no ranges; kept as plain cells");
         return None;
@@ -582,7 +596,16 @@ fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str, resolv
         // rangeSet/@sheet and @name are ST_Xstring (ECMA-376 Part 1, CT_RangeSet). The sheet names
         // one sheet as stored, so the import resolver decodes it (once) and maps it to that sheet's
         // name after any import repair; direct ranges and scoped names share the result.
-        let sheet = rs.attr("sheet").filter(|name| !name.is_empty()).map(resolve_sheet);
+        let sheet = match rs.attr("sheet").filter(|name| !name.is_empty()) {
+            Some(raw) => match resolve_sheet(raw) {
+                Some(sheet) => Some(sheet),
+                None => {
+                    cx.warn("a PivotTable's consolidation range names a sheet missing before repair; kept as plain cells");
+                    return None;
+                }
+            },
+            None => None,
+        };
         let source = match (rs.attr("name").map(str::trim).filter(|n| !n.is_empty()).map(decode_xstring), rs.attr("ref")) {
             (Some(n), _) => match sheet.as_deref() {
                 Some(s) => format!("{}!{n}", quote_sheet(s)),
@@ -749,7 +772,7 @@ pub fn read_pivots(
     sheet_part: &str,
     sheet_name: &str,
     sources: &mut Vec<ReadPivotSource>,
-    resolve_sheet: &dyn Fn(&str) -> String,
+    resolve_sheet: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SheetPivots, IoError> {
     let rels = cx.pkg.rels(sheet_part)?;
     let mut out = SheetPivots::default();

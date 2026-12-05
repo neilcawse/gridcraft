@@ -35,7 +35,10 @@ pub(crate) struct Base {
 /// imported sheets' names (a name Excel doesn't allow was repaired on import), and its named
 /// expressions.
 pub(crate) trait Sheets {
-    fn sheet(&self, written: &str) -> String;
+    /// The imported name of the sheet the document writes `written`; an error for a name no
+    /// sheet of the document has that repair gave another sheet, which the reference would
+    /// otherwise bind to.
+    fn sheet(&self, written: &str) -> Result<String, Unsupported>;
     /// Whether any sheet was imported under another name than the document gives it.
     fn repaired(&self) -> bool;
     /// Whether any named expression of the document spells `name` (lower case) in its name or
@@ -83,12 +86,27 @@ pub(crate) fn cell_formula(src: &str, sheets: &dyn Sheets) -> Result<String, Uns
     };
     match ns {
         "of" | "oooc" => translate(body, sheets, None),
-        // Excel's own syntax is imported as written, which can't follow a rename (a name that reads
-        // as a cell would read the cell): a formula using a renamed name keeps its saved result.
-        "msoxl" if body.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'))).any(|t| sheets.excel_name(t).is_some()) => {
-            Err(Unsupported("names Excel doesn't allow, written in Excel's syntax"))
+        "msoxl" => {
+            if body.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'))).any(|t| sheets.excel_name(t).is_some()) {
+                return Err(Unsupported("names Excel doesn't allow, written in Excel's syntax"));
+            }
+            // Excel-syntax references do not go through the OpenFormula bracket translator.
+            if sheets.repaired() {
+                use gridcraft_formula::lexer::{Tok, tokenize};
+                for token in tokenize(body).map_err(|_| Unsupported("malformed formula"))? {
+                    let Tok::Sheet(first, last) = token.tok else { continue };
+                    if first.starts_with('[') {
+                        continue;
+                    }
+                    for name in std::iter::once(first).chain(last) {
+                        if sheets.sheet(&name)? != name {
+                            return Err(Unsupported("a reference to a sheet whose name was repaired, written in Excel's syntax"));
+                        }
+                    }
+                }
+            }
+            Ok(body.to_string())
         }
-        "msoxl" => Ok(body.to_string()),
         _ => Err(Unsupported("formula syntax of another application")),
     }
 }
@@ -371,9 +389,9 @@ fn reference(s: &str, sheets: &dyn Sheets, base: Option<Base>) -> Result<String,
     let quote = |n: &str| n.replace('\'', "''");
     Ok(match (first_sheet, last_sheet) {
         (None, None) => address,
-        (Some(f), None) => format!("'{}'!{address}", quote(&sheets.sheet(&f))),
-        (Some(f), Some(l)) if f == l => format!("'{}'!{address}", quote(&sheets.sheet(&f))),
-        (Some(f), Some(l)) => format!("'{}:{}'!{address}", quote(&sheets.sheet(&f)), quote(&sheets.sheet(&l))),
+        (Some(f), None) => format!("'{}'!{address}", quote(&sheets.sheet(&f)?)),
+        (Some(f), Some(l)) if f == l => format!("'{}'!{address}", quote(&sheets.sheet(&f)?)),
+        (Some(f), Some(l)) => format!("'{}:{}'!{address}", quote(&sheets.sheet(&f)?), quote(&sheets.sheet(&l)?)),
         (None, Some(_)) => return Err(Unsupported("3-D reference without a first sheet")),
     })
 }
@@ -562,7 +580,7 @@ fn indirect_text(arg: &str, a1: Option<bool>, doc: &dyn Sheets) -> Result<String
         }
     }
     if let Some((sheet, rest)) = excel_sheet(&text) {
-        let kept = doc.sheet(&sheet);
+        let kept = doc.sheet(&sheet)?;
         return Ok(if kept == sheet { arg.to_string() } else { text_literal(&format!("'{}'!{rest}", kept.replace('\'', "''"))) });
     }
     if find_unquoted(&text, '.').is_none() {
@@ -589,7 +607,7 @@ fn text_literal(text: &str) -> String {
 /// no repair renamed, or text the formula computes when no sheet was repaired.
 fn address_sheet_kept(arg: &str, doc: &dyn Sheets) -> bool {
     let arg = arg.trim();
-    arg.is_empty() || string_literal(arg).map_or(!doc.repaired(), |name| doc.sheet(&name) == name)
+    arg.is_empty() || string_literal(arg).map_or(!doc.repaired(), |name| doc.sheet(&name).is_ok_and(|kept| kept == name))
 }
 
 /// The sheet Excel's `!` names in reference text (unquoted), and the text after the `!`.
@@ -1113,8 +1131,8 @@ mod tests {
 
     struct Same;
     impl Sheets for Same {
-        fn sheet(&self, written: &str) -> String {
-            if written == "Bad/Name" { "Bad_Name".into() } else { written.into() }
+        fn sheet(&self, written: &str) -> Result<String, Unsupported> {
+            Ok(if written == "Bad/Name" { "Bad_Name".into() } else { written.into() })
         }
         fn repaired(&self) -> bool {
             true
@@ -1213,8 +1231,8 @@ mod tests {
     fn mround_binding_avoids_the_documents_names() {
         struct Named;
         impl Sheets for Named {
-            fn sheet(&self, written: &str) -> String {
-                written.into()
+            fn sheet(&self, written: &str) -> Result<String, Unsupported> {
+                Ok(written.into())
             }
             fn repaired(&self) -> bool {
                 false
@@ -1241,8 +1259,8 @@ mod tests {
     fn indirect_of_address_follows_the_sheet_names_as_imported() {
         struct Plain;
         impl Sheets for Plain {
-            fn sheet(&self, written: &str) -> String {
-                written.into()
+            fn sheet(&self, written: &str) -> Result<String, Unsupported> {
+                Ok(written.into())
             }
             fn repaired(&self) -> bool {
                 false

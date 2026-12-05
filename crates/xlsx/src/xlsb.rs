@@ -286,7 +286,9 @@ pub fn read_xlsb(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.sheets.push(Arc::new(sheet));
     }
     import_defined_names(&book, &file_to_model, &mut wb);
-    crate::import_rules::follow_sheet_renames(&mut wb, &crate::import_rules::sheet_renames(&stored, &sheet_names));
+    if crate::import_rules::follow_sheet_renames(&mut wb, &stored, &sheet_names) {
+        report.warn(crate::import_rules::REPAIRED_ONLY);
+    }
     let external_links = package.external_links(&book).map_err(map_error)?;
     let (preserved, ordinal_map) = preserve_external_links(&external_links, &mut report);
     if let Some(preserved) = preserved {

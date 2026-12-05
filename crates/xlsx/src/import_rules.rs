@@ -164,26 +164,28 @@ pub(crate) fn stored_sheet_names_reserving<'a>(
 /// sheet already has is renamed too, but references to that name read the first sheet, so they
 /// stay. Of two forbidden names stored alike, references read the first ([`follow_sheet_renames`]
 /// renames in order, so the later pair finds nothing left to rename).
-pub(crate) fn sheet_renames<'a>(stored: &[(usize, &'a str)], repaired: &'a [String]) -> Vec<(&'a str, &'a str)> {
+fn sheet_renames<'a>(stored: &[(usize, &'a str)], repaired: &'a [String]) -> Vec<(&'a str, &'a str)> {
     stored.iter().zip(repaired).filter(|((_, old), _)| sheet_name_fault(old).is_some()).map(|(&(_, old), new)| (old, new.as_str())).collect()
 }
 
+/// Said once when a reference named a sheet the file doesn't have whose name repair gave another
+/// sheet ([`follow_sheet_renames`]).
+pub const REPAIRED_ONLY: &str = "Some formulas refer to a sheet the file doesn't have, under a name another sheet was given when it was repaired. GridCraft replaced those references with #REF! (#NAME? for a defined name of that sheet).";
+
 /// Repairs the sheet names of a workbook no reader here built (GridCraft's JSON format) as the
 /// readers do ([`stored_sheet_names`], later duplicates renamed), with every reference to a
-/// repaired sheet following it ([`follow_sheet_renames`]). Returns [`RENAMED`] when it renamed a
-/// sheet.
-pub fn repair_sheet_names(wb: &mut Workbook) -> Option<&'static str> {
-    let stored: Vec<(usize, &str)> = wb.sheets.iter().map(|s| s.name.as_str()).enumerate().collect();
-    let repaired = stored_sheet_names(&stored, Duplicates::Rename, &mut ReadReport::default()).ok().flatten()?;
-    let renames: Vec<(String, String)> = sheet_renames(&stored, &repaired).into_iter().map(|(old, new)| (old.to_owned(), new.to_owned())).collect();
-    for (sheet, name) in wb.sheets.iter_mut().zip(repaired) {
-        if sheet.name != name {
-            Arc::make_mut(sheet).name = name;
+/// repaired sheet following it ([`follow_sheet_renames`]). Returns what to say: [`RENAMED`] when
+/// it renamed a sheet, and [`REPAIRED_ONLY`] when a reference had to be replaced.
+pub fn repair_sheet_names(wb: &mut Workbook) -> Vec<&'static str> {
+    let stored: Vec<(usize, String)> = wb.sheets.iter().map(|s| s.name.clone()).enumerate().collect();
+    let stored: Vec<(usize, &str)> = stored.iter().map(|(i, name)| (*i, name.as_str())).collect();
+    let Some(repaired) = stored_sheet_names(&stored, Duplicates::Rename, &mut ReadReport::default()).ok().flatten() else { return vec![] };
+    for (sheet, name) in wb.sheets.iter_mut().zip(&repaired) {
+        if sheet.name != *name {
+            name.clone_into(&mut Arc::make_mut(sheet).name);
         }
     }
-    let renames: Vec<(&str, &str)> = renames.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
-    follow_sheet_renames(wb, &renames);
-    Some(RENAMED)
+    if follow_sheet_renames(wb, &stored, &repaired) { vec![RENAMED, REPAIRED_ONLY] } else { vec![RENAMED] }
 }
 
 /// Binary readers flatten local, span and external reference identities into formula text.
@@ -363,13 +365,40 @@ fn binary_qualifier_guard_distinguishes_formulas_from_literals_and_ranges() {
     }
 }
 
-/// Points imported references (cells, defined names and validations) at their repaired sheets.
-/// No new name is any stored name, so the renames don't chain.
-pub(crate) fn follow_sheet_renames(wb: &mut Workbook, renames: &[(&str, &str)]) {
-    if renames.is_empty() {
-        return;
+/// Points imported references (cells, defined names and validations) at the sheets `stored`
+/// names were repaired to (`repaired`). No new name is any stored name, so the renames don't
+/// chain. A reference naming no stored sheet but a name repair gave (`'Sheet1 (2)'` beside a
+/// renamed second `Sheet1`) named no sheet when it was written: it becomes `#REF!` (`#NAME?` for a
+/// sheet's defined name, `Sheet1 (2)!Rate`) instead of binding to that sheet. True when one did.
+pub(crate) fn follow_sheet_renames(wb: &mut Workbook, stored: &[(usize, &str)], repaired: &[String]) -> bool {
+    use gridcraft_core::CellError;
+    use gridcraft_formula::{Expr, SheetSel};
+    let renames = sheet_renames(stored, repaired);
+    let given: Vec<&str> =
+        stored.iter().zip(repaired).filter(|((_, old), new)| !old.eq_ignore_ascii_case(new)).map(|(_, new)| new.as_str()).collect();
+    if renames.is_empty() && given.is_empty() {
+        return false;
     }
-    wb.rewrite_references(&|_, e| renames.iter().fold(e, |e, &(old, new)| gridcraft_formula::adjust::rename_sheet(e, old, new)));
+    let only_given = |n: &str| given.iter().any(|g| g.eq_ignore_ascii_case(n)) && !stored.iter().any(|(_, s)| s.eq_ignore_ascii_case(n));
+    let unbound = std::cell::Cell::new(false);
+    wb.rewrite_references(&|_, e| {
+        let e = e.map(&mut |x| match x {
+            Expr::Ref(r)
+                if matches!(&r.sheet, SheetSel::Named(n) if only_given(n))
+                    || matches!(&r.sheet, SheetSel::Span(a, b) if !a.starts_with('[') && (only_given(a) || only_given(b))) =>
+            {
+                unbound.set(true);
+                Expr::Error(CellError::Ref)
+            }
+            Expr::Name(n) if n.rsplit_once('!').is_some_and(|(sheet, _)| only_given(sheet)) => {
+                unbound.set(true);
+                Expr::Error(CellError::Name)
+            }
+            other => other,
+        });
+        renames.iter().fold(e, |e, &(old, new)| gridcraft_formula::adjust::rename_sheet(e, old, new))
+    });
+    unbound.get()
 }
 
 /// A workbook whose file holds no worksheet to show (a chart-only workbook, which Excel opens)

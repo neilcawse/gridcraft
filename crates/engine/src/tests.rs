@@ -11548,6 +11548,7 @@ fn text_to_columns_keeps_a_mid_field_quote() {
     assert_eq!(v(&s, "B1"), Value::text("abc"));
 }
 
+mod kept_tab_names;
 mod seams;
 mod sheet_copy_names;
 mod sheet_copy_tables;

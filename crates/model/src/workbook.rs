@@ -1134,14 +1134,24 @@ impl Workbook {
         let Value::Text(text) = &cell.value else { return None };
         self.rich_texts.get(cell.rich).filter(|rich| rich.text_matches(text))
     }
-    /// A fresh sheet name `SheetN` not in use.
+    /// A fresh sheet name `SheetN` no tab holds ([`Workbook::tab_name_taken`]).
     pub fn next_sheet_name(&self) -> String {
-        (1..).map(|n| format!("Sheet{n}")).find(|n| self.sheet_index(n).is_none()).unwrap_or_else(|| "Sheet".into())
+        (1..).map(|n| format!("Sheet{n}")).find(|n| !self.tab_name_taken(n, None)).unwrap_or_else(|| "Sheet".into())
+    }
+    /// Whether a tab holds `name` (ASCII case-insensitive), other than worksheet `except`: a
+    /// worksheet, or a chart, dialog, macro or module sheet kept from the file
+    /// ([`crate::Preserved::sheets`]). Kept tabs are absent from `sheets` but share their names
+    /// (ISO/IEC 29500-1 §18.2.19, [MS-OI29500] §18.2.19 d), so every name GridCraft gives a new or
+    /// renamed sheet is checked against both; the writer leaves out a kept tab whose name a
+    /// worksheet took.
+    pub fn tab_name_taken(&self, name: &str, except: Option<usize>) -> bool {
+        self.sheet_index(name).is_some_and(|i| Some(i) != except)
+            || self.preserved.as_deref().is_some_and(|p| p.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)))
     }
     /// Validates a name a person gives a sheet (create, rename, a new sheet a command makes):
     /// [`sheet_name_fault`]'s rules, not `History` ("a reserved word Excel uses internally",
-    /// Microsoft's "Rename a worksheet"), unique (ASCII case-insensitive) unless it is `except`'s
-    /// own name.
+    /// Microsoft's "Rename a worksheet"), and no other tab's name, kept tabs included
+    /// ([`Workbook::tab_name_taken`]).
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
         self.sheet_name_rules(name, except, true)
     }
@@ -1158,9 +1168,7 @@ impl Workbook {
         if reserve_history && name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
         }
-        if let Some(i) = self.sheet_index(name)
-            && Some(i) != except
-        {
+        if self.tab_name_taken(name, except) {
             return Err("That name is already taken. Try a different one.".into());
         }
         Ok(())
@@ -1734,6 +1742,23 @@ mod tests {
         assert!(wb.check_sheet_name("a/b", None).is_err());
         assert!(wb.check_sheet_name(&"x".repeat(32), None).is_err());
         assert!(wb.check_sheet_name("Budget 2026", None).is_ok());
+    }
+
+    /// A kept tab's name (a chart, dialog or macro sheet GridCraft keeps as read) is taken: a
+    /// person can't give it to a worksheet, and a made-up name skips it. The worksheet being
+    /// renamed keeps its own name.
+    #[test]
+    fn kept_tab_names_are_taken() {
+        let mut wb = Workbook::new();
+        wb.preserved = Some(Arc::new(crate::Preserved {
+            sheets: vec![crate::PreservedSheet { name: "Sheet2".into(), kind: crate::PreservedSheetKind::Chart, ..Default::default() }],
+            ..Default::default()
+        }));
+        assert_eq!(wb.next_sheet_name(), "Sheet3");
+        assert!(wb.tab_name_taken("SHEET2", None) && wb.tab_name_taken("sheet1", None));
+        assert!(!wb.tab_name_taken("Sheet1", Some(0)) && !wb.tab_name_taken("Sheet3", None));
+        assert_eq!(wb.check_sheet_name("sheet2", Some(0)), Err("That name is already taken. Try a different one.".into()));
+        assert!(wb.check_sheet_name("Sheet1", Some(0)).is_ok());
     }
 
     /// One rule for every path: what the formats forbid is refused both for a typed name and

@@ -513,6 +513,36 @@ fn a_sheet_names_source_is_bound_to_that_sheet() {
 }
 
 #[test]
+fn a_pivot_source_cannot_bind_to_a_sheet_name_only_repair_gave() {
+    let bytes = scoped_package_with("Da?ta", true, r#"name="rData" sheet="Data""#);
+    let (wb, report) = read_xlsx(&bytes).unwrap();
+    assert_eq!(wb.sheets[1].name, "Data");
+    assert!(wb.sheets[0].pivots.is_empty(), "the file's cache did not name Da?ta");
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("sheet missing before repair")).count(), 1, "{:?}", report.warnings);
+}
+
+#[test]
+fn cache_rename_patches_only_the_source_and_shares_the_new_bytes() {
+    let original = cache(r#"<worksheetSource sheet='Data' name="rData"/>"#).replace(
+        "<cacheSource",
+        r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:e="urn:example"><mc:Choice Requires="e"><e:worksheetSource sheet="Other"/></mc:Choice><mc:Fallback/></mc:AlternateContent><cacheSource"#,
+    );
+    let (mut wb, _) = read_xlsx(&package_with_cache(&original, "OFFSET(Data!$A$1,0,0,3,2)")).unwrap();
+    let new = "L'été & <X>";
+    let sh = wb.sheet_mut(0).unwrap();
+    sh.name = new.into();
+    for pivot in &mut sh.pivots {
+        pivot.source = format!("{}!rData", gridcraft_core::quote_sheet(new));
+    }
+    crate::rename_kept_pivot_sources(&mut wb, "Data", new);
+    let kept = &wb.sheets[0].preserved.as_ref().unwrap().pivots;
+    let cache_bytes = |index: usize| &kept[index].parts.iter().find(|part| part.name.ends_with("pivotCacheDefinition1.xml")).unwrap().data;
+    let expected = original.replace("sheet='Data'", "sheet='L&apos;été &amp; &lt;X&gt;'");
+    assert_eq!(cache_bytes(0).as_ref(), expected.as_bytes());
+    assert!(std::sync::Arc::ptr_eq(cache_bytes(0), cache_bytes(1)));
+}
+
+#[test]
 fn pivot_source_sheet_escape_follows_repair() {
     let (wb, _) = read_xlsx(&scoped_package("D_x0001_ata", true)).unwrap();
     assert_eq!(wb.sheet(1).unwrap().name, "Data");

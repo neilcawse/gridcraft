@@ -347,7 +347,7 @@ pub(super) fn reachable_in<'a>(parts: &[PreservedPart], roots: impl Iterator<Ite
 
 /// The sheet names the formulas of a kept chart-kind part refer to; `None` when its XML doesn't
 /// parse. Parts without formulas (styles, colours) give none.
-fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
+pub(super) fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
     if !q.content_type.contains("chart") {
         return Some(vec![]);
     }
@@ -378,7 +378,7 @@ fn chart_formulas(el: &xml::El, out: &mut Vec<String>) {
 /// unquoted sheet name never starts with `#`.
 pub(crate) fn sheet_names_in(formula: &str) -> Vec<String> {
     let mut names = vec![];
-    let chars: Vec<char> = formula.chars().collect();
+    let chars: Vec<char> = formula.trim_start_matches('=').chars().collect();
     let at = |i: usize| chars.get(i).copied();
     let mut i = 0;
     while let Some(c) = at(i) {

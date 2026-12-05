@@ -79,6 +79,18 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         // Every reference into the deleted sheet becomes #REF!.
         cx.wb.rewrite_references(&|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order));
         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order))?;
+        // A PivotTable source naming the deleted sheet's name (`Data!rData`), which the formula
+        // rewrite leaves as a name, can't be found either: it becomes #REF! like a range source.
+        let on_deleted = |pt: &gridcraft_model::PivotTable| gridcraft_core::split_sheet(&pt.source).0.is_some_and(|s| s.eq_ignore_ascii_case(&name));
+        for si in 0..cx.wb.sheets.len() {
+            if !cx.wb.sheets[si].pivots.iter().any(on_deleted) {
+                continue;
+            }
+            let Some(sh) = cx.wb.sheet_mut(si) else { continue };
+            for pt in sh.pivots.iter_mut().filter(|pt| on_deleted(pt)) {
+                pt.source = gridcraft_core::CellError::Ref.as_str().to_owned();
+            }
+        }
         for &(si, c) in &forgotten {
             if let Some(cell) = cx.wb.sheet_mut(si).and_then(|sh| sh.cells.get_mut(c)) {
                 super::edit::forget_value(cell);
@@ -120,11 +132,26 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         cx.sheet_mut(i)?.name = name.clone();
         // Every reference the workbook holds follows the sheet.
         cx.wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
-        // A PivotChart follows its PivotTable's sheet. Only a sheet holding such a chart is
-        // copied, so the others stay shared with undo snapshots.
-        let on_old = |link: Option<&str>| link.and_then(crate::pivot::parse_chart_link).is_some_and(|(sheet, _)| sheet.eq_ignore_ascii_case(&old));
+        let on_old = |sheet: Option<String>| sheet.is_some_and(|s| s.eq_ignore_ascii_case(&old));
+        // A PivotTable source that names the sheet (`Data!$A$1:$C$9`, `Data!rData`) was rewritten
+        // above; one bound to a definition stays bound to it under the new text. A PivotChart and
+        // a slicer follow their PivotTable's sheet. Only a sheet holding one of these is copied,
+        // so the others stay shared with undo snapshots.
+        let stale_binding = |pt: &gridcraft_model::PivotTable| {
+            pt.binding.0.as_ref().is_some_and(|b| {
+                let (sheet, body) = gridcraft_core::split_sheet(&b.text);
+                b.text != pt.source && on_old(sheet) && pt.source == format!("{}!{body}", gridcraft_core::quote_sheet(&name))
+            })
+        };
+        let reaches = |sh: &Sheet| {
+            sh.pivots.iter().any(stale_binding)
+                || sh.charts.iter().any(|ch| on_old(ch.pivot.as_deref().and_then(crate::pivot::parse_chart_link).map(|(sheet, _)| sheet)))
+                || sh.slicers.iter().any(|sl| {
+                    matches!(&sl.source, gridcraft_model::SlicerSource::Pivot { pivots, .. } if pivots.iter().any(|p| p.sheet.eq_ignore_ascii_case(&old)))
+                })
+        };
         for si in 0..cx.wb.sheets.len() {
-            if !cx.wb.sheets.get(si).is_some_and(|sh| sh.charts.iter().any(|ch| on_old(ch.pivot.as_deref()))) {
+            if !cx.wb.sheets.get(si).is_some_and(|sh| reaches(sh)) {
                 continue;
             }
             let Some(sh) = cx.wb.sheet_mut(si) else { continue };
@@ -135,7 +162,6 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     ch.pivot = Some(crate::pivot::chart_link(&name, &pivot));
                 }
             }
-            // So does a slicer.
             for sl in sh.slicers.iter_mut() {
                 if let gridcraft_model::SlicerSource::Pivot { pivots, .. } = &mut sl.source {
                     for p in pivots.iter_mut().filter(|p| p.sheet.eq_ignore_ascii_case(&old)) {
@@ -143,19 +169,20 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     }
                 }
             }
-            // A PivotTable's source names the sheet (`Data!$A$1:$C$9`, `Data!rData`): it follows,
-            // still bound to what it was.
             for pt in sh.pivots.iter_mut() {
-                let (sheet, body) = gridcraft_core::split_sheet(&pt.source);
-                if sheet.is_some_and(|s| s.eq_ignore_ascii_case(&old)) {
-                    let source = format!("{}!{body}", gridcraft_core::quote_sheet(&name));
-                    if let Some(b) = pt.binding.0.as_mut().filter(|b| b.text == pt.source) {
-                        b.text.clone_from(&source);
-                    }
-                    pt.source = source;
+                if stale_binding(pt)
+                    && let Some(b) = pt.binding.0.as_mut()
+                {
+                    b.text.clone_from(&pt.source);
                 }
             }
         }
+        // Kept content: PivotTables kept as read whose source was renamed above, kept tabs'
+        // sheet-scoped names, and the chart formulas behind kept tabs (patched in place; one that
+        // can't be is left as read, and the save leaves that tab out).
+        gridcraft_xlsx::rename_kept_pivot_sources(&mut cx.wb, &old, &name);
+        gridcraft_xlsx::rewrite_kept_names(&mut cx.wb, |e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
+        gridcraft_xlsx::rename_kept_chart_refs(&mut cx.wb, &old, &name);
         crate::cmd::edit::rewrite_cell_links(&mut cx.wb, None, |_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name));
         for n in &cx.wb.names {
             if gridcraft_formula::parse_name(&n.formula).is_ok() {

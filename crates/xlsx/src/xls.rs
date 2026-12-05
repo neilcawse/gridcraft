@@ -154,7 +154,9 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
             legacy_grid,
         });
     }
-    crate::import_rules::follow_sheet_renames(&mut wb, &crate::import_rules::sheet_renames(&stored, &sheet_names));
+    if crate::import_rules::follow_sheet_renames(&mut wb, &stored, &sheet_names) {
+        report.warn(crate::import_rules::REPAIRED_ONLY);
+    }
     // Every .xls formula is a legacy (pre-dynamic-array) one: read with Excel's implicit `@`, like
     // an .xlsx formula without `cm`. Ctrl+Shift+Enter arrays are read as they are.
     let legacy = wb.sheets.iter().enumerate().map(|(si, s)| (si, legacy_cells(s))).collect();

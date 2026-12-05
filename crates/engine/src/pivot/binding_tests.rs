@@ -906,3 +906,128 @@ fn an_explicit_source_change_takes_what_reading_a_file_takes() {
     assert_eq!(current(&s).sheets[REPORT].pivots[0].source, "rData");
     assert_eq!(total(&mut current(&s)), Ok(FROM_DATA));
 }
+
+// ---------------------------------------------------------------- a source sheet's rename
+
+/// [`book`] with sheet Second (K/V with 501, 502) and PivotTables on Report and Second whose
+/// source is `Data!rData`, sharing one cache: saved and reopened, so both are kept as read.
+/// `rData` is the workbook's, or with `scoped` sheet Data's own, and refers to Data's A1:B3
+/// through `formula` (a range, or a formula such as `OFFSET(…)`).
+fn named_hosts(scoped: bool, formula: &str) -> Workbook {
+    let mut wb = book("rData", false);
+    if scoped {
+        wb.names[0].scope = Some(1);
+    }
+    let mut sh = Sheet::new("Second");
+    set_rows(&mut sh, [501.0, 502.0]);
+    wb.sheets.push(Arc::new(sh));
+    let pt = PivotTable { id: 2, name: "Q".into(), source: "Data!rData".into(), ..wb.sheets[REPORT].pivots[0].clone() };
+    Arc::make_mut(&mut wb.sheets[REPORT]).pivots[0].source = pt.source.clone();
+    Arc::make_mut(&mut wb.sheets[SECOND]).pivots.push(pt);
+    for si in [REPORT, SECOND] {
+        let binding = wb.bind_pivot_source("Data!rData", si);
+        assert!(binding.0.is_some());
+        Arc::make_mut(&mut wb.sheets[si]).pivots[0].binding = binding;
+        super::refresh(&mut wb, si, 0, true).unwrap();
+    }
+    let (bytes, warnings) = save_bytes_reported(&wb, "t.xlsx", FileKind::Xlsx).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The file as another producer could write it: the name refers to the cells by a formula.
+    let mut parts = parts(&bytes);
+    let book = parts.get_mut("xl/workbook.xml").unwrap();
+    assert!(book.contains(">Data!$A$1:$B$3</definedName>"), "{book}");
+    *book = book.replace(">Data!$A$1:$B$3</definedName>", &format!(">{formula}</definedName>"));
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in &parts {
+        zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, text.as_bytes()).unwrap();
+    }
+    let (back, _) = open_bytes("t.xlsx", &zip.finish().unwrap().into_inner()).unwrap();
+    let (written, warnings, back) = save_package(&back);
+    assert!(written.len() == 2 && written[0].cache == written[1].cache, "one cache: {written:?} {warnings:?}");
+    for si in [REPORT, SECOND] {
+        assert!(back.sheets[si].preserved.as_ref().is_some_and(|p| !p.pivots.is_empty()), "kept as read");
+    }
+    back
+}
+
+/// Two save-and-reopen cycles of `wb`: each writes both PivotTables (on Report and Second)
+/// through the kept path, sharing one cache whose source names `sheet`'s `rData`, with no
+/// warning. With `refreshes` (a name GridCraft can read the cells of), each reopened PivotTable
+/// refreshes from Data's data, and the PivotTables edited (so rebuilt from the model) save their
+/// source as the name, with no warning, and reopen to Data's data too.
+fn assert_kept_over(wb: &Workbook, sheet: &str, refreshes: bool, case: &str) {
+    let hosts = |wb: &Workbook| ["Report", "Second"].map(|n| wb.sheet_index(n).unwrap());
+    let mut wb = wb.clone();
+    for si in hosts(&wb) {
+        assert_eq!(wb.sheets[si].pivots[0].source, format!("{sheet}!rData"), "{case}");
+    }
+    if refreshes {
+        let (written, warnings, back) = save_package(&all_edited(wb.clone()));
+        let case = format!("{case}, rebuilt: {written:?} {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("PivotTable")), "{case}");
+        assert!(written.len() == 2 && written.iter().all(|p| p.source.contains(r#"name="rData""#)), "{case}");
+        for si in hosts(&back) {
+            assert_eq!(total_at(&mut back.clone(), si), Ok(FROM_DATA), "{case}");
+        }
+    }
+    for cycle in 0..2 {
+        let (written, warnings, back) = save_package(&wb);
+        let case = format!("{case}, cycle {cycle}: {written:?} {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("PivotTable")), "{case}");
+        assert_eq!(written.len(), 2, "{case}");
+        assert_eq!(written[0].cache, written[1].cache, "the shared cache is written once: {case}");
+        assert!(written[0].cache.contains("kept"), "through the kept path: {case}");
+        assert_eq!(written[0].source, format!(r#"<worksheetSource name="rData" sheet="{sheet}"/>"#), "{case}");
+        for si in hosts(&back) {
+            assert!(back.sheets[si].preserved.as_ref().is_some_and(|p| !p.pivots.is_empty()), "kept again: {case}");
+            if refreshes {
+                assert_eq!(total_at(&mut back.clone(), si), Ok(FROM_DATA), "after a native reopen: {case}");
+            }
+        }
+        wb = back;
+    }
+}
+
+/// Kept (and modelled) PivotTables sharing a cache over `Data!rData`, the workbook's name or
+/// Data's own, given by a range or by a formula: a rename, its undo and redo, and a move keep
+/// the source resolvable and saved under the sheet's name of the moment.
+#[test]
+fn kept_pivots_over_a_renamed_sheets_name_follow_rename_move_undo_and_redo() {
+    for (formula, refreshes) in [("Data!$A$1:$B$3", true), ("OFFSET(Data!$A$1,0,0,3,2)", false)] {
+        for scoped in [false, true] {
+            let case = format!("{formula}, scoped: {scoped}");
+            let mut s = rename_session(named_hosts(scoped, formula));
+            let current = |s: &crate::Session| (*s.doc().unwrap().wb).clone();
+            assert_kept_over(&current(&s), "Data", refreshes, &case);
+            s.execute("sheet.rename", json!({"sheet": "Data", "name": "Src"})).unwrap();
+            assert_kept_over(&current(&s), "Src", refreshes, &format!("{case}, renamed"));
+            s.execute("edit.undo", json!({})).unwrap();
+            assert_kept_over(&current(&s), "Data", refreshes, &format!("{case}, undone"));
+            s.execute("edit.redo", json!({})).unwrap();
+            assert_kept_over(&current(&s), "Src", refreshes, &format!("{case}, redone"));
+            s.execute("sheet.move", json!({"sheet": "Src", "to": 0})).unwrap();
+            assert_kept_over(&current(&s), "Src", refreshes, &format!("{case}, moved"));
+        }
+    }
+}
+
+/// Deleting the sheet a kept PivotTable's named source is on drops it with a warning, as deleting
+/// a worksheet source's sheet does.
+#[test]
+fn deleting_a_named_sources_sheet_drops_its_kept_pivots() {
+    for scoped in [false, true] {
+        let mut s = rename_session(named_hosts(scoped, "Data!$A$1:$B$3"));
+        s.execute("sheet.rename", json!({"sheet": "Data", "name": "Src"})).unwrap();
+        s.execute("home.deleteSheet", json!({"sheet": "Src"})).unwrap();
+        for sheet in ["Report", "Second"] {
+            let wb = &s.doc().unwrap().wb;
+            assert_eq!(wb.sheets[wb.sheet_index(sheet).unwrap()].pivots[0].source, "#REF!");
+        }
+        let (written, warnings, _) = save_package(&s.doc().unwrap().wb);
+        assert!(written.is_empty(), "scoped: {scoped}: {written:?}");
+        assert_eq!(warnings.iter().filter(|w| w.contains("was not saved")).count(), 2, "scoped: {scoped}: {warnings:?}");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_kept_over(&s.doc().unwrap().wb, "Src", true, "undo delete");
+    }
+}

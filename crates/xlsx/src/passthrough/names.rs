@@ -1,8 +1,9 @@
-//! The defined names scoped to kept sheets.
+//! What kept sheets name: their sheet-scoped defined names and the chart formulas behind them.
 //!
 //! A kept sheet is written back as it was, but its names are formulas over the workbook's own
 //! sheets and cells (`Rate` = `Data!$A$1`), and the kept macro cells call them. They are rewritten
-//! by the edits that move or rename what they name, as the workbook's own names are.
+//! by the edits that move or rename what they name, as the workbook's own names are. The series
+//! formulas of a kept chart sheet follow a worksheet's rename too.
 
 use gridcraft_formula::Expr;
 
@@ -34,4 +35,37 @@ pub fn rewrite_kept_names(wb: &mut Workbook, rewrite: impl Fn(Expr) -> Expr) {
             name.formula = formula;
         }
     }
+}
+
+/// After worksheet `old` of `wb` was renamed `new`: the chart formulas (`<c:f>`, ECMA-376 Part 1
+/// §21.2.2.65) behind kept tabs that name it name `new`, patched in place by the reader's repair
+/// patcher ([`super::repair_kept_chart_refs`]) so the rest of each part is kept byte for byte. A
+/// part that can't be patched safely is left as read; the save then leaves out the kept tabs
+/// whose charts plot it, with its warning, as it does for any kept chart plotting a sheet no
+/// longer in the workbook. Nothing is copied when no kept chart names `old`.
+pub fn rename_kept_chart_refs(wb: &mut Workbook, old: &str, new: &str) {
+    let Some(p) = wb.preserved.as_mut() else { return };
+    let names_old = |q: &gridcraft_model::PreservedPart| {
+        q.content_type.contains("chart") && super::write::plotted_sheets(q).is_none_or(|names| names.iter().any(|n| names_sheet(n, old)))
+    };
+    if p.sheets.is_empty() || !p.parts.iter().any(names_old) {
+        return;
+    }
+    super::repair_kept_chart_refs(Arc::make_mut(p), |a, b| {
+        if a.is_empty() || a.starts_with('[') {
+            return Ok(None);
+        }
+        let Some(b) = b else { return Ok(a.eq_ignore_ascii_case(old).then(|| super::sheet_prefix(new, None))) };
+        if !a.eq_ignore_ascii_case(old) && !b.eq_ignore_ascii_case(old) {
+            return Ok(None);
+        }
+        let end = |s: &str| if s.eq_ignore_ascii_case(old) { new.to_string() } else { s.to_string() };
+        Ok(Some(super::sheet_prefix(&end(a), Some(&end(b)))))
+    });
+}
+
+/// Whether a chart formula's sheet qualifier (`Data`, or a 3-D span `Jan:Mar`) names `sheet`.
+fn names_sheet(qualifier: &str, sheet: &str) -> bool {
+    qualifier.eq_ignore_ascii_case(sheet)
+        || qualifier.split_once(':').is_some_and(|(a, b)| a.eq_ignore_ascii_case(sheet) || b.eq_ignore_ascii_case(sheet))
 }

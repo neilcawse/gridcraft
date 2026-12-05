@@ -19,18 +19,30 @@ use crate::{IoError, ReadReport};
 struct SheetQualifiers<'a> {
     logical: HashMap<String, &'a str>,
     raw: HashMap<String, &'a str>,
-    /// A plain-language warning for each reference that names both a sheet and a 3-D span, by
-    /// its lower-cased spelling.
+    /// The names repair gave (lower-cased): no sheet of the file has them. A reference naming one
+    /// named no sheet when it was written, and stays unresolved.
+    repaired: HashSet<String>,
+    replaced: std::cell::Cell<bool>,
+    /// A warning for each ambiguous sheet/span spelling.
     ambiguous: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl<'a> SheetQualifiers<'a> {
     fn new(raw: &[(usize, &str)], decoded: &[String], names: &[&'a str]) -> Self {
-        let mut qualifiers = Self { logical: HashMap::with_capacity(names.len()), raw: HashMap::new(), ambiguous: Default::default() };
+        let mut qualifiers = Self {
+            logical: HashMap::with_capacity(names.len()),
+            raw: HashMap::new(),
+            repaired: HashSet::new(),
+            replaced: Default::default(),
+            ambiguous: Default::default(),
+        };
         for ((&(_, raw), decoded), &name) in raw.iter().zip(decoded).zip(names) {
             qualifiers.logical.entry(decoded.to_ascii_lowercase()).or_insert(name);
             if raw != decoded {
                 qualifiers.raw.entry(raw.to_ascii_lowercase()).or_insert(name);
+            }
+            if !name.eq_ignore_ascii_case(decoded) {
+                qualifiers.repaired.insert(name.to_ascii_lowercase());
             }
         }
         qualifiers
@@ -41,12 +53,36 @@ impl<'a> SheetQualifiers<'a> {
         self.logical.get(&key).or_else(|| self.raw.get(&key)).copied()
     }
 
+    /// Whether this spelling exists only because another sheet was repaired. Formula text can
+    /// use raw ST_Xstring spellings; typed attributes such as worksheetSource@sheet cannot.
+    fn repaired_only(&self, name: &str, formula: bool) -> bool {
+        if self.repaired.is_empty() {
+            return false;
+        }
+        let key = name.to_ascii_lowercase();
+        self.repaired.contains(&key) && !self.logical.contains_key(&key) && !(formula && self.raw.contains_key(&key))
+    }
+
+    fn reject_repaired_formula(&self, name: &str) -> bool {
+        let missing = self.repaired_only(name, true);
+        if missing {
+            self.replaced.set(true);
+        }
+        missing
+    }
+
     fn rewrite(&self, e: gridcraft_formula::Expr) -> gridcraft_formula::Expr {
+        use gridcraft_core::CellError;
         use gridcraft_formula::{Expr, SheetSel};
         e.map(&mut |node| match node {
             Expr::Ref(mut r) => {
                 match &mut r.sheet {
-                    SheetSel::Named(n) if !n.is_empty() && !n.starts_with('[') => self.rename(n),
+                    SheetSel::Named(n) if !n.is_empty() && !n.starts_with('[') => {
+                        if self.reject_repaired_formula(n) {
+                            return Expr::Error(CellError::Ref);
+                        }
+                        self.rename(n)
+                    }
                     SheetSel::Span(a, b) if !a.starts_with('[') => {
                         let full = format!("{a}:{b}");
                         let local = self.resolve(&full);
@@ -70,6 +106,8 @@ impl<'a> SheetQualifiers<'a> {
                             if !last.eq_ignore_ascii_case(b) {
                                 last.clone_into(b);
                             }
+                        } else if self.reject_repaired_formula(a) || self.reject_repaired_formula(b) {
+                            return Expr::Error(CellError::Ref);
                         }
                     }
                     _ => {}
@@ -77,6 +115,9 @@ impl<'a> SheetQualifiers<'a> {
                 Expr::Ref(r)
             }
             Expr::Name(n) => match n.rsplit_once('!') {
+                Some((sheet, _)) if !sheet.is_empty() && !sheet.starts_with('[') && self.reject_repaired_formula(sheet) => {
+                    Expr::Error(CellError::Name)
+                }
                 Some((sheet, rest)) if !sheet.is_empty() && !sheet.starts_with('[') => match self.resolve(sheet) {
                     Some(name) if !name.eq_ignore_ascii_case(sheet) => Expr::Name(format!("{name}!{rest}")),
                     _ => Expr::Name(n),
@@ -99,7 +140,7 @@ impl<'a> SheetQualifiers<'a> {
 impl SheetQualifiers<'_> {
     /// A chart qualifier's replacement, or an error when it cannot be made safe.
     fn chart_qualifier(&self, a: &str, b: Option<&str>) -> Result<Option<String>, ()> {
-        let prefix = |sheet: &str| format!("{}!", gridcraft_formula::quote_sheet(sheet));
+        use crate::passthrough::sheet_prefix;
         if a.is_empty() || a.starts_with('[') {
             return Ok(None);
         }
@@ -107,21 +148,22 @@ impl SheetQualifiers<'_> {
             let full = format!("{a}:{b}");
             let ends = self.resolve(a).zip(self.resolve(b));
             if let Some(local) = self.resolve(&full) {
-                return if ends.is_some() { Err(()) } else { Ok(Some(prefix(local))) };
+                return if ends.is_some() { Err(()) } else { Ok(Some(sheet_prefix(local, None))) };
+            }
+            if self.reject_repaired_formula(a) || self.reject_repaired_formula(b) {
+                return Ok(Some(String::new())); // Replace the whole chart formula with #REF!.
             }
             if let Some((first, last)) = ends
                 && (!first.eq_ignore_ascii_case(a) || !last.eq_ignore_ascii_case(b))
             {
-                let span = format!("{first}:{last}");
-                return Ok(Some(if gridcraft_core::sheet_needs_quotes(first) || gridcraft_core::sheet_needs_quotes(last) {
-                    format!("'{}'!", span.replace('\'', "''"))
-                } else {
-                    format!("{span}!")
-                }));
+                return Ok(Some(sheet_prefix(first, Some(last))));
             }
             Ok(None)
         } else {
-            Ok(self.resolve(a).filter(|n| !n.eq_ignore_ascii_case(a)).map(prefix))
+            if self.reject_repaired_formula(a) {
+                return Ok(Some(String::new()));
+            }
+            Ok(self.resolve(a).filter(|n| !n.eq_ignore_ascii_case(a)).map(|n| sheet_prefix(n, None)))
         }
     }
 }
@@ -736,9 +778,10 @@ pub fn read_xlsx<'a>(
         .then(|| SheetQualifiers::new(&raw, &decoded, &final_names));
     let resolve_pivot_sheet = |raw: &str| {
         let decoded = xml::decode_xstring(raw);
-        match qualifiers.as_ref().and_then(|q| q.logical.get(&decoded.to_ascii_lowercase())) {
-            Some(name) => (*name).to_owned(),
-            None => decoded,
+        match qualifiers.as_ref() {
+            Some(q) if q.repaired_only(&decoded, false) => None,
+            Some(q) => Some(q.logical.get(&decoded.to_ascii_lowercase()).map_or(decoded, |n| (*n).to_owned())),
+            None => Some(decoded),
         }
     };
     let mut kept_sheet_needs_sst = false;
@@ -979,6 +1022,9 @@ impl SheetQualifiers<'_> {
                     &format!(" Kept sheet {name:?} has a chart reference that could not follow the repair and will be left out on save."),
                 );
             }
+        }
+        if self.replaced.get() {
+            cx.warn(crate::import_rules::REPAIRED_ONLY);
         }
         let mut ambiguous: Vec<_> = self.ambiguous.borrow_mut().drain().collect();
         ambiguous.sort_unstable();
