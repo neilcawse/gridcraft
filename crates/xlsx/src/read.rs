@@ -609,7 +609,8 @@ pub fn read_xlsx<'a>(
         .collect();
     let decoded: Vec<String> = raw.iter().map(|&(_, name)| xml::decode_xstring(name)).collect();
     let stored: Vec<(usize, &str)> = raw.iter().zip(&decoded).map(|(&(i, _), name)| (i, name.as_str())).collect();
-    let repaired = crate::import_rules::stored_sheet_names(&stored, crate::import_rules::Duplicates::Rename, &mut cx.report).map_err(IoError::Format)?;
+    let repaired =
+        crate::import_rules::stored_sheet_names(&stored, crate::import_rules::Duplicates::Rename, &mut cx.report).map_err(IoError::Format)?;
     let final_names: Vec<&str> = repaired.as_ref().unwrap_or(&decoded).iter().map(String::as_str).collect();
     let mut worksheet_names = final_names.iter().copied();
     let mut kept_sheet_needs_sst = false;

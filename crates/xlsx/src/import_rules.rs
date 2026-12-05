@@ -133,7 +133,9 @@ pub(crate) fn stored_sheet_names(stored: &[(usize, &str)], duplicates: Duplicate
         return Ok(None);
     }
     report.warn(RENAMED);
-    Ok(Some(stored.iter().zip(&kept).map(|(&(i, name), &kept)| if kept { name.to_owned() } else { readable_sheet_name(&mut names, name, i) }).collect()))
+    Ok(Some(
+        stored.iter().zip(&kept).map(|(&(i, name), &kept)| if kept { name.to_owned() } else { readable_sheet_name(&mut names, name, i) }).collect(),
+    ))
 }
 
 /// The renames references follow after [`stored_sheet_names`] gave `stored` the names `repaired`:

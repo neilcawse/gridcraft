@@ -1,5 +1,5 @@
 //! One sheet-name rule on every path that names a sheet: commands (desktop, web, MCP and API
-//! all run `sheet.insert` and `sheet.rename`) refuse what the model rule forbids, and a
+//! all run `home.insertSheet` and `sheet.rename`) refuse what the model rule forbids, and a
 //! GridCraft JSON file's forbidden names are repaired on open as every other reader repairs them.
 
 use std::sync::Arc;
@@ -20,14 +20,14 @@ fn creating_or_renaming_a_sheet_refuses_what_the_rule_forbids_with_its_message()
     let mut s = s();
     for bad in FORBIDDEN {
         let expected = s.doc().unwrap().wb.check_sheet_name(bad, None).unwrap_err();
-        let err = s.execute("sheet.insert", json!({"name": bad})).unwrap_err().to_string();
+        let err = s.execute("home.insertSheet", json!({"name": bad})).unwrap_err().to_string();
         assert!(err.contains(&expected), "insert {bad:?}: {err}");
         let err = s.execute("sheet.rename", json!({"sheet": 0, "name": bad})).unwrap_err().to_string();
         assert!(err.contains(&expected), "rename {bad:?}: {err}");
     }
     let wb = &s.doc().unwrap().wb;
     assert_eq!(wb.sheets.iter().map(|sh| sh.name.as_str()).collect::<Vec<_>>(), ["Sheet1"], "nothing was created or renamed");
-    s.execute("sheet.insert", json!({"name": "it's"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "it's"})).unwrap();
     s.execute("sheet.rename", json!({"sheet": 0, "name": "Q1 2026"})).unwrap();
 }
 

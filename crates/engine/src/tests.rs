@@ -11909,13 +11909,14 @@ fn sheet_rename_renames_a_pivot_source() {
 }
 
 /// A defined name's references are on no sheet, whatever a sheet is called: inserting rows on
-/// a sheet named with a control character leaves a name's unqualified reference alone.
+/// a sheet named with a control character (which no command or reader gives a sheet any more,
+/// but a workbook built in code can hold) leaves a name's unqualified reference alone.
 #[test]
 fn names_are_on_no_sheet_whatever_the_sheet_is_called() {
     let mut s = s();
     s.execute("formulas.defineName", json!({"name": "Nm", "refersTo": "=$A$1"})).unwrap();
     let before = s.doc().unwrap().wb.names.iter().find(|n| n.name == "Nm").map(|n| n.formula.clone());
-    s.execute("sheet.rename", json!({"sheet": 0, "name": "\u{0}"})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().name = "\u{0}".into();
     s.execute("home.insertRows", json!({"rows": "1:1"})).unwrap();
     let after = s.doc().unwrap().wb.names.iter().find(|n| n.name == "Nm").map(|n| n.formula.clone());
     assert!(before.is_some());

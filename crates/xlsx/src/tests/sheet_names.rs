@@ -51,7 +51,8 @@ fn package(sheets: &[(&str, &str)], defined: &str) -> Vec<u8> {
     let rels: String = (1..=sheets.len())
         .map(|i| format!(r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#))
         .collect();
-    let rels = format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#);
+    let rels =
+        format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#);
     let bodies: Vec<(String, String)> = sheets
         .iter()
         .enumerate()
@@ -118,7 +119,7 @@ fn xlsx_sheet_names_the_formats_forbid_are_repaired_and_references_follow() {
     }
     assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_rules::RENAMED).count(), 1, "{:?}", report.warnings);
     let expected =
-        [("A1", "'Q1 (2)'!A1"), ("A2", "Edge!A1"), ("A3", "Data!A1"), ("A4", "SUM('Q1 (2)'!A1,Q1!A1)"), ("A5", "ab!A1"), ("A6", "E_x0041_!A1")];
+        [("A1", "'Q1 (2)'!A1"), ("A2", "Edge!A1"), ("A3", "Data!A1"), ("A4", "SUM('Q1 (2)'!A1,'Q1'!A1)"), ("A5", "ab!A1"), ("A6", "E_x0041_!A1")];
     for (a1, text) in expected {
         assert_eq!(formula(&wb, a1).as_deref(), Some(text), "{a1}");
     }
