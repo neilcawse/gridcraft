@@ -456,7 +456,7 @@ impl KeptReader {
         k
     }
 
-    fn content_type(&self, part: &str) -> Option<String> {
+    pub(crate) fn content_type(&self, part: &str) -> Option<String> {
         let key = normalize(part);
         if let Some(t) = self.overrides.get(&key) {
             return Some(t.clone());

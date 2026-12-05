@@ -3,9 +3,9 @@
 
 use std::fmt::Write as _;
 
-use gridcraft_model::{Anchor, ChildTransform, Color, Shape, ShapeKind, Theme};
+use gridcraft_model::{Anchor, ChildTransform, Color, Shape, ShapeKind};
 
-use super::xfrm;
+use super::{dml_color, shape_color_with_alpha, xfrm};
 use crate::tables::EMU_PER_PX;
 use crate::xml::El;
 
@@ -133,22 +133,50 @@ fn validate_line(sp: &El) -> Option<(i64, Color)> {
     if fill.children.len() != 1 {
         return None;
     }
-    let color = one(fill, "srgbClr")?;
-    if !only_attrs(color, &["val"]) || !only_children(color, &["alpha"]) {
+    let color = fill.children.first()?;
+    let expected_alpha = if width > 8 { 45_000 } else { 100_000 };
+    if !only_attrs(color, &["val"]) {
         return None;
     }
-    let expected_alpha = if width > 8 { 45_000 } else { 100_000 };
-    if color.children.is_empty() {
-        if expected_alpha != 100_000 {
-            return None;
+    match color.name.as_str() {
+        "srgbClr" if only_children(color, &["alpha"]) => {}
+        "schemeClr" if only_children(color, &["lumMod", "lumOff", "alpha"]) => {
+            // Accept exactly the HSL tint/shade that can be held by Color::Theme, plus the
+            // alpha below. Ignore neither arbitrary transforms nor their order.
+            let mut children = color.children.iter().filter(|c| c.name != "alpha");
+            if let Some(modifier) = children.next() {
+                let m = modifier.attr_i64("val")?;
+                if modifier.name != "lumMod"
+                    || !only_attrs(modifier, &["val"])
+                    || !modifier.children.is_empty()
+                    || !(0..100_000).contains(&m)
+                    || m % 100 != 0
+                {
+                    return None;
+                }
+                if let Some(offset) = children.next()
+                    && (offset.name != "lumOff"
+                        || !only_attrs(offset, &["val"])
+                        || !offset.children.is_empty()
+                        || offset.attr_i64("val")? != 100_000 - m)
+                {
+                    return None;
+                }
+                if children.next().is_some() {
+                    return None;
+                }
+            }
         }
-    } else {
-        let alpha = one(color, "alpha")?;
-        if !only_attrs(alpha, &["val"]) || !alpha.children.is_empty() || alpha.attr_i64("val")? != expected_alpha {
-            return None;
-        }
+        _ => return None,
     }
-    let line = Color::from_hex(color.attr("val")?)?;
+    if let Some(alpha) = color.child("alpha") {
+        if one(color, "alpha").is_none() || !only_attrs(alpha, &["val"]) || !alpha.children.is_empty() || alpha.attr_i64("val")? != expected_alpha {
+            return None;
+        }
+    } else if expected_alpha != 100_000 {
+        return None;
+    }
+    let line = dml_color(fill)?;
     Some((width, line))
 }
 
@@ -203,7 +231,7 @@ pub(super) fn read(obj: &El, anchor: Anchor, grouped: bool) -> Option<Shape> {
 
 /// Invalid/native out-of-range data uses the existing rectangle fallback. A successful
 /// result is complete before it is appended, so malformed points never yield half a stroke.
-pub(super) fn write(shape: &Shape, theme: &Theme, (id, name): (usize, Option<&str>), transform: ChildTransform) -> Option<String> {
+pub(super) fn write(shape: &Shape, (id, name): (usize, Option<&str>), transform: ChildTransform) -> Option<String> {
     if shape.kind != ShapeKind::Ink || shape.format.no_line {
         return None;
     }
@@ -235,7 +263,7 @@ pub(super) fn write(shape: &Shape, theme: &Theme, (id, name): (usize, Option<&st
     if points.len() < 2 {
         return None;
     }
-    let [r, g, b] = shape.line.resolve(theme)?;
+    let color = shape_color_with_alpha(shape.line, width > 8)?;
     let mut xml = format!(
         "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>{}<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:pathLst><a:path w=\"{w}\" h=\"{h}\" fill=\"none\">",
         name.map_or_else(|| format!("Ink {id}"), super::esc_attr),
@@ -247,12 +275,8 @@ pub(super) fn write(shape: &Shape, theme: &Theme, (id, name): (usize, Option<&st
     }
     let _ = write!(
         xml,
-        "</a:path></a:pathLst></a:custGeom><a:noFill/><a:ln w=\"{}\" cap=\"flat\"><a:solidFill><a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\">",
+        "</a:path></a:pathLst></a:custGeom><a:noFill/><a:ln w=\"{}\" cap=\"flat\"><a:solidFill>{color}</a:solidFill><a:miter/></a:ln></xdr:spPr></xdr:sp>",
         width as i64 * EMU_PER_PX as i64
     );
-    if width > 8 {
-        xml.push_str("<a:alpha val=\"45000\"/>");
-    }
-    xml.push_str("</a:srgbClr></a:solidFill><a:miter/></a:ln></xdr:spPr></xdr:sp>");
     Some(xml)
 }

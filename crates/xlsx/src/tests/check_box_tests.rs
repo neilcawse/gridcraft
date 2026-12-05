@@ -124,6 +124,34 @@ fn saved_check_boxes_write_state_link_shading_and_caption_in_both_parts() {
     }
 }
 
+#[test]
+fn x101_legacy_checkbox_defaults_survive_modern_entry() {
+    let original = legacy_check_boxes(false);
+    let vml_part = "xl/drawings/vmlDrawing1.vml";
+    let vml = text(&mut Package::open(&original).unwrap(), vml_part)
+        .replacen("id=\"GC Check 1\" o:spid=\"_x0000_s1025\"", "id=\"_x0000_s1025\"", 1)
+        .replacen("<x:NoThreeD/>", "<x:NoThreeD/><x:LockText>False</x:LockText>", 1);
+    let (wb, _) = read_xlsx(&replace_part(&original, vml_part, &vml)).unwrap();
+    let c = &wb.sheet(0).unwrap().controls[0];
+    assert!(c.name.is_empty());
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let saved = back.sheet(0).unwrap();
+    assert!(saved.shapes.is_empty(), "the DrawingML control stand-in is not another shape");
+    let b = &saved.controls[0];
+    assert_eq!(c.name, b.name);
+    assert_eq!(c.check_lock_text, b.check_lock_text);
+    assert_eq!(c.check_sheet_auto_flags, b.check_sheet_auto_flags);
+    assert_eq!(c.check_vml_lock_text, b.check_vml_lock_text);
+}
+
+#[test]
+fn x101_generated_checkbox_vml_is_the_default_look() {
+    let mut wb = Workbook::default();
+    wb.sheet_mut(0).unwrap().controls.push(FormControl { id: 1, kind: ControlKind::Check, ..Default::default() });
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheet(0).unwrap().controls[0].check_vml_look, None);
+}
+
 /// A changed state, caption and link are what the next save writes, and read back.
 #[test]
 fn edited_check_boxes_save_their_new_state() {

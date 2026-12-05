@@ -222,6 +222,7 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     for (a, n) in sh.object_anchors_mut().zip(new_anchors) {
         *a = n;
     }
+    sh.discard_stale_control_files();
     drawing_files.retain(|&r, file| {
         let Some(anchor) = sh.raw_drawing_anchor(r) else { return false };
         file.anchor = anchor;
@@ -443,7 +444,7 @@ pub(crate) fn follow_line_changes(
 /// box the user sees has moved.
 pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbook, wb: &mut gridcraft_model::Workbook, shifted: &[u64]) {
     for si in 0..wb.sheets.len() {
-        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty()) else { continue };
+        let Some(after) = wb.sheets.get(si).filter(|sh| !sh.drawing_files.is_empty() || !sh.control_files.is_empty()) else { continue };
         let uid = after.uid.get();
         let Some(before) = old.sheets.get(si).filter(|sh| sh.uid.get() == uid).or_else(|| old.sheets.iter().find(|sh| sh.uid.get() == uid)) else {
             continue;
@@ -463,6 +464,14 @@ pub(crate) fn discard_placement_after_line_changes(old: &gridcraft_model::Workbo
         }
         let rows = changed_lines(&before.rows, &after.rows, (before.default_row_height, after.default_row_height), MAX_ROWS);
         let cols = changed_lines(&before.cols, &after.cols, (before.default_col_width, after.default_col_width), MAX_COLS);
+        if !after.control_files.is_empty() && (!rows.is_empty() || !cols.is_empty()) {
+            // A fixed control can still depend on the original grid even when its own cell and
+            // offsets compare equal. Do not reuse imported markers after a grid edit.
+            if let Some(sh) = wb.sheet_mut(si) {
+                sh.control_files.clear();
+            }
+        }
+        let Some(after) = wb.sheets.get(si) else { continue };
         if rows.is_empty() && cols.is_empty() {
             continue;
         }

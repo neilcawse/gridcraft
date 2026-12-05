@@ -396,6 +396,17 @@ fn missing_ctrl_prop_fields_fall_back_individually_to_vml() {
 }
 
 #[test]
+fn x101_drop_down_does_not_import_vml_scroll_limits_as_model_values() {
+    let legacy = vml("Drop", "4").replace("<x:Max>0</x:Max>", "<x:Max>10</x:Max>");
+    let (wb, _) = read_xlsx(&hanson_with(4, None, Some(&legacy), None)).unwrap();
+    let c = only_control(&wb);
+    assert_eq!((c.max, c.page, c.selected), (100, 10, 4));
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let b = only_control(&back);
+    assert_eq!((b.max, b.page, b.selected, b.drop_lines), (c.max, c.page, c.selected, c.drop_lines));
+}
+
+#[test]
 fn hidden_unrelated_drawing_is_not_a_control_proxy_by_id_alone() {
     let d = drawing("_x0000_s1026", true)
         .replace("id=\"3\" name=\"Note box\"", "id=\"1026\" hidden=\"1\" name=\"Note box\"")

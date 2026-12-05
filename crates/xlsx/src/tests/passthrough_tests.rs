@@ -1855,6 +1855,46 @@ fn sheet_document_tasks_survive_a_save() {
 }
 
 #[test]
+fn x101_picture_uses_opc_override_for_nonstandard_part_suffix() {
+    x101_image_mime("image/x-emf", b"emf", "image/x-emf");
+}
+
+#[test]
+fn x101_picture_with_generic_type_uses_its_jpeg_signature() {
+    x101_image_mime("image/unknown", b"\xff\xd8\xff\xe0\x00\x10JFIF\0", "image/jpeg");
+}
+
+fn x101_image_mime(declared: &str, payload: &[u8], mime: &str) {
+    use gridcraft_model::{Anchor, Image, Workbook};
+    let mut wb = Workbook::default();
+    wb.sheet_mut(0).unwrap().images.push(Image {
+        id: 1,
+        anchor: Anchor { width: 20.0, height: 20.0, ..Default::default() },
+        data: payload.to_vec().into(),
+        mime: "image/png".into(),
+        alt: String::new(),
+    });
+    let mut u = Unpacked::new(&write_xlsx(&wb).unwrap());
+    let data = u.parts.remove("xl/media/image1.png").unwrap();
+    u.parts.insert("xl/media/image1.img".into(), data);
+    let rels = u.parts.get_mut("xl/drawings/_rels/drawing1.xml.rels").unwrap();
+    *rels = String::from_utf8_lossy(rels).replace("image1.png", "image1.img").into_bytes();
+    let ct = u.parts.get_mut("[Content_Types].xml").unwrap();
+    *ct = String::from_utf8_lossy(ct).replace("</Types>", &format!("<Default Extension=\"img\" ContentType=\"image/png\"/><Override PartName=\"/xl/media/image1.img\" ContentType=\"{declared}\"/></Types>")).into_bytes();
+    if declared == "image/unknown" {
+        *ct = String::from_utf8_lossy(ct).replace("<Default Extension=\"img\" ContentType=\"image/png\"/>", "").into_bytes();
+    }
+    let bytes = make_zip(&u.parts.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect::<Vec<_>>());
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    for book in [&wb, &back] {
+        let pic = &book.sheet(0).unwrap().images[0];
+        assert_eq!(pic.mime, mime);
+        assert_eq!(pic.data.as_slice(), payload);
+    }
+}
+
+#[test]
 fn svg_blip_picture_round_trips_both_raster_and_svg() {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-fallback";
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>"#;

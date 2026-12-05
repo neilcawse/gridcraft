@@ -108,23 +108,57 @@ impl DrawingSnap {
         compare(&self.controls, &b.controls, sheet, "control", d);
         compare(&self.proxies, &b.proxies, sheet, "kept control stand-in", d);
         if self.order != b.order {
-            d.push(|| format!("{sheet}: drawing order changed"));
+            d.push(|| format!("{sheet}: drawing order changed: order"));
         }
     }
 }
 
-fn compare<T: PartialEq>(a: &[T], b: &[T], sheet: &str, kind: &str, d: &mut Diffs) {
+fn compare<T: DrawingFields>(a: &[T], b: &[T], sheet: &str, kind: &str, d: &mut Diffs) {
     for i in 0..a.len().max(b.len()) {
-        if a.get(i) != b.get(i) {
-            let change = if i >= a.len() {
-                "gained"
-            } else if i >= b.len() {
-                "lost"
-            } else {
-                "changed"
-            };
-            d.push(|| format!("{sheet}: {kind} {} {change}", i + 1));
+        match (a.get(i), b.get(i)) {
+            (Some(a), Some(b)) if a != b => d.push(|| {
+                let mut fields = Vec::new();
+                a.differing_fields(b, &mut fields);
+                format!("{sheet}: {kind} {} changed: {}", i + 1, fields.join(", "))
+            }),
+            (Some(_), None) => d.push(|| format!("{sheet}: {kind} {} lost", i + 1)),
+            (None, Some(_)) => d.push(|| format!("{sheet}: {kind} {} gained", i + 1)),
+            _ => {}
         }
+    }
+}
+
+// Whole-value equality still decides whether to count a difference. The field walk is only
+// for the bounded examples, and never copies pixel data or includes workbook contents.
+trait DrawingFields: PartialEq {
+    fn differing_fields(&self, b: &Self, fields: &mut Vec<&'static str>);
+}
+
+macro_rules! drawing_fields {
+    ($ty:ty: $($($f:ident).+),+ $(,)?) => {
+        impl DrawingFields for $ty {
+            fn differing_fields(&self, b: &Self, fields: &mut Vec<&'static str>) {
+                $(if self.$($f).+ != b.$($f).+ {
+                    fields.push(drawing_fields!(@name $($f).+));
+                })+
+            }
+        }
+    };
+    (@name $head:ident $(.$tail:ident)*) => { concat!(stringify!($head) $(, ".", stringify!($tail))*) };
+}
+
+drawing_fields!(Anchor: cell, dx, dy, width, height, mode);
+drawing_fields!(Shape: kind, anchor, fill, line, text, format.no_line, format.font_size, format.bold, format.italic, format.font, format.text_color,
+    format.text_outline, format.text_shadow, format.align, format.anchor, format.rtl, format.left_indent, rotation);
+drawing_fields!(Image: anchor, data, mime, alt);
+drawing_fields!(DrawingGroup: name, anchor, child_offset, child_extent, flip, rotation, member_rotations, members);
+drawing_fields!(FormControl: kind, anchor, name, text, link, value, min, max, step, page, horizontal, action, print, locked, list_range, selected,
+    drop_lines, drop_style, drop_display, drop_vml_display, checked, no_three_d, check_lock_text, check_vml_lock_text, check_vml_wrap_tight,
+    check_vml_look, check_sheet_auto_flags, kept_macro, caption_markup);
+
+impl DrawingFields for drawing_xml::AnchorKey {
+    fn differing_fields(&self, _: &Self, fields: &mut Vec<&'static str>) {
+        fields.push("anchor");
     }
 }
 
@@ -183,8 +217,6 @@ mod tests {
         before.diff(&snap(4, 41, true, 90.), "Shapes", &mut d);
         let d = d.done();
         assert_eq!(d.diffs, 3);
-        for object in ["shape", "picture", "group"] {
-            assert!(d.examples.iter().any(|e| e.contains(object)));
-        }
+        assert_eq!(d.examples, ["Shapes: shape 1 changed: rotation", "Shapes: picture 1 changed: data", "Shapes: group 1 changed: members"]);
     }
 }

@@ -564,6 +564,17 @@ fn a_coloured_equation_without_office_math_keeps_its_frame_ink() {
 }
 
 #[test]
+fn x101_equation_frame_ink_keeps_its_theme_binding() {
+    let ink = Color::Theme(0, 0);
+    let wb = book(vec![equation(1, "B2", "a+b", ink), equation(2, "B6", r"\begin{CD} A @>f>> B \end{CD}", ink)]);
+    let bytes = write_xlsx(&wb).unwrap();
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let back = shapes(&back);
+    assert_eq!(back.len(), 2);
+    assert!(back.iter().all(|s| s.kind == ShapeKind::Equation && s.line == ink));
+}
+
+#[test]
 fn nested_colours_keep_the_frame_ink_through_save_and_reopen() {
     // The combined round trip: the uncoloured parts (`b`, `+d`) take the frame's ink, so saving
     // and reopening, twice, must leave that ink as it was rather than the source's green.

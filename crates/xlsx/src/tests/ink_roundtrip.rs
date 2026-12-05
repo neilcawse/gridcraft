@@ -51,6 +51,18 @@ fn has_caption(element: &El) -> bool {
 }
 
 #[test]
+fn x101_ink_keeps_a_live_theme_line_color_and_alpha() {
+    let mut wb = read_drawing(&drawing());
+    let ink = &mut wb.sheet_mut(0).unwrap().shapes[0];
+    ink.line = Color::Theme(4, 300);
+    ink.fill = Color::Rgb(12 << 16);
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let ink = &back.sheet(0).unwrap().shapes[0];
+    assert_eq!(ink.kind, ShapeKind::Ink);
+    assert_eq!(ink.line, Color::Theme(4, 300));
+}
+
+#[test]
 fn exported_ink_has_a_visible_unfilled_path_and_correct_stroke() {
     let mut sheet = Sheet::new("Ink");
     for (id, width) in [(1, 3), (2, 12)] {
