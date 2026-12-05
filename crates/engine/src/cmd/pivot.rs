@@ -280,4 +280,6 @@ fn find_pivot(s: &Session, p: &Json) -> Result<(usize, usize)> {
 }
 
 #[cfg(test)]
+mod cached_tests;
+#[cfg(test)]
 mod tests;

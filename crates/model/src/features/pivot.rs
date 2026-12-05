@@ -257,6 +257,103 @@ pub struct PivotTable {
     /// XLSX import provenance, independent of subsequent source edits.
     #[serde(skip)]
     pub had_x14_cache_id: X14CacheId,
+    /// A source that is not a worksheet list (consolidation ranges or scenarios), with the cache
+    /// the report was last computed from. `source` is empty for such a PivotTable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached: Option<PivotCachedSource>,
+}
+
+/// A PivotTable source other than a worksheet list, with its pivot cache: the fields and the
+/// records the report was last computed from (ECMA-376 Part 1 §18.10.1.67 `cacheSource`,
+/// §18.10.1.68 `pivotCacheRecords`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PivotCachedSource {
+    pub kind: PivotCacheKind,
+    /// The cache fields, in cache order (records hold one value per field).
+    pub fields: Vec<PivotCacheField>,
+    /// The records (one value per field), shared between workbook clones; `None` when the file
+    /// didn't save them (`saveData="0"`), so the report can't be recomputed.
+    pub records: Option<std::sync::Arc<Vec<Vec<Value>>>>,
+}
+
+/// What a cached PivotTable source stands for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PivotCacheKind {
+    /// Multiple consolidation ranges (`cacheSource type="consolidation"`).
+    Consolidation(PivotConsolidation),
+    /// A scenario PivotTable report of the Scenario Manager (`cacheSource type="scenario"`).
+    Scenario,
+}
+
+/// Consolidation ranges (ECMA-376 Part 1 §18.10.1.21 `consolidation`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotConsolidation {
+    /// `autoPage`: the page field was created from the ranges ("Create a single page field for
+    /// me") rather than named by the user.
+    pub auto_page: bool,
+    /// Item names of each user page field (`pages`), Page1 first.
+    pub pages: Vec<Vec<String>>,
+    pub ranges: Vec<PivotRangeSet>,
+}
+
+/// One consolidation range (§18.10.1.77 `rangeSet`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotRangeSet {
+    /// Reference text, like a worksheet source's: `Data!$A$1:$C$9`, or a defined name (`rData`,
+    /// `Data!rData`). Structural edits rewrite it ([`crate::Workbook::rewrite_references`]).
+    pub source: String,
+    /// The item of each page field (`i1`..`i4`) this range belongs to; `None` for none.
+    pub items: Vec<Option<u32>>,
+}
+
+/// A cache field: its name and shared items, in the file's order (§18.10.1.3, §18.10.1.90).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotCacheField {
+    pub name: String,
+    pub items: Vec<Value>,
+}
+
+impl PivotTable {
+    /// The consolidation ranges of a PivotTable made from them; empty for any other source.
+    pub fn consolidation_ranges(&self) -> &[PivotRangeSet] {
+        match self.cached.as_ref().map(|c| &c.kind) {
+            Some(PivotCacheKind::Consolidation(c)) => &c.ranges,
+            _ => &[],
+        }
+    }
+}
+
+impl PivotCachedSource {
+    /// Sets new records, with each field's shared items rebuilt from them: its distinct values
+    /// in order of first appearance.
+    pub fn set_records(&mut self, records: Vec<Vec<Value>>) {
+        #[derive(PartialEq, Eq, Hash)]
+        enum Key<'a> {
+            Number(u64),
+            Text(&'a str),
+            Other(String),
+        }
+        // Blanks, booleans and errors are few distinct values; their debug text keys them.
+        for (i, f) in self.fields.iter_mut().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            f.items = records
+                .iter()
+                .filter_map(|r| r.get(i))
+                .filter(|v| {
+                    seen.insert(match v {
+                        Value::Number(n) => Key::Number(n.to_bits()),
+                        Value::Text(t) => Key::Text(t.as_ref()),
+                        other => Key::Other(format!("{other:?}")),
+                    })
+                })
+                .cloned()
+                .collect();
+        }
+        self.records = Some(std::sync::Arc::new(records));
+    }
 }
 
 /// The definition an imported PivotTable's source was bound to, if any (a range, a source in
@@ -732,6 +829,7 @@ impl Default for PivotTable {
             cache_id: PivotCacheId::default(),
             binding: SourceBinding::default(),
             had_x14_cache_id: X14CacheId::default(),
+            cached: None,
         }
     }
 }

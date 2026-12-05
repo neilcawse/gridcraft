@@ -223,6 +223,13 @@ pub(super) fn grand_totals(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 pub(super) fn refresh(s: &mut Session, p: &Json) -> Result<Json> {
+    // A source Refresh can't read again (scenarios, a consolidation the documentation doesn't
+    // settle) keeps its report and cached records.
+    let (si, pi) = find_pivot(s, p)?;
+    let wb = &s.doc()?.wb;
+    if let Some(why) = wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).and_then(|pt| pv::refresh_refusal(wb, pt, si)) {
+        return Err(other(why));
+    }
     update(s, p, |_, src, _| Ok(json!({"records": src.rows.len()})))
 }
 
@@ -235,8 +242,9 @@ pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
             let count = cx.wb.sheet(si).map(|sh| sh.pivots.len()).unwrap_or(0);
             for pi in 0..count {
                 let name = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).map(|p| p.name.clone()).unwrap_or_default();
-                match pv::refresh(&mut cx.wb, si, pi, replace) {
-                    Ok(_) => n += 1,
+                let refusal = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).and_then(|pt| pv::refresh_refusal(&cx.wb, pt, si));
+                match refusal.map_or_else(|| pv::refresh(&mut cx.wb, si, pi, replace).map(|_| ()), Err) {
+                    Ok(()) => n += 1,
                     Err(e) => errors.push(json!({"pivot": name, "error": e})),
                 }
             }
@@ -252,11 +260,14 @@ pub(super) fn change_source(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad(C, "missing `source`"));
     }
     let source = source_param(s, p)?;
-    let (si, _) = find_pivot(s, p)?;
+    let (si, pi) = find_pivot(s, p)?;
+    let wb = &s.doc()?.wb;
+    if wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).is_some_and(|pt| pt.cached.is_some()) {
+        return Err(other("The data source of a PivotTable made from consolidation ranges or scenarios can't be changed here."));
+    }
     // What the new text stands for, found as reading a file finds it (a qualified workbook name
     // or table too): the PivotTable is then bound to that, never to what it stood for before
     // (undo brings the old binding back).
-    let wb = &s.doc()?.wb;
     let binding = wb.bind_pivot_source(&source, si);
     let probe = gridcraft_model::PivotTable { source: source.clone(), binding: binding.clone(), ..Default::default() };
     let src = pv::read_pivot_source(wb, &probe, si).map_err(other)?;

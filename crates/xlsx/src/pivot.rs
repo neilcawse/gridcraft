@@ -9,6 +9,15 @@
 //! A PivotTable whose cache can't be rebuilt from the model (a source in another workbook, or a
 //! defined name) goes back as the file had it while it is unchanged (`passthrough::pivots`).
 //!
+//! Consolidation ranges and scenarios (`cacheSource type="consolidation"` / `"scenario"`): the
+//! model holds the cache ([`gridcraft_model::PivotCachedSource`]), and it is written back as is:
+//! the source (each range's `ref`/`sheet` or `name` after any structural edit), the fields with
+//! their shared items in the model's order, and the records the report was computed from. Never
+//! with `refreshOnLoad`: a scenario report doesn't recalculate (Excel would have nothing to
+//! refresh it from), and for a consolidation the report on the sheet already is what the cache
+//! gives, while a refresh on open would recompute from cells whose reading isn't documented for
+//! every value (blanks, text, `autoPage` items), possibly changing the report the user saw.
+//!
 //! Distinct Count: SpreadsheetML's subtotal list has no distinct count (Excel has one only for
 //! PivotTables on its Data Model, whose binary model part we don't write). Such a value field is
 //! written as `subtotal="count"` with a GridCraft `extLst` marker ([`EXT_GC_DATA_FIELD`]) that

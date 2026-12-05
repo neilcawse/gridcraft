@@ -37,6 +37,7 @@ mod ods_tests;
 mod page_order;
 mod passthrough_tests;
 mod phonetic_tests;
+mod pivot_other_sources;
 mod pivot_tests;
 mod rich_errors;
 mod rich_text_tests;

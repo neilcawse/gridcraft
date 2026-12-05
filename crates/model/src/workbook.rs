@@ -829,7 +829,8 @@ impl Workbook {
     /// formats and data validation (written for their range's top-left cell, so they move as
     /// a cell formula there does), chart series (a chart's source block
     /// the edit breaks is dropped; one already broken is kept), sparklines, PivotTable sources
-    /// (not one that is a table's name alone, which reads the table first) and form controls'
+    /// and consolidation ranges (not one that is a table's name alone, which reads the table
+    /// first) and form controls'
     /// linked cells. The engine's reference-moving edits (renaming sheets and names, deleting sheets,
     /// renaming tables, inserting and deleting lines and cells, cut-moves) go through it. Not
     /// visited: table calculated-column and totals formulas, a PivotChart's link to its
@@ -943,13 +944,27 @@ impl Workbook {
                 });
                 v
             });
-            let pivots = sh.pivots.iter().any(|pt| !table_source(&pt.source) && changes(&pt.source)).then(|| {
-                let mut v = sh.pivots.clone();
-                v.iter_mut().filter(|pt| !table_source(&pt.source)).for_each(|pt| {
-                    rewrite_text(&mut pt.source, &f);
+            let pivots = sh
+                .pivots
+                .iter()
+                .any(|pt| {
+                    // A consolidation range is held like a worksheet source.
+                    std::iter::once(pt.source.as_str()).chain(pt.consolidation_ranges().iter().map(|r| r.source.as_str())).any(|t| !table_source(t) && changes(t))
+                })
+                .then(|| {
+                    let mut v = sh.pivots.clone();
+                    for pt in &mut v {
+                        if !table_source(&pt.source) {
+                            rewrite_text(&mut pt.source, &f);
+                        }
+                        if let Some(crate::PivotCacheKind::Consolidation(c)) = pt.cached.as_mut().map(|c| &mut c.kind) {
+                            for r in c.ranges.iter_mut().filter(|r| !table_source(&r.source)) {
+                                rewrite_text(&mut r.source, &f);
+                            }
+                        }
+                    }
+                    v
                 });
-                v
-            });
             // A form control's linked cell.
             let controls = sh.controls.iter().any(|c| c.link.as_deref().is_some_and(changes)).then(|| {
                 let mut v = sh.controls.clone();

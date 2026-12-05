@@ -8,7 +8,7 @@ use super::{
     PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, RangeRef, VALUES_FIELD,
     abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
-use gridcraft_model::{NumFmt, WorksheetSourceAttrs};
+use gridcraft_model::{NumFmt, PivotCacheField, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotRangeSet, WorksheetSourceAttrs};
 
 /// Cap on custom `<tableStyle>` definitions and elements read from `styles.xml`.
 const MAX_TABLE_STYLES: usize = 512;
@@ -76,6 +76,8 @@ struct CacheIn {
     keep_parts: bool,
     /// The `worksheetSource` attributes of a source that is a name of this workbook, as read.
     attrs: Option<WorksheetSourceAttrs>,
+    /// A source of consolidation ranges or scenarios, with the cache's fields and records.
+    cached: Option<PivotCachedSource>,
 }
 
 /// Source parts of a PivotTable read from an XLSX sheet, used to preserve raw pivot XML
@@ -310,6 +312,9 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
         let kept = if model { KeptSource::DataModel } else { KeptSource::Connection };
         return Some(CacheIn { kept: Some(kept), ..Default::default() });
     }
+    if ty == "consolidation" || ty == "scenario" {
+        return read_cached_source(cx, part, &x, src, sheet_name);
+    }
     if ty != "worksheet" {
         cx.warn(format!("PivotTables with a data source of type \"{ty}\" are not supported; kept as plain cells"));
         return None;
@@ -353,6 +358,22 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
             return None;
         }
     };
+    let fields = read_fields(cx, part, &x)?;
+    let slicer_id =
+        x.child("extLst").and_then(|l| l.kids("ext").flat_map(|e| e.kids("x14:pivotCacheDefinition")).find_map(|d| d.attr_u32("pivotCacheId")));
+    let attrs = ws.filter(|_| name.is_some()).and_then(|w| {
+        Some(WorksheetSourceAttrs {
+            name: w.attr("name")?.into(),
+            sheet: w.attr("sheet").map(str::to_owned),
+            reference: w.attr("ref").map(str::to_owned),
+        })
+    });
+    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None, keep_parts, attrs, cached: None })
+}
+
+/// The cache fields of a pivot cache definition `x` (part `part`); `None`, with a warning, when it
+/// has none.
+fn read_fields(cx: &mut Ctx<'_>, part: &str, x: &El) -> Option<Vec<FieldIn>> {
     let sys = cx.date_system;
     let mut fields = Vec::new();
     let mut truncated = false;
@@ -390,16 +411,130 @@ fn read_cache(cx: &mut Ctx<'_>, part: &str, sheet_name: &str, connections: &Hash
         cx.warn("a PivotTable's cache has no fields; kept as plain cells");
         return None;
     }
-    let slicer_id =
-        x.child("extLst").and_then(|l| l.kids("ext").flat_map(|e| e.kids("x14:pivotCacheDefinition")).find_map(|d| d.attr_u32("pivotCacheId")));
-    let attrs = ws.filter(|_| name.is_some()).and_then(|w| {
-        Some(WorksheetSourceAttrs {
-            name: w.attr("name")?.into(),
-            sheet: w.attr("sheet").map(str::to_owned),
-            reference: w.attr("ref").map(str::to_owned),
-        })
-    });
-    Some(CacheIn { id: 0, source, external_source: false, fields, slicer_id, kept: None, keep_parts, attrs })
+    Some(fields)
+}
+
+/// The cache of a PivotTable made from consolidation ranges or scenarios (`cacheSource` `src` of
+/// cache definition `x`, part `part`): its source, fields and records (§18.10.1.21
+/// `consolidation`, §18.10.1.68 `pivotCacheRecords`). A range in another workbook, a grouped or
+/// calculated field, or records that don't fit the fields are not modelled (with a warning).
+fn read_cached_source(cx: &mut Ctx<'_>, part: &str, x: &El, src: Option<&El>, sheet_name: &str) -> Option<CacheIn> {
+    let kind = match src.and_then(|s| s.attr("type")) {
+        Some("scenario") => PivotCacheKind::Scenario,
+        _ => PivotCacheKind::Consolidation(read_consolidation(cx, src?.child("consolidation"), sheet_name)?),
+    };
+    let fields = read_fields(cx, part, x)?;
+    if fields.iter().any(|f| f.group.is_some() || f.formula.is_some() || !f.database) {
+        cx.warn("grouped or calculated fields of a PivotTable made from consolidation ranges or scenarios are not supported; kept as plain cells");
+        return None;
+    }
+    let records = if x.flag("saveData", true) {
+        let rid = x.attr("r:id").or_else(|| x.attr("id"));
+        let target = rid.and_then(|rid| {
+            let rels = cx.pkg.rels(part).ok()?;
+            rels.iter().find(|r| r.id == rid && !r.external && r.kind == "pivotCacheRecords").map(|r| r.target.clone())
+        });
+        match target {
+            Some(t) => Some(read_records(cx, &t, &fields)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let cached = PivotCachedSource {
+        kind,
+        fields: fields.iter().map(|f| PivotCacheField { name: f.name.clone(), items: f.item_values.clone() }).collect(),
+        records: records.map(Arc::new),
+    };
+    Some(CacheIn { fields, cached: Some(cached), ..Default::default() })
+}
+
+/// A `consolidation` element: its page fields and ranges, each range's reference written as a
+/// worksheet source's (`Data!$A$1:$C$9`, or a defined name).
+fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str) -> Option<PivotConsolidation> {
+    let Some(c) = c else {
+        cx.warn("a PivotTable's consolidation source names no ranges; kept as plain cells");
+        return None;
+    };
+    let pages: Vec<Vec<String>> = c
+        .child("pages")
+        .map(|p| p.kids("page").take(4).map(|pg| pg.kids("pageItem").map(|i| i.attr("name").unwrap_or("").to_string()).collect()).collect())
+        .unwrap_or_default();
+    let mut ranges = Vec::new();
+    for rs in c.child("rangeSets").into_iter().flat_map(|r| r.kids("rangeSet")) {
+        if rs.attr("r:id").or_else(|| rs.attr("id")).is_some() {
+            cx.warn("a PivotTable consolidating ranges of another workbook is not supported; kept as plain cells");
+            return None;
+        }
+        let sheet = rs.attr("sheet").filter(|s| !s.is_empty());
+        let source = match (rs.attr("name").map(str::trim).filter(|n| !n.is_empty()), rs.attr("ref")) {
+            (Some(n), _) => match sheet {
+                Some(s) => format!("{}!{n}", quote_sheet(s)),
+                None => n.to_string(),
+            },
+            (None, Some(r)) => match RangeRef::parse(&r.replace('$', "")) {
+                Some(r) => format!("{}!{}", quote_sheet(sheet.unwrap_or(sheet_name)), abs_range(&r)),
+                None => String::new(),
+            },
+            (None, None) => String::new(),
+        };
+        if source.is_empty() {
+            cx.warn("a PivotTable's consolidation range is missing or invalid; kept as plain cells");
+            return None;
+        }
+        let mut items: Vec<Option<u32>> = ["i1", "i2", "i3", "i4"].iter().map(|a| rs.attr_u32(a)).collect();
+        while items.last() == Some(&None) {
+            items.pop();
+        }
+        ranges.push(PivotRangeSet { source, items });
+    }
+    if ranges.is_empty() {
+        cx.warn("a PivotTable's consolidation source names no ranges; kept as plain cells");
+        return None;
+    }
+    Some(PivotConsolidation { auto_page: c.flag("autoPage", true), pages, ranges })
+}
+
+/// Most record cells read from a cache's records part (the writer's records limit).
+const MAX_READ_RECORD_CELLS: usize = 2_000_000;
+
+/// The records of a pivot cache (§18.10.1.68): each `<r>`'s values, an `<x v>` naming the field's
+/// shared item. `None`, with a warning, for records that don't fit the fields.
+fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[FieldIn]) -> Option<Vec<Vec<Value>>> {
+    let bad = |cx: &mut Ctx<'_>, why: &str| {
+        cx.warn(format!("a PivotTable's cache records {part} {why}; kept as plain cells"));
+        None
+    };
+    let x = match cx.optional_xml(part) {
+        Ok(Some(x)) => x,
+        _ => return bad(cx, "are missing or could not be read"),
+    };
+    let sys = cx.date_system;
+    let mut records = Vec::new();
+    let mut cells = 0usize;
+    for r in x.kids("r") {
+        cells = cells.saturating_add(fields.len());
+        if cells > MAX_READ_RECORD_CELLS {
+            return bad(cx, "are too many to read");
+        }
+        if r.children.len() != fields.len() {
+            return bad(cx, "don't have one value per field");
+        }
+        let mut rec = Vec::with_capacity(fields.len());
+        for (e, f) in r.children.iter().zip(fields) {
+            let v = if e.name == "x" {
+                match e.attr_u32("v").and_then(|i| f.item_values.get(i as usize)) {
+                    Some(v) => v.clone(),
+                    None => return bad(cx, "name a shared item that isn't there"),
+                }
+            } else {
+                item_label_val_el(e, sys).1
+            };
+            rec.push(v);
+        }
+        records.push(rec);
+    }
+    Some(records)
 }
 
 /// Binds the source of every PivotTable read to the defined name or table it stands for
@@ -488,7 +623,11 @@ pub fn read_pivots(
                 pt.custom_style = PivotCustomStyle(caches.custom_style(cx, &pt.style));
             }
             caches.next_id = caches.next_id.saturating_add(1);
-            if cache.keep_parts {
+            if cache.cached.is_some() {
+                // Consolidation ranges or scenarios: the model holds the cache, which the writer
+                // writes back from the model.
+                pt.cached = cache.cached.clone();
+            } else if cache.keep_parts {
                 // The kept parts go back with it ([`crate::passthrough`]); only a PivotTable kept
                 // without them is checked for a source that doesn't resolve on import.
                 cx.pivot_parts.push(crate::pivot::PivotPartsIn { pivot: pt.id, table_part: rel.target.clone(), cache_part: cache_part.clone() });

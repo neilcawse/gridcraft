@@ -7,7 +7,7 @@ use super::{
     Rels, VALUES_FIELD, Value, Workbook, XML_DECL, datetime_from_serial, esc_attr, func_caption, func_name, group_by_name, group_caption, iso, key,
     label, mdy, same,
 };
-use gridcraft_model::{FoundSource, NumFmt, PivotSource, SavedSource};
+use gridcraft_model::{FoundSource, NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotSource, SavedSource};
 
 #[derive(Clone, Default)]
 struct Stats {
@@ -101,9 +101,12 @@ impl CField {
 #[derive(Clone)]
 struct Cache {
     cache_id: Option<u32>,
+    /// `cacheSource type`: `worksheet`, `consolidation` or `scenario`.
+    source_type: &'static str,
     source_sheet: usize,
     source_range: RangeRef,
     fields: Vec<CField>,
+    /// The `cacheSource` content.
     source_xml: String,
     records: Option<(u64, String)>,
     /// Fields slicers filter (written with items even off the axes).
@@ -138,6 +141,7 @@ pub struct SlicerField {
 /// from `(source_sheet, source_range, fields)`, so neither needs to be compared here.
 fn cache_compatible(a: &Cache, b: &Cache) -> bool {
     a.cache_id == b.cache_id
+        && a.source_type == b.source_type
         && a.slicer_id.is_some() == b.slicer_id.is_some()
         && a.source_sheet == b.source_sheet
         && a.source_range == b.source_range
@@ -229,6 +233,10 @@ impl PivotWriter {
     pub fn add_sheet(&mut self, wb: &Workbook, catalog: &Workbook, si: usize, out: &mut Out, rels: &mut Rels) {
         let Some(sheet) = wb.sheet(si) else { return };
         for (idx, pt) in sheet.pivots.iter().enumerate() {
+            if let Some(cached) = &pt.cached {
+                self.add_cached(wb, si, idx, cached, out, rels);
+                continue;
+            }
             if has_external_preserved(sheet, pt) && self.write_preserved(sheet, pt, out, rels) {
                 continue;
             }
@@ -485,6 +493,55 @@ impl PivotWriter {
         rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
         crate::passthrough::write_pivot_table(pp, &format!("xl/pivotTables/pivotTable{t}.xml"), kept, &cache_part, out);
         true
+    }
+
+    /// Writes PivotTable `idx` of sheet `si`, made from consolidation ranges or scenarios, from
+    /// the cache the model holds (`cached`): its source, fields and records as they are, which
+    /// the report on the sheet was computed from, and without `refreshOnLoad` (see the module
+    /// documentation). A consolidation range that no longer resolves isn't written, so neither
+    /// is the PivotTable, as for a worksheet source that can't be found.
+    fn add_cached(&mut self, wb: &Workbook, si: usize, idx: usize, cached: &PivotCachedSource, out: &mut Out, rels: &mut Rels) {
+        let Some(sheet) = wb.sheet(si) else { return };
+        let Some(pt) = sheet.pivots.get(idx) else { return };
+        let (source_type, source_xml) = match &cached.kind {
+            PivotCacheKind::Scenario => ("scenario", String::new()),
+            PivotCacheKind::Consolidation(c) => match consolidation_xml(wb, si, c) {
+                Ok(xml) => ("consolidation", xml),
+                Err(text) => {
+                    out.warn(format!("PivotTable \"{}\" on sheet \"{}\" was not saved: its source \"{text}\" can't be found in the workbook.", pt.name, sheet.name));
+                    return;
+                }
+            },
+        };
+        let cache = cached_cache(cached, pt, si, source_type, source_xml, wb.date_system);
+        let axis_map: AxisMap = pt
+            .rows
+            .iter()
+            .chain(&pt.columns)
+            .map(|f| (f.date_group == PivotDateGroup::None).then(|| cache.fields.iter().position(|c| same(&c.name, &f.source_col))).flatten())
+            .collect();
+        let n = self.caches.len() as u32 + 1;
+        let cache_id = self.next_cache_id();
+        let rec_rid = cache.records.as_ref().map(|(count, xml)| {
+            let mut r = Rels::default();
+            let rid = r.add("pivotCacheRecords", &format!("pivotCacheRecords{n}.xml"));
+            out.part(&format!("xl/pivotCache/_rels/pivotCacheDefinition{n}.xml.rels"), None, r.xml().into_bytes());
+            let s = format!("{XML_DECL}<pivotCacheRecords xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\" count=\"{count}\">{xml}</pivotCacheRecords>");
+            out.part(&format!("xl/pivotCache/pivotCacheRecords{n}.xml"), Some(CT_PIVOT_CACHE_REC), s.into_bytes());
+            rid
+        });
+        let cache_part = format!("xl/pivotCache/pivotCacheDefinition{n}.xml");
+        out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), cache_xml(&cache, rec_rid.as_deref(), wb.date_system, false).into_bytes());
+        self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
+        let b = self.built.len();
+        self.built.push((n, cache_id, false, cache));
+        self.tables += 1;
+        let t = self.tables;
+        rels.add("pivotTable", &format!("../pivotTables/pivotTable{t}.xml"));
+        let mut tr = Rels::default();
+        tr.add("pivotCacheDefinition", &format!("../pivotCache/pivotCacheDefinition{n}.xml"));
+        out.part(&format!("xl/pivotTables/_rels/pivotTable{t}.xml.rels"), None, tr.xml().into_bytes());
+        self.pending.push(Pending { part: format!("xl/pivotTables/pivotTable{t}.xml"), sheet: si, idx, cache_id, cache: b, axis_map });
     }
 
     /// Writes the cache of PivotTable `idx` on sheet `si` (shared with the PivotTables its
@@ -1131,6 +1188,7 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
     Some((
         Cache {
             cache_id: first.cache_id.0,
+            source_type: "worksheet",
             source_sheet: si,
             source_range: r,
             fields,
@@ -1141,6 +1199,115 @@ fn build_cache(wb: &Workbook, catalog: &Workbook, tables: &[(&PivotTable, usize)
         },
         axis_maps,
     ))
+}
+
+/// The `consolidation` element of `c`, the consolidation of a PivotTable on the `host`th sheet
+/// (ECMA-376 Part 1 §18.10.1.21): each range as `ref` and `sheet`, or a defined name as `name`
+/// (with `sheet` for a sheet's name). Err(the range's text) for a range that doesn't resolve.
+fn consolidation_xml(wb: &Workbook, host: usize, c: &PivotConsolidation) -> Result<String, String> {
+    let mut s = String::from("<consolidation");
+    if !c.auto_page {
+        s.push_str(" autoPage=\"0\"");
+    }
+    s.push('>');
+    if !c.pages.is_empty() {
+        let _ = write!(s, "<pages count=\"{}\">", c.pages.len());
+        for page in &c.pages {
+            let _ = write!(s, "<page count=\"{}\">", page.len());
+            for item in page {
+                let _ = write!(s, "<pageItem name=\"{}\"/>", esc_attr(item));
+            }
+            s.push_str("</page>");
+        }
+        s.push_str("</pages>");
+    }
+    let _ = write!(s, "<rangeSets count=\"{}\">", c.ranges.len());
+    for r in &c.ranges {
+        let text = r.source.trim().trim_start_matches('=').trim();
+        if resolve_source(wb, wb, text, host, 0).is_none() {
+            return Err(r.source.clone());
+        }
+        s.push_str("<rangeSet");
+        for (k, item) in r.items.iter().enumerate() {
+            if let Some(i) = item {
+                let _ = write!(s, " i{}=\"{i}\"", k + 1);
+            }
+        }
+        let (sheet, body) = gridcraft_core::split_sheet(text);
+        match RangeRef::parse(&body.replace('$', "")) {
+            Some(range) => {
+                let sheet = sheet.map_or_else(|| wb.sheet(host).map_or(String::new(), |s| s.name.clone()), |s| s.to_string());
+                let _ = write!(s, " ref=\"{}\" sheet=\"{}\"", range.a1(), esc_attr(&sheet));
+            }
+            None => {
+                let _ = write!(s, " name=\"{}\"", esc_attr(body));
+                if let Some(sheet) = sheet {
+                    let _ = write!(s, " sheet=\"{}\"", esc_attr(&sheet));
+                }
+            }
+        }
+        s.push_str("/>");
+    }
+    s.push_str("</rangeSets></consolidation>");
+    Ok(s)
+}
+
+/// The cache of a PivotTable `pt` on the `si`th sheet made from consolidation ranges or scenarios,
+/// written from the model's cache `cached`: every field with its shared items in the model's
+/// order, and the records (an `<x>` for a value that is one of its field's shared items).
+fn cached_cache(cached: &PivotCachedSource, pt: &PivotTable, si: usize, source_type: &'static str, source_xml: String, sys: DateSystem) -> Cache {
+    let mut fields: Vec<CField> = cached
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(k, f)| {
+            let mut stats = Stats::default();
+            let mut index = HashMap::new();
+            for (i, v) in f.items.iter().enumerate() {
+                stats.add(v);
+                index.entry(key(v)).or_insert(i as u32);
+            }
+            CField {
+                name: f.name.clone(),
+                col: Some(k as u32),
+                stats,
+                items: f.items.clone(),
+                index,
+                itemized: !f.items.is_empty(),
+                group: None,
+                formula: None,
+            }
+        })
+        .collect();
+    let records = cached.records.as_ref().map(|records| {
+        let mut s = String::new();
+        for rec in records.iter() {
+            s.push_str("<r>");
+            for (v, f) in rec.iter().zip(fields.iter_mut()) {
+                f.stats.add(v);
+                // Text items match case-insensitively in `index`; only the very value is an `<x>`.
+                match f.index.get(&key(v)).filter(|&&i| f.items.get(i as usize) == Some(v)) {
+                    Some(i) => {
+                        let _ = write!(s, "<x v=\"{i}\"/>");
+                    }
+                    None => s.push_str(&item_xml(v, sys, false)),
+                }
+            }
+            s.push_str("</r>");
+        }
+        (records.len() as u64, s)
+    });
+    Cache {
+        cache_id: pt.cache_id.0,
+        source_type,
+        source_sheet: si,
+        source_range: RangeRef::default(),
+        fields,
+        source_xml,
+        records,
+        slicer_fields: vec![],
+        slicer_id: None,
+    }
 }
 
 fn group_items(sys: DateSystem, by: PivotDateGroup, start: f64, end: f64) -> Vec<String> {
@@ -1197,7 +1364,11 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
         s.push_str(" refreshOnLoad=\"1\"");
     }
     s.push_str(" refreshedBy=\"GridCraft\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">");
-    let _ = write!(s, "<cacheSource type=\"worksheet\">{}</cacheSource>", c.source_xml);
+    if c.source_xml.is_empty() {
+        let _ = write!(s, "<cacheSource type=\"{}\"/>", c.source_type);
+    } else {
+        let _ = write!(s, "<cacheSource type=\"{}\">{}</cacheSource>", c.source_type, c.source_xml);
+    }
     let _ = write!(s, "<cacheFields count=\"{}\">", c.fields.len());
     for f in &c.fields {
         let fmt = if f.group.is_some() { 14 } else { 0 };
