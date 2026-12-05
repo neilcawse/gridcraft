@@ -21,7 +21,7 @@ mod special;
 mod sumproduct;
 
 use array::map_unary;
-pub use array::{binary_values, zip2};
+pub use array::{RangeSum, binary_values, zip2};
 pub use format::r1c1_to_a1;
 pub use gridcraft_functions::{SPECIAL_FUNCTIONS, is_known_function};
 pub(crate) use special::used_range_of;
@@ -211,10 +211,10 @@ pub trait Host {
     fn visit_range(&mut self, _sheet: usize, _range: RangeRef, _f: &mut dyn FnMut(&Value) -> bool) -> bool {
         false
     }
-    /// `(sum, count)` of the numbers in a block that holds nothing but constants (no formula,
-    /// error or spilled value), added row-major from `0.0` exactly as `visit_range` would hand
-    /// them over. `None`: the block isn't like that, or this host can't tell.
-    fn range_sum(&mut self, _sheet: usize, _range: RangeRef) -> Option<(f64, u64)> {
+    /// Unrounded sum, count and last addition of a block that holds nothing but constants (no
+    /// formula, error or spilled value), added row-major from `0.0` exactly as `visit_range`
+    /// would hand them over. `None`: the block isn't like that, or this host can't tell.
+    fn range_sum(&mut self, _sheet: usize, _range: RangeRef) -> Option<RangeSum> {
         None
     }
     /// While a formula is calculated on demand inside another one: `stack_position()` where the

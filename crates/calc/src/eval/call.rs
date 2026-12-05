@@ -1,4 +1,4 @@
-use super::array::{Acc, Agg, zip2, zip3};
+use super::array::{Agg, RangeSum, zip2, zip3};
 use super::format::same_kind;
 use super::special::{ev_shape, linked_parts, resized_sum_range, resizes_sum_range, takes_reference};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, OneCellReading, Pipe, Value, compare, err};
@@ -513,7 +513,7 @@ impl Evaluator<'_> {
     /// after another, as the array path does, so volatile formulas (like `RAND`) see the same order.
     /// Only `SUM`, `COUNT` and `AVG` are supported currently.
     fn aggregate(&mut self, kind: Agg, args: &[Expr]) -> Ev {
-        let mut acc = Acc::default();
+        let mut acc = RangeSum::default();
         let mut direct_error = None;
         let mut first_error = None;
         for a in args {
@@ -550,15 +550,17 @@ impl Evaluator<'_> {
     }
 
     /// Adds one area to `acc`; `Err` is the result the function ends with.
-    fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut Acc) -> Result<(), Ev> {
+    fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut RangeSum) -> Result<(), Ev> {
         if !a.range.is_single() && linked_parts(a.sheet).is_none() {
             // Adding the block's remembered sum to anything but +0.0 would add in another order.
             // COUNT never reads the sum, so it may reuse every block.
             if (kind == Agg::Count || acc.sum.to_bits() == 0)
-                && let Some((sum, count)) = self.host.range_sum(a.sheet, a.range)
+                && let Some(mut block) = self.host.range_sum(a.sheet, a.range)
             {
-                acc.sum = sum;
-                acc.count = acc.count.saturating_add(count);
+                if block.count != 0 {
+                    block.count = block.count.saturating_add(acc.count);
+                    *acc = block;
+                }
                 return Ok(());
             }
             // Folded without building an array, but still walked: the part inside the used
@@ -583,11 +585,22 @@ impl Evaluator<'_> {
         self.aggregate_value(kind, value, true, acc)
     }
 
-    /// Adds one argument's value by calling `SUM` and `COUNT` on it, so coercion and error rules
-    /// stay in one place (`AVERAGE` of an argument is its `SUM` over its `COUNT`).
-    fn aggregate_value(&mut self, kind: Agg, value: Value, from_ref: bool, acc: &mut Acc) -> Result<(), Ev> {
+    /// SUM folds each numeric value into the running total. AVERAGE and COUNT keep using the
+    /// worksheet functions for argument coercion and their existing per-argument grouping.
+    fn aggregate_value(&mut self, kind: Agg, value: Value, from_ref: bool, acc: &mut RangeSum) -> Result<(), Ev> {
         if !from_ref && !self.spend_on(&value) {
             return Err(err(CellError::Calc));
+        }
+        if kind == Agg::Sum {
+            match value {
+                Value::Array(a) => a.iter().try_for_each(|v| acc.add_cell(kind, v)).map_err(err)?,
+                Value::Error(e) => return Err(err(e)),
+                Value::Number(n) => acc.push(n),
+                Value::Empty => (),
+                _ if from_ref => (),
+                v => acc.push(v.to_number().map_err(err)?),
+            }
+            return Ok(());
         }
         let (Some(sum), Some(count)) = (gridcraft_functions::lookup("SUM"), gridcraft_functions::lookup("COUNT")) else {
             return Err(err(CellError::Name));
@@ -599,11 +612,9 @@ impl Evaluator<'_> {
                 other => return Err(Ev::V(other)),
             }
         }
-        if kind != Agg::Sum {
-            match gridcraft_functions::call(count, &args, &mut FnCtx { ev: self, criteria: None, lambda: None }) {
-                Value::Number(n) => acc.count = acc.count.saturating_add(n as u64),
-                other => return Err(Ev::V(other)),
-            }
+        match gridcraft_functions::call(count, &args, &mut FnCtx { ev: self, criteria: None, lambda: None }) {
+            Value::Number(n) => acc.count = acc.count.saturating_add(n as u64),
+            other => return Err(Ev::V(other)),
         }
         Ok(())
     }

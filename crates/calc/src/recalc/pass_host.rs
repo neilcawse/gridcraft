@@ -1,6 +1,6 @@
 use super::graph::{HashMap, HashSet, Key};
 use super::{Evaluator, Host, OneCellReading, Workbook, reads_linked, stack_position};
-use crate::eval::PivotIndexState;
+use crate::eval::{PivotIndexState, RangeSum};
 use crate::spill_index::{Cover, SpillIndex};
 use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
@@ -15,8 +15,8 @@ const MAX_NESTED: usize = 64;
 /// evaluated again), however high Maximum Iterations is.
 const MAX_ITERATION_WORK: usize = 10_000_000;
 
-/// A block's results by last row: its sum and count, or `None` when it can't be summed from constants.
-type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
+/// A block's fold by last row, or `None` when it can't be summed from constants.
+type BlockSums = std::collections::BTreeMap<u32, Option<RangeSum>>;
 
 /// Maximum cells in a single range array kept in [`PassHost::range_cache`], and total cells cached
 /// across all ranges before the cache is evicted to bound pass memory.
@@ -914,7 +914,7 @@ impl Host for PassHost<'_> {
         }
         true
     }
-    fn range_sum(&mut self, sheet: usize, range: RangeRef) -> Option<(f64, u64)> {
+    fn range_sum(&mut self, sheet: usize, range: RangeRef) -> Option<RangeSum> {
         // Constants can't change during a pass, so a block's result stays valid for it. Spills
         // found in this pass (and iteration, which tracks what a read depends on) go the long way.
         if self.iterate || self.sheet_spill_bounds.contains_key(&sheet) {
@@ -928,13 +928,13 @@ impl Host for PassHost<'_> {
         }
         // Start from the longest shorter block of the same rows from the top: summing row-major
         // from there on is the same additions in the same order as one walk from the start.
-        let (from, mut sum, mut count) = match known.range(..last).next_back() {
+        let (from, mut sum) = match known.range(..last).next_back() {
             Some((_, None)) => {
                 known.insert(last, None);
                 return None;
             }
-            Some((&row, &Some((sum, count)))) => (row + 1, sum, count),
-            None => (range.start.row, 0.0, 0),
+            Some((&row, &Some(sum))) => (row + 1, sum),
+            None => (range.start.row, RangeSum::default()),
         };
         let rest = RangeRef::new(CellRef::new(from, range.start.col), range.end);
         let mut plain = sh.spill.range(rest.start..=rest.end).all(|(c, _)| !rest.contains(*c));
@@ -943,10 +943,7 @@ impl Host for PassHost<'_> {
                 match &cell.value {
                     _ if cell.formula.is_some() || cell.py.is_some() => plain = false,
                     Value::Error(_) => plain = false,
-                    Value::Number(n) => {
-                        sum += n;
-                        count = u64::saturating_add(count, 1);
-                    }
+                    Value::Number(n) => sum.push(*n),
                     _ => {}
                 }
                 if !plain {
@@ -954,7 +951,7 @@ impl Host for PassHost<'_> {
                 }
             }
         }
-        let result = plain.then_some((sum, count));
+        let result = plain.then_some(sum);
         known.insert(last, result);
         result
     }

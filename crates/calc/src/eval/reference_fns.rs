@@ -1,4 +1,4 @@
-use super::array::{operator_compare, operator_number};
+use super::array::{Agg, RangeSum, operator_compare, operator_number};
 use super::format::{cell_format_code, r1c1_to_a1};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, MAX_CELLS, Value, err, linked_parts};
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
@@ -725,6 +725,14 @@ impl<'h> Evaluator<'h> {
         let skip_errors = matches!(options, 2 | 3 | 6 | 7);
         // SUBTOTAL always leaves out nested SUBTOTAL/AGGREGATE cells (101-111 too); AGGREGATE does so for options 0-3.
         let skip_nested = name == "SUBTOTAL" || options <= 3;
+        let sum = name == "SUBTOTAL" && func == 9;
+        let mut total = RangeSum::default();
+        let mut sum_error = None;
+        let mut add = |v: &Value| {
+            if sum_error.is_none() {
+                sum_error = total.add_cell(Agg::Sum, v).err();
+            }
+        };
         let mut values = Vec::new();
         let mut k = None;
         let refs = if aggregate_array_form { &rest[..1] } else { rest };
@@ -800,12 +808,21 @@ impl<'h> Evaluator<'h> {
                         if skip_errors && v.is_error() {
                             continue;
                         }
-                        values.push(v);
+                        if sum {
+                            add(&v);
+                        } else {
+                            values.push(v);
+                        }
                     }
                 }
+                Input::Values(Value::Array(a)) if sum => a.iter().for_each(&mut add),
+                Input::Values(v) if sum => add(&v),
                 Input::Values(Value::Array(a)) => values.extend(a.data.iter().filter(|v| !(skip_errors && v.is_error())).cloned()),
                 Input::Values(v) => values.push(v),
             }
+        }
+        if sum {
+            return sum_error.map_or_else(|| Ev::V(total.sum_value()), err);
         }
         if let Some(k) = k {
             return Ev::V(gridcraft_functions::aggregate_values_k(func, &values, &k));
