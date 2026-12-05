@@ -28,7 +28,8 @@ mod items;
 mod output;
 mod style;
 
-pub use cached::{SCENARIO_REFRESH, consolidate, refresh_refusal};
+#[cfg(test)]
+pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
@@ -223,8 +224,12 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
 /// Reads the source list of `pt`, a PivotTable on the `host`th sheet ([`resolve_pivot`]), or, for
 /// one made from consolidation ranges or scenarios, its records ([`cached`]).
 pub fn read_pivot_source(wb: &Workbook, pt: &PivotTable, host: usize) -> Result<Source, String> {
+    pivot_source(wb, pt, host, false)
+}
+
+fn pivot_source(wb: &Workbook, pt: &PivotTable, host: usize, reload: bool) -> Result<Source, String> {
     if let Some(c) = &pt.cached {
-        return cached::cached_source(wb, host, c);
+        return cached::cached_source(wb, host, c, reload);
     }
     read_range(wb, resolve_pivot(wb, pt, host)?)
 }
@@ -304,14 +309,22 @@ pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Out
 /// Recomputes a pivot and writes its report. With `replace` false, refuses when the target area
 /// holds other data. Returns the written area.
 pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<RangeRef, String> {
-    let mut pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).cloned().ok_or("There's no such PivotTable.")?;
-    let src = read_pivot_source(wb, &pt, sheet)?;
-    // A consolidation read from its ranges caches the records its report is computed from.
-    if src.at == SourceAt::Ranges
-        && let Some(c) = pt.cached.as_mut()
-    {
-        c.set_records(src.rows.clone());
-    }
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
+    let src = read_pivot_source(wb, pt, sheet)?;
+    render_report(wb, sheet, idx, replace, src)
+}
+
+/// Explicit Refresh (as opposed to re-rendering after a layout edit).
+pub(crate) fn reload(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<usize, String> {
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
+    let src = pivot_source(wb, pt, sheet, true)?;
+    let count = src.rows.len();
+    render_report(wb, sheet, idx, replace, src)?;
+    Ok(count)
+}
+
+pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool, src: Source) -> Result<RangeRef, String> {
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).cloned().ok_or("There's no such PivotTable.")?;
     let out = compute_from(wb, &pt, &src, None)?;
     let h = out.height().max(1);
     let w = out.width.max(1);
@@ -334,11 +347,11 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
         return Err("The cell or chart you're trying to change is on a protected sheet.".into());
     }
     // The source (a consolidation's ranges) may not be under the report.
-    let sources = match pt.cached {
-        None => vec![resolve_pivot(wb, &pt, sheet)],
-        Some(_) => pt.consolidation_ranges().iter().map(|r| resolve_source(wb, &r.source, sheet)).collect(),
-    };
-    if sources.into_iter().flatten().any(|(ssi, sr)| ssi == sheet && sr.intersects(&area)) {
+    let overlaps = |(ssi, sr): (usize, RangeRef)| ssi == sheet && sr.intersects(&area);
+    if match &pt.cached {
+        None => resolve_pivot(wb, &pt, sheet).is_ok_and(overlaps),
+        Some(_) => pt.consolidation_ranges().iter().any(|r| resolve_source(wb, &r.source, sheet).is_ok_and(overlaps)),
+    } {
         return Err("The PivotTable report can't overlap its source data. Choose a different location.".into());
     }
     if sh.tables.iter().any(|t| t.range.intersects(&area)) {
@@ -429,7 +442,11 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     if let Some(p) = shm.pivots.get_mut(idx) {
         p.last_range = Some(area);
         p.style_grid = PivotStyleGrid(Some(std::sync::Arc::new(style_layout)));
-        p.cached = pt.cached.clone();
+        if src.at == SourceAt::Ranges
+            && let Some(c) = p.cached.as_mut()
+        {
+            c.set_records(src.rows);
+        }
     }
     charts::rebind_charts(wb, &pt, &sheet_name, sheet, origin, &out, label_formats);
     // The index of the new report; its lookup hash is built on the first GETPIVOTDATA.

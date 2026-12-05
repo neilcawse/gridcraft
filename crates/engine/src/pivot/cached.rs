@@ -18,14 +18,14 @@
 //! reads the sheet's current scenarios, refuses, or keeps the cache). Until an Excel probe settles
 //! it, its report is computed from the cached records alone and Refresh says it can't.
 
-use super::{CellRef, PivotTable, Source, SourceAt, Value, Workbook, quote_sheet, resolve_source};
+use super::{CellRef, Source, SourceAt, Value, Workbook, quote_sheet, resolve_source};
 use gridcraft_model::{NumFmt, PivotCacheKind, PivotCachedSource, PivotConsolidation};
 
 /// Why Refresh leaves a scenario PivotTable as it is.
 pub const SCENARIO_REFRESH: &str = "GridCraft can't refresh a PivotTable made from scenarios: it keeps the scenario data the report was made with. To show changed scenarios, create a new scenario PivotTable report in Excel.";
 
 /// Why a cached PivotTable without saved records can't be recomputed.
-const NO_RECORDS: &str = "The file didn't save this PivotTable's data, so its report can't be changed here.";
+const NO_RECORDS: &str = "The file didn't save this PivotTable's source data, so its report can't be changed here.";
 
 /// Most range cells read for one consolidation.
 const MAX_CELLS: u64 = super::MAX_SOURCE_CELLS;
@@ -42,6 +42,7 @@ pub fn consolidate(wb: &Workbook, host: usize, c: &PivotConsolidation, fields: u
         return Err(format!("The PivotTable's fields don't match its consolidation ranges, {keep}"));
     }
     let mut cells: u64 = 0;
+    let mut record_cells = 0u64;
     let mut out = Vec::new();
     for rs in &c.ranges {
         let (si, r) = resolve_source(wb, &rs.source, host)?;
@@ -56,6 +57,10 @@ pub fn consolidate(wb: &Workbook, host: usize, c: &PivotConsolidation, fields: u
                 quote_sheet(&sh.name),
                 r.a1()
             ));
+        }
+        record_cells = record_cells.saturating_add(u64::from(r.height() - 1) * u64::from(r.width() - 1) * fields as u64);
+        if record_cells > gridcraft_model::MAX_PIVOT_CACHE_RECORD_CELLS {
+            return Err("The consolidation produces too many PivotTable cache records.".into());
         }
         let mut pages = Vec::with_capacity(c.pages.len());
         for (p, items) in c.pages.iter().enumerate() {
@@ -98,25 +103,16 @@ pub fn consolidate(wb: &Workbook, host: usize, c: &PivotConsolidation, fields: u
     Ok(out)
 }
 
-/// Why Refresh can't refresh `pt`, a PivotTable on the `host`th sheet; `None` when it can (a
-/// worksheet source, or a consolidation the documentation settles).
-pub fn refresh_refusal(wb: &Workbook, pt: &PivotTable, host: usize) -> Option<String> {
-    let cached = pt.cached.as_ref()?;
-    match &cached.kind {
-        PivotCacheKind::Scenario => Some(SCENARIO_REFRESH.into()),
-        PivotCacheKind::Consolidation(c) => consolidate(wb, host, c, cached.fields.len()).err(),
-    }
-}
-
-/// The source list of a cached PivotTable on the `host`th sheet: a consolidation's records read
-/// from its ranges where the documentation settles them, else the cached records.
-pub(super) fn cached_source(wb: &Workbook, host: usize, cached: &PivotCachedSource) -> Result<Source, String> {
-    let (rows, at) = match &cached.kind {
-        PivotCacheKind::Consolidation(c) => match consolidate(wb, host, c, cached.fields.len()) {
-            Ok(rows) => (rows, SourceAt::Ranges),
-            Err(why) => (cached.records.as_deref().cloned().ok_or(why)?, SourceAt::Cache),
-        },
-        PivotCacheKind::Scenario => (cached.records.as_deref().cloned().ok_or(NO_RECORDS)?, SourceAt::Cache),
+/// Explicit refresh reads consolidation ranges exactly once, with no fallback. Layout changes
+/// and report queries use the last cache, so changing the layout doesn't refresh the source.
+pub(super) fn cached_source(wb: &Workbook, host: usize, cached: &PivotCachedSource, reload: bool) -> Result<Source, String> {
+    let (rows, at) = if reload {
+        match &cached.kind {
+            PivotCacheKind::Consolidation(c) => (consolidate(wb, host, c, cached.fields.len())?, SourceAt::Ranges),
+            PivotCacheKind::Scenario => return Err(if cached.records.is_none() { NO_RECORDS } else { SCENARIO_REFRESH }.into()),
+        }
+    } else {
+        (cached.records.as_deref().cloned().ok_or(NO_RECORDS)?, SourceAt::Cache)
     };
     let headers: Vec<String> = cached.fields.iter().map(|f| f.name.clone()).collect();
     let numeric = (0..headers.len())
@@ -125,13 +121,6 @@ pub(super) fn cached_source(wb: &Workbook, host: usize, cached: &PivotCachedSour
             values.peek().is_some() && values.all(Value::is_number)
         })
         .collect();
-    Ok(Source {
-        at,
-        formats: vec![NumFmt::default(); headers.len()],
-        dates: vec![false; headers.len()],
-        headers,
-        numeric,
-        rows,
-        record_rows: Vec::new(),
-    })
+    let formats: Vec<NumFmt> = cached.fields.iter().map(|f| f.format.clone().unwrap_or_default()).collect();
+    Ok(Source { at, formats, dates: vec![false; headers.len()], headers, numeric, rows, record_rows: Vec::new() })
 }

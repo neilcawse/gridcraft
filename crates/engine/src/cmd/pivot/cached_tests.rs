@@ -42,7 +42,7 @@ fn with_pivot(cached: PivotCachedSource) -> Session {
 }
 
 fn fields(names: &[&str]) -> Vec<PivotCacheField> {
-    names.iter().map(|n| PivotCacheField { name: (*n).into(), items: vec![] }).collect()
+    names.iter().map(|n| PivotCacheField { name: (*n).into(), ..Default::default() }).collect()
 }
 
 fn consolidation(auto_page: bool) -> PivotCachedSource {
@@ -57,6 +57,8 @@ fn consolidation(auto_page: bool) -> PivotCachedSource {
         }),
         fields: fields(&["Row", "Column", "Value", "Page1"]),
         records: None,
+        options: Default::default(),
+        record_dates: Default::default(),
     }
 }
 
@@ -146,7 +148,13 @@ fn scenario_report_is_not_refreshed() {
         vec![Value::text("Original"), Value::text("Someone"), Value::number(30.25)],
         vec![Value::text("Expensive"), Value::text("Someone"), Value::number(151.25)],
     ];
-    let mut cached = PivotCachedSource { kind: PivotCacheKind::Scenario, fields: fields(&["$B$2:$B$3", "$B$2:$B$3 by", "res $B$5"]), records: None };
+    let mut cached = PivotCachedSource {
+        kind: PivotCacheKind::Scenario,
+        fields: fields(&["$B$2:$B$3", "$B$2:$B$3 by", "res $B$5"]),
+        records: None,
+        options: Default::default(),
+        record_dates: Default::default(),
+    };
     cached.set_records(records.clone());
     let mut s = with_pivot(cached);
     {
@@ -167,6 +175,9 @@ fn scenario_report_is_not_refreshed() {
     // Layout changes still recompute the report from the cached records.
     s.execute("pivot.addField", json!({"field": "$B$2:$B$3 by", "area": "columns"})).unwrap();
     assert!(close(grand_total(&s), 181.5), "{}", grand_total(&s));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(pt(&s).columns.is_empty());
+    assert_eq!(pt(&s).cached.unwrap().records.as_deref(), Some(&records));
     // Its source can't be changed to a range.
     assert!(s.execute("pivot.changeSource", json!({"source": "Data!$A$1:$B$3"})).is_err());
 }
@@ -190,4 +201,77 @@ fn consolidation_ranges_follow_sheet_and_line_edits() {
     s.execute("sheet.activate", json!({"sheet": "Report"})).unwrap();
     s.execute("pivot.refresh", json!({})).unwrap();
     assert!(close(grand_total(&s), 43.21), "{}", grand_total(&s));
+}
+
+#[test]
+fn only_explicit_consolidation_refresh_reads_source_edits_and_undo_restores_cache() {
+    let mut s = with_pivot(consolidation(false));
+    s.execute("pivot.refresh", json!({})).unwrap();
+    let before = pt(&s).cached;
+    s.execute("range.setValues", json!({"range":"Data!B2","values":[[30]]})).unwrap();
+    s.execute("pivot.layout", json!({"layout":"tabular"})).unwrap();
+    assert_eq!(pt(&s).cached, before);
+    assert!(close(grand_total(&s), 43.21));
+    let result = s.execute("data.refreshAll", json!({})).unwrap();
+    assert_eq!(result["refreshed"], 1);
+    assert!(close(grand_total(&s), 48.21));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pt(&s).cached, before);
+    assert!(close(grand_total(&s), 43.21));
+}
+
+#[test]
+fn consolidation_refuses_to_overwrite_its_second_source_range() {
+    let mut cached = consolidation(false);
+    if let PivotCacheKind::Consolidation(c) = &mut cached.kind {
+        c.ranges[1].source = "Report!$A$4:$B$5".into();
+    }
+    let mut s = with_pivot(cached);
+    s.execute("range.setValues", json!({"range":"A4","values":[["Name","Tax"],["Cake",1.21]]})).unwrap();
+    let before = pt(&s).cached;
+    let e = s.execute("pivot.refresh", json!({"replace":true})).unwrap_err().to_string();
+    assert!(e.contains("can't overlap its source data"), "{e}");
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!(wb.sheet(wb.active_sheet()).unwrap().value(CellRef::parse("B5").unwrap()), Value::number(1.21));
+    assert_eq!(pt(&s).cached, before);
+}
+
+#[test]
+fn scenario_without_records_refuses_refresh_and_layout_and_keeps_stored_appearance() {
+    let mut cached = consolidation(false);
+    cached.kind = PivotCacheKind::Scenario;
+    cached.options.save_data = Some(false);
+    cached.options.refresh_on_load = Some(true);
+    let mut s = with_pivot(cached);
+    s.execute("range.setValues", json!({"range":"A4","values":[["Stored report"]]})).unwrap();
+    let w = &mut s.doc_mut().unwrap().wb;
+    let wb = std::sync::Arc::make_mut(w);
+    let si = wb.active_sheet();
+    let pt = &mut wb.sheet_mut(si).unwrap().pivots[0];
+    pt.last_range = gridcraft_core::RangeRef::parse("A4:C8");
+    pt.style = "PivotStyleMedium9".into();
+    let (back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(wb).unwrap()).unwrap();
+    let si = back.sheet_index("Report").unwrap();
+    let sh = back.sheet(si).unwrap();
+    let c = CellRef::parse("A4").unwrap();
+    assert_eq!(sh.value(c), Value::text("Stored report"));
+    assert_eq!(crate::display::cell_look(&back, si, sh, c, &mut crate::cf::CfCache::default()).style, *back.styles.get(sh.style_id(c)));
+    for (cmd, params) in [("pivot.refresh", json!({})), ("pivot.layout", json!({"layout":"tabular"}))] {
+        let e = s.execute(cmd, params).unwrap_err().to_string();
+        assert!(e.contains("didn't save this PivotTable's source data"), "{e}");
+    }
+}
+
+#[test]
+fn consolidation_source_sheet_deletion_marks_its_ranges_broken_without_losing_the_report() {
+    let mut s = with_pivot(consolidation(false));
+    s.execute("pivot.refresh", json!({})).unwrap();
+    s.execute("home.deleteSheet", json!({"sheet": sheet_index(&s, "Data")})).unwrap();
+    assert_eq!(ranges(&s), ["#REF!", "#REF!"]);
+    assert!(s.execute("pivot.refresh", json!({})).is_err());
+    assert!(close(grand_total(&s), 43.21));
+    let (bytes, report) =
+        gridcraft_xlsx::write_xlsx_named_with(&s.doc().unwrap().wb, gridcraft_xlsx::XlsxKind::Workbook, "book.xlsx", Default::default()).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("source \"#REF!\" can't be found")), "{:?}", report.warnings);
+    assert!(gridcraft_xlsx::read_xlsx(&bytes).unwrap().0.sheet(0).unwrap().pivots.is_empty());
 }

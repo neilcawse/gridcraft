@@ -241,8 +241,7 @@ fn consolidation_range_that_no_longer_resolves_is_not_written() {
     assert!(parts.values().any(|v| v.contains("<cacheSource type=\"scenario\"")));
 }
 
-#[test]
-fn consolidation_of_another_workbook_warns() {
+fn replace_part(part: &str, edit: impl FnOnce(&str) -> String) -> Vec<u8> {
     let bytes = package();
     let mut parts: Vec<(String, Vec<u8>)> = {
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
@@ -255,16 +254,130 @@ fn consolidation_of_another_workbook_warns() {
             })
             .collect()
     };
-    for (name, b) in &mut parts {
-        if name == "xl/pivotCache/pivotCacheDefinition1.xml" {
-            *b = String::from_utf8(b.clone())
-                .unwrap()
-                .replace(r#"<rangeSet i1="0" i2="0" ref"#, r#"<rangeSet i1="0" i2="0" r:id="rId9" ref"#)
-                .into_bytes();
-        }
-    }
+    let (_, xml) = parts.iter_mut().find(|(n, _)| n == part).unwrap();
+    *xml = edit(std::str::from_utf8(xml).unwrap()).into_bytes();
     let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-    let (wb, report) = read_xlsx(&make_zip(&refs)).unwrap();
+    make_zip(&refs)
+}
+
+const CONS_DEF: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
+const CONS_REC: &str = "xl/pivotCache/pivotCacheRecords1.xml";
+const SCEN_DEF: &str = "xl/pivotCache/pivotCacheDefinition2.xml";
+
+#[test]
+fn consolidation_of_another_workbook_warns() {
+    let bytes = replace_part(CONS_DEF, |s| s.replace(r#"<rangeSet i1="0" i2="0" ref"#, r#"<rangeSet i1="0" i2="0" r:id="rId9" ref"#));
+    let (wb, report) = read_xlsx(&bytes).unwrap();
     assert_eq!(wb.sheet(1).unwrap().pivots.len(), 1, "only the scenario PivotTable");
     assert!(report.warnings.iter().any(|w| w.contains("another workbook")), "{:?}", report.warnings);
+}
+
+#[test]
+fn cached_source_options_and_unsaved_scenario_records_count_round_trip() {
+    let bytes = replace_part(SCEN_DEF, |s| {
+        s.replace(
+            r#"r:id="rId1" recordCount="2""#,
+            r#"saveData="0" recordCount="2" refreshOnLoad="1" enableRefresh="0" invalid="1" upgradeOnRefresh="0" missingItemsLimit="18""#,
+        )
+    });
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    assert!(wb.sheet(1).unwrap().pivots[1].cached.as_ref().unwrap().records.is_none());
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let scenario = parts.values().find(|xml| xml.contains("type=\"scenario\"")).unwrap();
+    for attr in [
+        r#"saveData="0""#,
+        r#"recordCount="2""#,
+        r#"refreshOnLoad="1""#,
+        r#"enableRefresh="0""#,
+        r#"invalid="1""#,
+        r#"upgradeOnRefresh="0""#,
+        r#"missingItemsLimit="18""#,
+    ] {
+        assert!(scenario.contains(attr), "missing {attr}: {scenario}");
+    }
+    assert!(!scenario.contains("r:id="));
+    assert_eq!(parts.keys().filter(|k| k.starts_with("xl/pivotCache/pivotCacheRecords")).count(), 1);
+    let (back, _) = read_xlsx(&saved).unwrap();
+    assert_eq!(wb.sheet(1).unwrap().pivots[1].cached, back.sheet(1).unwrap().pivots[1].cached);
+}
+
+#[test]
+fn cached_date_and_number_with_identical_serials_keep_distinct_types() {
+    let date = "2024-01-01T00:00:00";
+    let bytes = replace_part(SCEN_DEF, |s| {
+        let start = s.find("<cacheField name=\"res $B$5\"").unwrap();
+        format!(
+            r#"{}<cacheField name="res $B$5" numFmtId="14"><sharedItems containsString="0" containsNonDate="1" containsMixedTypes="1" containsDate="1" containsNumber="1" minValue="45292" maxValue="45292" minDate="{date}" maxDate="{date}" count="2"><d v="{date}"/><n v="45292"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#,
+            &s[..start]
+        )
+    });
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let before = wb.sheet(1).unwrap().pivots[1].cached.as_ref().unwrap();
+    assert_eq!(before.fields[2].items, [Value::number(45292.0), Value::number(45292.0)]);
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let scenario = parts.values().find(|xml| xml.contains("type=\"scenario\"")).unwrap();
+    for token in [
+        r#"numFmtId="14""#,
+        r#"containsDate="1""#,
+        r#"containsNonDate="1""#,
+        r#"minDate="2024-01-01T00:00:00""#,
+        r#"<d v="2024-01-01T00:00:00"/><n v="45292"/>"#,
+    ] {
+        assert!(scenario.contains(token), "missing {token}: {scenario}");
+    }
+    let records = parts.values().find(|xml| xml.contains("<pivotCacheRecords") && xml.contains("count=\"2\"")).unwrap();
+    assert!(records.contains(r#"<r><x v="0"/><x v="0"/><x v="0"/></r><r><x v="1"/><x v="0"/><x v="1"/></r>"#), "{records}");
+    let (back, _) = read_xlsx(&saved).unwrap();
+    assert_eq!(Some(before), back.sheet(1).unwrap().pivots[1].cached.as_ref());
+}
+
+#[test]
+fn malformed_or_unsupported_caches_leave_a_warning_and_keep_report_cells() {
+    for (part, replace, by, warning) in [
+        (CONS_REC, "count=\"3\"", "count=\"4294967295\"", "declared count"),
+        (CONS_DEF, "recordCount=\"3\"", "recordCount=\"2\"", "declared count"),
+        (CONS_REC, "<x v=\"2\"/>", "<x v=\"4294967295\"/>", "shared item"),
+        (CONS_REC, "<x v=\"2\"/>", "", "one value per field"),
+        (CONS_REC, "<x v=\"2\"/>", "<unknown/>", "invalid cache item"),
+        (CONS_DEF, "name=\"Row\"", "name=\"Row\" formula=\"1\" databaseField=\"0\"", "grouped or calculated"),
+        (CONS_DEF, "</sharedItems></cacheField>", "</sharedItems><fieldGroup/></cacheField>", "grouped or calculated"),
+    ] {
+        let bytes = replace_part(part, |s| s.replacen(replace, by, 1));
+        let (wb, report) = read_xlsx(&bytes).unwrap();
+        let sh = wb.sheet(1).unwrap();
+        assert_eq!(sh.pivots.len(), 1, "{by}: {:?}", report.warnings);
+        assert_eq!(sh.value(CellRef::parse("A4").unwrap()), t("Sum of Value"));
+        assert!(report.warnings.iter().any(|w| w.contains(warning)), "{by}: {:?}", report.warnings);
+    }
+}
+
+#[test]
+fn scoped_consolidation_range_follows_renamed_sheet_and_xstring_escapes() {
+    let (mut wb, _) = read_xlsx(&package()).unwrap();
+    wb.names.push(DefinedName {
+        name: "Taxes".into(),
+        scope: Some(0),
+        formula: "$D$1:$E$2".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    if let PivotCacheKind::Consolidation(c) = &mut wb.sheet_mut(1).unwrap().pivots[0].cached.as_mut().unwrap().kind {
+        c.ranges[1].source = "Data!Taxes".into();
+        c.pages[0][0] = "Page\u{1}name".into();
+    }
+    wb.sheet_mut(0).unwrap().name = "Source_x0041_ Data".into();
+    wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, "Data", "Source_x0041_ Data"));
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let cons = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).unwrap();
+    assert!(cons.contains(r#"name="Taxes" sheet="Source_x005F_x0041_ Data""#), "{cons}");
+    assert!(cons.contains(r#"name="Page_x0001_name""#), "{cons}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let c = consolidation(&back.sheet(1).unwrap().pivots[0]);
+    assert_eq!(c.ranges[1].source, "'Source_x0041_ Data'!Taxes");
+    assert_eq!(c.pages[0][0], "Page\u{1}name");
 }

@@ -496,10 +496,7 @@ impl PivotWriter {
     }
 
     /// Writes PivotTable `idx` of sheet `si`, made from consolidation ranges or scenarios, from
-    /// the cache the model holds (`cached`): its source, fields and records as they are, which
-    /// the report on the sheet was computed from, and without `refreshOnLoad` (see the module
-    /// documentation). A consolidation range that no longer resolves isn't written, so neither
-    /// is the PivotTable, as for a worksheet source that can't be found.
+    /// its modelled cache. A consolidation range that no longer resolves is refused, as for a worksheet source.
     fn add_cached(&mut self, wb: &Workbook, si: usize, idx: usize, cached: &PivotCachedSource, out: &mut Out, rels: &mut Rels) {
         let Some(sheet) = wb.sheet(si) else { return };
         let Some(pt) = sheet.pivots.get(idx) else { return };
@@ -516,6 +513,15 @@ impl PivotWriter {
                 }
             },
         };
+        if cached.records.as_ref().is_some_and(|rs| {
+            (rs.len() as u64).saturating_mul(cached.fields.len() as u64) > MAX_RECORD_CELLS || rs.iter().any(|r| r.len() != cached.fields.len())
+        }) {
+            out.warn(format!(
+                "PivotTable \"{}\" on sheet \"{}\" was not saved: its records exceed the limit or don't match its fields.",
+                pt.name, sheet.name
+            ));
+            return;
+        }
         let cache = cached_cache(cached, pt, si, source_type, source_xml, wb.date_system);
         let axis_map: AxisMap = pt
             .rows
@@ -534,7 +540,8 @@ impl PivotWriter {
             rid
         });
         let cache_part = format!("xl/pivotCache/pivotCacheDefinition{n}.xml");
-        out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), cache_xml(&cache, rec_rid.as_deref(), wb.date_system, false).into_bytes());
+        let xml = cache_xml(&cache, rec_rid.as_deref(), wb.date_system, false, Some((cached, &mut out.num_fmts)));
+        out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), xml.into_bytes());
         self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
         let b = self.built.len();
         self.built.push((n, cache_id, false, cache));
@@ -598,7 +605,7 @@ impl PivotWriter {
         } else {
             None
         };
-        out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), cache_xml(&cache, rec_rid.as_deref(), wb.date_system, refresh_on_load).into_bytes());
+        out.part(&cache_part, Some(CT_PIVOT_CACHE_DEF), cache_xml(&cache, rec_rid.as_deref(), wb.date_system, refresh_on_load, None).into_bytes());
         self.caches.push((cache_id, format!("pivotCache/pivotCacheDefinition{n}.xml")));
         let b = self.built.len();
         self.built.push((n, cache_id, refresh_on_load, cache));
@@ -1218,7 +1225,7 @@ fn consolidation_xml(wb: &Workbook, host: usize, c: &PivotConsolidation) -> Resu
         for page in &c.pages {
             let _ = write!(s, "<page count=\"{}\">", page.len());
             for item in page {
-                let _ = write!(s, "<pageItem name=\"{}\"/>", esc_attr(item));
+                let _ = write!(s, "<pageItem name=\"{}\"/>", cached_attr(item));
             }
             s.push_str("</page>");
         }
@@ -1240,12 +1247,12 @@ fn consolidation_xml(wb: &Workbook, host: usize, c: &PivotConsolidation) -> Resu
         match RangeRef::parse(&body.replace('$', "")) {
             Some(range) => {
                 let sheet = sheet.map_or_else(|| wb.sheet(host).map_or(String::new(), |s| s.name.clone()), |s| s.to_string());
-                let _ = write!(s, " ref=\"{}\" sheet=\"{}\"", range.a1(), esc_attr(&sheet));
+                let _ = write!(s, " ref=\"{}\" sheet=\"{}\"", range.a1(), cached_attr(&sheet));
             }
             None => {
-                let _ = write!(s, " name=\"{}\"", esc_attr(body));
+                let _ = write!(s, " name=\"{}\"", cached_attr(body));
                 if let Some(sheet) = sheet {
-                    let _ = write!(s, " sheet=\"{}\"", esc_attr(&sheet));
+                    let _ = write!(s, " sheet=\"{}\"", cached_attr(&sheet));
                 }
             }
         }
@@ -1265,35 +1272,45 @@ fn cached_cache(cached: &PivotCachedSource, pt: &PivotTable, si: usize, source_t
         .enumerate()
         .map(|(k, f)| {
             let mut stats = Stats::default();
-            let mut index = HashMap::new();
-            for (i, v) in f.items.iter().enumerate() {
+            for v in &f.items {
                 stats.add(v);
-                index.entry(key(v)).or_insert(i as u32);
             }
             CField {
                 name: f.name.clone(),
                 col: Some(k as u32),
                 stats,
                 items: f.items.clone(),
-                index,
+                index: HashMap::new(),
                 itemized: !f.items.is_empty(),
                 group: None,
                 formula: None,
             }
         })
         .collect();
-    let records = cached.records.as_ref().map(|records| {
+    let records = cached.records.as_ref().filter(|_| cached.options.save_data != Some(false)).map(|records| {
+        let index: Vec<_> = cached
+            .fields
+            .iter()
+            .map(|f| {
+                let mut idx = HashMap::new();
+                for (i, v) in f.items.iter().enumerate() {
+                    idx.entry(cached_key(v, f.item_dates.get(&i).map(AsRef::as_ref))).or_insert(i);
+                }
+                idx
+            })
+            .collect();
         let mut s = String::new();
-        for rec in records.iter() {
+        for (row, rec) in records.iter().enumerate() {
+            let dates = cached.record_dates.get(&row);
             s.push_str("<r>");
-            for (v, f) in rec.iter().zip(fields.iter_mut()) {
+            for (col, (v, f)) in rec.iter().zip(&mut fields).enumerate() {
                 f.stats.add(v);
-                // Text items match case-insensitively in `index`; only the very value is an `<x>`.
-                match f.index.get(&key(v)).filter(|&&i| f.items.get(i as usize) == Some(v)) {
+                let date = dates.and_then(|d| d.get(&col)).map(AsRef::as_ref);
+                match index[col].get(&cached_key(v, date)) {
                     Some(i) => {
                         let _ = write!(s, "<x v=\"{i}\"/>");
                     }
-                    None => s.push_str(&item_xml(v, sys, false)),
+                    None => write_cached_item(&mut s, v, date, sys),
                 }
             }
             s.push_str("</r>");
@@ -1310,6 +1327,37 @@ fn cached_cache(cached: &PivotCachedSource, pt: &PivotTable, si: usize, source_t
         records,
         slicer_fields: vec![],
         slicer_id: None,
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum CachedKey<'a> {
+    Date(&'a str),
+    Text(&'a str),
+    Other(Key),
+}
+
+fn cached_key<'a>(v: &'a Value, date: Option<&'a str>) -> CachedKey<'a> {
+    match (v, date) {
+        (_, Some(date)) => CachedKey::Date(date),
+        (Value::Text(t), _) => CachedKey::Text(t),
+        _ => CachedKey::Other(key(v)),
+    }
+}
+
+fn cached_attr(text: &str) -> String {
+    esc_attr(&crate::xml::encode_xstring(text))
+}
+
+fn write_cached_item(s: &mut String, v: &Value, date: Option<&str>, sys: DateSystem) {
+    if let Some(date) = date {
+        let _ = write!(s, "<d v=\"{}\"/>", esc_attr(date));
+    } else if let Value::Text(t) = v {
+        let _ = write!(s, "<s v=\"{}\"/>", cached_attr(t));
+    } else if let Value::Number(n) = v {
+        let _ = write!(s, "<n v=\"{n}\"/>");
+    } else {
+        s.push_str(&item_xml(v, sys, false));
     }
 }
 
@@ -1355,7 +1403,45 @@ fn item_xml(v: &Value, sys: DateSystem, date: bool) -> String {
     }
 }
 
-fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_load: bool) -> String {
+fn optional_bool(s: &mut String, name: &str, value: Option<bool>) {
+    if let Some(v) = value {
+        let _ = write!(s, " {name}=\"{}\"", u8::from(v));
+    }
+}
+
+fn write_imported_shared_attrs(s: &mut String, st: &gridcraft_model::PivotSharedItems) {
+    for (name, value) in [
+        ("containsSemiMixedTypes", st.semi_mixed),
+        ("containsNonDate", st.non_date),
+        ("containsDate", st.date),
+        ("containsString", st.string),
+        ("containsBlank", st.blank),
+        ("containsMixedTypes", st.mixed),
+        ("containsNumber", st.number),
+        ("containsInteger", st.integer),
+        ("longText", st.long_text),
+    ] {
+        optional_bool(s, name, value);
+    }
+    for (name, value) in [("minValue", st.min_value), ("maxValue", st.max_value)] {
+        if let Some(v) = value {
+            let _ = write!(s, " {name}=\"{v}\"");
+        }
+    }
+    for (name, value) in [("minDate", &st.min_date), ("maxDate", &st.max_date)] {
+        if let Some(v) = value {
+            let _ = write!(s, " {name}=\"{}\"", esc_attr(v));
+        }
+    }
+}
+
+fn cache_xml(
+    c: &Cache,
+    records_rid: Option<&str>,
+    sys: DateSystem,
+    refresh_on_load: bool,
+    mut cached: Option<(&PivotCachedSource, &mut crate::styles::NumFmts)>,
+) -> String {
     let mut s = format!("{XML_DECL}<pivotCacheDefinition xmlns=\"{NS_MAIN}\" xmlns:r=\"{NS_REL}\"");
     match (records_rid, &c.records) {
         (Some(rid), Some((count, _))) => {
@@ -1366,6 +1452,21 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
     if refresh_on_load {
         s.push_str(" refreshOnLoad=\"1\"");
     }
+    if let Some((cached, _)) = &cached {
+        let o = &cached.options;
+        optional_bool(&mut s, "refreshOnLoad", o.refresh_on_load);
+        optional_bool(&mut s, "enableRefresh", o.enable_refresh);
+        optional_bool(&mut s, "invalid", o.invalid);
+        optional_bool(&mut s, "upgradeOnRefresh", o.upgrade_on_refresh);
+        if let Some(limit) = o.missing_items_limit {
+            let _ = write!(s, " missingItemsLimit=\"{limit}\"");
+        }
+        if records_rid.is_some() {
+            optional_bool(&mut s, "saveData", o.save_data);
+        } else if let Some(count) = o.unsaved_record_count {
+            let _ = write!(s, " recordCount=\"{count}\"");
+        }
+    }
     s.push_str(" refreshedBy=\"GridCraft\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">");
     if c.source_xml.is_empty() {
         let _ = write!(s, "<cacheSource type=\"{}\"/>", c.source_type);
@@ -1373,9 +1474,25 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
         let _ = write!(s, "<cacheSource type=\"{}\">{}</cacheSource>", c.source_type, c.source_xml);
     }
     let _ = write!(s, "<cacheFields count=\"{}\">", c.fields.len());
-    for f in &c.fields {
-        let fmt = if f.group.is_some() { 14 } else { 0 };
-        let _ = write!(s, "<cacheField name=\"{}\" numFmtId=\"{fmt}\"", esc_attr(&f.name));
+    for (i, f) in c.fields.iter().enumerate() {
+        let mut cached_field = None;
+        if let Some((cached, fmts)) = &mut cached
+            && let Some(field) = cached.fields.get(i)
+        {
+            cached_field = Some(field);
+            let _ = write!(s, "<cacheField name=\"{}\"", cached_attr(&f.name));
+            if let Some(fmt) = &field.format {
+                let id = fmt.builtin_id().unwrap_or_else(|| fmts.id(fmt.as_str()));
+                let _ = write!(s, " numFmtId=\"{id}\"");
+            }
+            if field.shared.is_none() && field.items.is_empty() {
+                s.push_str("/>");
+                continue;
+            }
+        } else {
+            let fmt = if f.group.is_some() { 14 } else { 0 };
+            let _ = write!(s, "<cacheField name=\"{}\" numFmtId=\"{fmt}\"", esc_attr(&f.name));
+        }
         if let Some(formula) = &f.formula {
             let _ = write!(s, " formula=\"{}\"", esc_attr(formula));
         }
@@ -1386,7 +1503,9 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
         let st = &f.stats;
         if f.col.is_some() {
             s.push_str("<sharedItems");
-            if let Some(g) = &f.group {
+            if let Some(st) = cached_field.and_then(|f| f.shared.as_ref()) {
+                write_imported_shared_attrs(&mut s, st);
+            } else if let Some(g) = &f.group {
                 s.push_str(" containsSemiMixedTypes=\"0\" containsNonDate=\"0\" containsDate=\"1\" containsString=\"0\"");
                 if st.blank {
                     s.push_str(" containsBlank=\"1\"");
@@ -1421,8 +1540,12 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
             }
             if f.itemized {
                 let _ = write!(s, " count=\"{}\">", f.items.len());
-                for v in &f.items {
-                    s.push_str(&item_xml(v, sys, false));
+                for (i, v) in f.items.iter().enumerate() {
+                    if let Some(field) = cached_field {
+                        write_cached_item(&mut s, v, field.item_dates.get(&i).map(AsRef::as_ref), sys);
+                    } else {
+                        s.push_str(&item_xml(v, sys, false));
+                    }
                 }
                 s.push_str("</sharedItems>");
             } else {

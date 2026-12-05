@@ -223,14 +223,13 @@ pub(super) fn grand_totals(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 pub(super) fn refresh(s: &mut Session, p: &Json) -> Result<Json> {
-    // A source Refresh can't read again (scenarios, a consolidation the documentation doesn't
-    // settle) keeps its report and cached records.
     let (si, pi) = find_pivot(s, p)?;
-    let wb = &s.doc()?.wb;
-    if let Some(why) = wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).and_then(|pt| pv::refresh_refusal(wb, pt, si)) {
-        return Err(other(why));
-    }
-    update(s, p, |_, src, _| Ok(json!({"records": src.rows.len()})))
+    let replace = bool_param(p, "replace").unwrap_or(false);
+    edit(s, |cx| {
+        let records = pv::reload(&mut cx.wb, si, pi, replace).map_err(other)?;
+        cx.structural = true;
+        Ok(json!({"records": records}))
+    })
 }
 
 pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
@@ -242,9 +241,8 @@ pub(super) fn refresh_all(s: &mut Session, p: &Json) -> Result<Json> {
             let count = cx.wb.sheet(si).map(|sh| sh.pivots.len()).unwrap_or(0);
             for pi in 0..count {
                 let name = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).map(|p| p.name.clone()).unwrap_or_default();
-                let refusal = cx.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).and_then(|pt| pv::refresh_refusal(&cx.wb, pt, si));
-                match refusal.map_or_else(|| pv::refresh(&mut cx.wb, si, pi, replace).map(|_| ()), Err) {
-                    Ok(()) => n += 1,
+                match pv::reload(&mut cx.wb, si, pi, replace) {
+                    Ok(_) => n += 1,
                     Err(e) => errors.push(json!({"pivot": name, "error": e})),
                 }
             }

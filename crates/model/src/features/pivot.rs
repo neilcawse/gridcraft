@@ -263,17 +263,40 @@ pub struct PivotTable {
     pub cached: Option<PivotCachedSource>,
 }
 
+/// Most cells in a native PivotTable records snapshot, on read, refresh and write.
+pub const MAX_PIVOT_CACHE_RECORD_CELLS: u64 = 2_000_000;
+
 /// A PivotTable source other than a worksheet list, with its pivot cache: the fields and the
 /// records the report was last computed from (ECMA-376 Part 1 §18.10.1.67 `cacheSource`,
 /// §18.10.1.68 `pivotCacheRecords`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PivotCachedSource {
     pub kind: PivotCacheKind,
+    /// Cache definition options (§18.10.1.67), excluding producer and version stamps.
+    #[serde(default)]
+    pub options: PivotCacheOptions,
     /// The cache fields, in cache order (records hold one value per field).
     pub fields: Vec<PivotCacheField>,
     /// The records (one value per field), shared between workbook clones; `None` when the file
     /// didn't save them (`saveData="0"`), so the report can't be recomputed.
     pub records: Option<std::sync::Arc<Vec<Vec<Value>>>>,
+    /// Original date-time values, keyed by record then field. Unlike worksheet serial numbers,
+    /// these are a distinct cache type (§18.10.1 `d`), even when a number has the same value.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub record_dates: std::sync::Arc<std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, std::sync::Arc<str>>>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotCacheOptions {
+    pub refresh_on_load: Option<bool>,
+    pub enable_refresh: Option<bool>,
+    pub save_data: Option<bool>,
+    pub invalid: Option<bool>,
+    pub missing_items_limit: Option<u32>,
+    pub upgrade_on_refresh: Option<bool>,
+    /// The source's row count when there is no saved records part.
+    pub unsaved_record_count: Option<u32>,
 }
 
 /// What a cached PivotTable source stands for.
@@ -314,6 +337,29 @@ pub struct PivotRangeSet {
 pub struct PivotCacheField {
     pub name: String,
     pub items: Vec<Value>,
+    pub format: Option<NumFmt>,
+    /// Sparse original date-time values of the shared items, by index.
+    pub item_dates: std::collections::BTreeMap<usize, std::sync::Arc<str>>,
+    /// Type flags and bounds from an imported `<sharedItems>` element. Refresh invalidates them.
+    pub shared: Option<PivotSharedItems>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotSharedItems {
+    pub semi_mixed: Option<bool>,
+    pub non_date: Option<bool>,
+    pub date: Option<bool>,
+    pub string: Option<bool>,
+    pub blank: Option<bool>,
+    pub mixed: Option<bool>,
+    pub number: Option<bool>,
+    pub integer: Option<bool>,
+    pub long_text: Option<bool>,
+    pub min_value: Option<f64>,
+    pub max_value: Option<f64>,
+    pub min_date: Option<String>,
+    pub max_date: Option<String>,
 }
 
 impl PivotTable {
@@ -334,10 +380,13 @@ impl PivotCachedSource {
         enum Key<'a> {
             Number(u64),
             Text(&'a str),
-            Other(String),
+            Blank,
+            Bool(bool),
+            Error(gridcraft_core::CellError),
         }
-        // Blanks, booleans and errors are few distinct values; their debug text keys them.
         for (i, f) in self.fields.iter_mut().enumerate() {
+            f.item_dates.clear();
+            f.shared = None;
             let mut seen = std::collections::HashSet::new();
             f.items = records
                 .iter()
@@ -346,12 +395,17 @@ impl PivotCachedSource {
                     seen.insert(match v {
                         Value::Number(n) => Key::Number(n.to_bits()),
                         Value::Text(t) => Key::Text(t.as_ref()),
-                        other => Key::Other(format!("{other:?}")),
+                        Value::Empty => Key::Blank,
+                        Value::Bool(b) => Key::Bool(*b),
+                        Value::Error(e) => Key::Error(*e),
+                        Value::Array(_) => return false,
                     })
                 })
                 .cloned()
                 .collect();
         }
+        self.record_dates = Default::default();
+        self.options.unsaved_record_count = None;
         self.records = Some(std::sync::Arc::new(records));
     }
 }

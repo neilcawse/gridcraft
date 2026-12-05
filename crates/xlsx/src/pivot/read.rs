@@ -1,6 +1,6 @@
 use gridcraft_core::{CellError, Value};
 use gridcraft_model::{PivotDataCell, PivotItemRef, pivot_key};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
     CUSTOM_SUBTOTALS, CellRef, Ctx, DateSystem, EXT_GC_DATA_FIELD, EXT_X14_FIELD, EXT_X14_TABLE, EXT_XPDL_TABLE, El, HashMap, IoError, MAX_FIELDS,
@@ -8,7 +8,11 @@ use super::{
     PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, RangeRef, VALUES_FIELD,
     abs_range, func_caption, func_from, number_to_text, quote_sheet, same, serial_from_iso_ymd,
 };
-use gridcraft_model::{NumFmt, PivotCacheField, PivotCacheKind, PivotCachedSource, PivotConsolidation, PivotRangeSet, WorksheetSourceAttrs};
+use crate::xml::decode_xstring;
+use gridcraft_model::{
+    NumFmt, PivotCacheField, PivotCacheKind, PivotCacheOptions, PivotCachedSource, PivotConsolidation, PivotRangeSet, PivotSharedItems,
+    WorksheetSourceAttrs,
+};
 
 /// Cap on custom `<tableStyle>` definitions and elements read from `styles.xml`.
 const MAX_TABLE_STYLES: usize = 512;
@@ -423,30 +427,103 @@ fn read_cached_source(cx: &mut Ctx<'_>, part: &str, x: &El, src: Option<&El>, sh
         Some("scenario") => PivotCacheKind::Scenario,
         _ => PivotCacheKind::Consolidation(read_consolidation(cx, src?.child("consolidation"), sheet_name)?),
     };
-    let fields = read_fields(cx, part, x)?;
-    if fields.iter().any(|f| f.group.is_some() || f.formula.is_some() || !f.database) {
-        cx.warn("grouped or calculated fields of a PivotTable made from consolidation ranges or scenarios are not supported; kept as plain cells");
+    let (fields, saved_fields) = read_cached_fields(cx, x)?;
+    let (records, record_dates) = read_cached_records(cx, part, x, &saved_fields)?;
+    let options = PivotCacheOptions {
+        refresh_on_load: x.attr_bool("refreshOnLoad"),
+        enable_refresh: x.attr_bool("enableRefresh"),
+        save_data: if records.is_none() { Some(false) } else { x.attr_bool("saveData") },
+        invalid: x.attr_bool("invalid"),
+        missing_items_limit: x.attr_u32("missingItemsLimit"),
+        upgrade_on_refresh: x.attr_bool("upgradeOnRefresh"),
+        unsaved_record_count: if records.is_none() { x.attr_u32("recordCount") } else { None },
+    };
+    let cached = PivotCachedSource { kind, options, fields: saved_fields, records, record_dates: Arc::new(record_dates) };
+    Some(CacheIn { fields, cached: Some(cached), ..Default::default() })
+}
+
+fn read_cached_fields(cx: &mut Ctx<'_>, x: &El) -> Option<(Vec<FieldIn>, Vec<PivotCacheField>)> {
+    let elements = x.child("cacheFields");
+    let count = elements.map_or(0, |e| e.kids("cacheField").count());
+    if count == 0 || count > MAX_FIELDS || elements.is_some_and(|e| !valid_count(e, "count", count)) {
+        cx.warn("a PivotTable's cache field count is invalid or exceeds the field limit; kept as plain cells");
         return None;
     }
-    let records = if x.flag("saveData", true) {
-        let rid = x.attr("r:id").or_else(|| x.attr("id"));
-        let target = rid.and_then(|rid| {
-            let rels = cx.pkg.rels(part).ok()?;
-            rels.iter().find(|r| r.id == rid && !r.external && r.kind == "pivotCacheRecords").map(|r| r.target.clone())
-        });
-        match target {
-            Some(t) => Some(read_records(cx, &t, &fields)?),
-            None => None,
+    let mut fields = Vec::with_capacity(count);
+    let mut saved_fields = Vec::with_capacity(count);
+    for element in elements.into_iter().flat_map(|e| e.kids("cacheField")) {
+        if element.child("fieldGroup").is_some() || element.attr("formula").is_some() || !element.flag("databaseField", true) {
+            cx.warn(
+                "grouped or calculated fields of a PivotTable made from consolidation ranges or scenarios are not supported; kept as plain cells",
+            );
+            return None;
         }
+        let mut items = Vec::new();
+        let mut item_dates = BTreeMap::new();
+        let shared = element.child("sharedItems");
+        if let Some(si) = shared {
+            if !valid_count(si, "count", si.children.len()) {
+                cx.warn("a PivotTable's shared item count is invalid; kept as plain cells");
+                return None;
+            }
+            for (i, item) in si.children.iter().enumerate() {
+                let Some((value, date)) = cached_item(item, cx.date_system) else {
+                    cx.warn("a PivotTable's cache has an invalid shared item; kept as plain cells");
+                    return None;
+                };
+                if let Some(date) = date {
+                    item_dates.insert(i, date);
+                }
+                items.push(value);
+            }
+        }
+        let name = decode_xstring(element.attr("name").unwrap_or(""));
+        fields.push(FieldIn {
+            name: name.clone(),
+            database: true,
+            items: items.iter().map(super::label).collect(),
+            item_values: items.clone(),
+            ..Default::default()
+        });
+        saved_fields.push(PivotCacheField {
+            name,
+            items,
+            format: if element.attr_u32("numFmtId") == Some(0) { Some(NumFmt::default()) } else { pivot_number_format(element, cx) },
+            item_dates,
+            shared: shared.map(read_shared_options),
+        });
+    }
+    Some((fields, saved_fields))
+}
+
+type DateItems = BTreeMap<usize, BTreeMap<usize, Arc<str>>>;
+
+fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCacheField]) -> Option<(Option<Arc<Vec<Vec<Value>>>>, DateItems)> {
+    let save_data = x.attr_bool("saveData");
+    let rid = x.attr("r:id").or_else(|| x.attr("id"));
+    if save_data != Some(false)
+        && let Some(rid) = rid
+    {
+        let target = cx
+            .pkg
+            .rels(part)
+            .ok()
+            .and_then(|rels| rels.iter().find(|r| r.id == rid && !r.external && r.kind == "pivotCacheRecords").map(|r| r.target.clone()));
+        let Some(target) = target else {
+            cx.warn("a PivotTable's cache records relationship is missing or invalid; kept as plain cells");
+            return None;
+        };
+        let (records, dates) = read_records(cx, &target, fields, x.attr("recordCount"))?;
+        Some((Some(Arc::new(records)), dates))
     } else {
-        None
-    };
-    let cached = PivotCachedSource {
-        kind,
-        fields: fields.iter().map(|f| PivotCacheField { name: f.name.clone(), items: f.item_values.clone() }).collect(),
-        records: records.map(Arc::new),
-    };
-    Some(CacheIn { fields, cached: Some(cached), ..Default::default() })
+        if x.attr("recordCount").is_some()
+            && (x.attr_u32("recordCount").is_none() || (save_data != Some(false) && x.attr_u32("recordCount") != Some(0)))
+        {
+            cx.warn("a PivotTable's declared record count is invalid; kept as plain cells");
+            return None;
+        }
+        Some((None, BTreeMap::new()))
+    }
 }
 
 /// A `consolidation` element: its page fields and ranges, each range's reference written as a
@@ -456,24 +533,39 @@ fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str) -> Opt
         cx.warn("a PivotTable's consolidation source names no ranges; kept as plain cells");
         return None;
     };
-    let pages: Vec<Vec<String>> = c
-        .child("pages")
-        .map(|p| p.kids("page").take(4).map(|pg| pg.kids("pageItem").map(|i| i.attr("name").unwrap_or("").to_string()).collect()).collect())
-        .unwrap_or_default();
+    let mut pages = Vec::new();
+    if let Some(value) = c.child("pages") {
+        if !valid_count(value, "count", value.children.len()) || value.children.len() > 4 {
+            cx.warn("a PivotTable's consolidation page count is invalid; kept as plain cells");
+            return None;
+        }
+        for page in value.kids("page") {
+            if !valid_count(page, "count", page.children.len()) {
+                cx.warn("a PivotTable's consolidation page item count is invalid; kept as plain cells");
+                return None;
+            }
+            pages.push(page.kids("pageItem").map(|i| decode_xstring(i.attr("name").unwrap_or(""))).collect::<Vec<_>>());
+        }
+    }
+    if c.child("rangeSets").is_some_and(|rs| !valid_count(rs, "count", rs.children.len())) {
+        cx.warn("a PivotTable's consolidation range count is invalid; kept as plain cells");
+        return None;
+    }
     let mut ranges = Vec::new();
     for rs in c.child("rangeSets").into_iter().flat_map(|r| r.kids("rangeSet")) {
         if rs.attr("r:id").or_else(|| rs.attr("id")).is_some() {
             cx.warn("a PivotTable consolidating ranges of another workbook is not supported; kept as plain cells");
             return None;
         }
-        let sheet = rs.attr("sheet").filter(|s| !s.is_empty());
-        let source = match (rs.attr("name").map(str::trim).filter(|n| !n.is_empty()), rs.attr("ref")) {
-            (Some(n), _) => match sheet {
+        // rangeSet/@sheet and @name are ST_Xstring (ECMA-376 Part 1, CT_RangeSet).
+        let sheet = consolidation_sheet(rs.attr("sheet"));
+        let source = match (rs.attr("name").map(str::trim).filter(|n| !n.is_empty()).map(decode_xstring), rs.attr("ref")) {
+            (Some(n), _) => match sheet.as_deref() {
                 Some(s) => format!("{}!{n}", quote_sheet(s)),
-                None => n.to_string(),
+                None => n,
             },
             (None, Some(r)) => match RangeRef::parse(&r.replace('$', "")) {
-                Some(r) => format!("{}!{}", quote_sheet(sheet.unwrap_or(sheet_name)), abs_range(&r)),
+                Some(r) => format!("{}!{}", quote_sheet(sheet.as_deref().unwrap_or(sheet_name)), abs_range(&r)),
                 None => String::new(),
             },
             (None, None) => String::new(),
@@ -495,46 +587,105 @@ fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str) -> Opt
     Some(PivotConsolidation { auto_page: c.flag("autoPage", true), pages, ranges })
 }
 
-/// Most record cells read from a cache's records part (the writer's records limit).
-const MAX_READ_RECORD_CELLS: usize = 2_000_000;
+/// Decode the only sheet qualifier in a range set. Both direct ranges and scoped names use
+/// this result. The caller uses the report sheet for an unqualified cell range.
+fn consolidation_sheet(raw: Option<&str>) -> Option<String> {
+    raw.filter(|name| !name.is_empty()).map(decode_xstring)
+}
+
+fn valid_count(e: &El, attr: &str, actual: usize) -> bool {
+    e.attr(attr).is_none_or(|n| n.trim().parse::<u32>().ok().is_some_and(|n| n as usize == actual))
+}
+
+fn read_shared_options(e: &El) -> PivotSharedItems {
+    PivotSharedItems {
+        semi_mixed: e.attr_bool("containsSemiMixedTypes"),
+        non_date: e.attr_bool("containsNonDate"),
+        date: e.attr_bool("containsDate"),
+        string: e.attr_bool("containsString"),
+        blank: e.attr_bool("containsBlank"),
+        mixed: e.attr_bool("containsMixedTypes"),
+        number: e.attr_bool("containsNumber"),
+        integer: e.attr_bool("containsInteger"),
+        long_text: e.attr_bool("longText"),
+        min_value: e.attr_f64("minValue"),
+        max_value: e.attr_f64("maxValue"),
+        min_date: e.attr("minDate").map(str::to_owned),
+        max_date: e.attr("maxDate").map(str::to_owned),
+    }
+}
+
+/// Cache dates keep their original datetime (including precision and timezone) in addition to
+/// the serial value used by the engine. Strings in cache items are ST_Xstring.
+fn cached_item(e: &El, sys: DateSystem) -> Option<(Value, Option<Arc<str>>)> {
+    let value = match e.name.as_str() {
+        "m" => Value::Empty,
+        "s" => Value::text(decode_xstring(e.attr("v")?)),
+        "n" => Value::Number(e.attr_f64("v")?),
+        "b" => Value::Bool(e.attr_bool("v")?),
+        "e" => Value::Error(CellError::parse(e.attr("v")?)?),
+        "d" => {
+            let s = e.attr("v")?;
+            let n = crate::sheet_read::parse_iso_datetime_with(s, |y, m, d| serial_from_iso_ymd(sys, y, m, d))?;
+            return Some((Value::Number(n), Some(Arc::from(s))));
+        }
+        _ => return None,
+    };
+    Some((value, None))
+}
+
+type CachedRecords = (Vec<Vec<Value>>, BTreeMap<usize, BTreeMap<usize, Arc<str>>>);
 
 /// The records of a pivot cache (§18.10.1.68): each `<r>`'s values, an `<x v>` naming the field's
 /// shared item. `None`, with a warning, for records that don't fit the fields.
-fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[FieldIn]) -> Option<Vec<Vec<Value>>> {
-    let bad = |cx: &mut Ctx<'_>, why: &str| {
-        cx.warn(format!("a PivotTable's cache records {part} {why}; kept as plain cells"));
-        None
-    };
-    let x = match cx.optional_xml(part) {
-        Ok(Some(x)) => x,
-        _ => return bad(cx, "are missing or could not be read"),
-    };
+fn read_records(cx: &mut Ctx<'_>, part: &str, fields: &[PivotCacheField], declared: Option<&str>) -> Option<CachedRecords> {
     let sys = cx.date_system;
-    let mut records = Vec::new();
-    let mut cells = 0usize;
-    for r in x.kids("r") {
-        cells = cells.saturating_add(fields.len());
-        if cells > MAX_READ_RECORD_CELLS {
-            return bad(cx, "are too many to read");
-        }
-        if r.children.len() != fields.len() {
-            return bad(cx, "don't have one value per field");
-        }
-        let mut rec = Vec::with_capacity(fields.len());
-        for (e, f) in r.children.iter().zip(fields) {
-            let v = if e.name == "x" {
-                match e.attr_u32("v").and_then(|i| f.item_values.get(i as usize)) {
-                    Some(v) => v.clone(),
-                    None => return bad(cx, "name a shared item that isn't there"),
+    let result: Result<CachedRecords, String> = (|| {
+        let bytes = cx.pkg.read(part).ok().flatten().ok_or("are missing or could not be read")?;
+        let mut records = Vec::new();
+        let mut dates = BTreeMap::new();
+        let malformed = |why: &str| IoError::Xml(why.to_owned());
+        let root = crate::xml::parse_streaming(&bytes, &["r"], &mut |r| {
+            if (records.len() as u64 + 1).saturating_mul(fields.len() as u64) > super::MAX_RECORD_CELLS {
+                return Err(malformed("exceed the records limit"));
+            }
+            if r.children.len() != fields.len() {
+                return Err(malformed("don't have one value per field"));
+            }
+            let mut rec = Vec::with_capacity(fields.len());
+            for (col, (e, f)) in r.children.iter().zip(fields).enumerate() {
+                let (value, date) = if e.name == "x" {
+                    let i = e.attr_u32("v").ok_or_else(|| malformed("have an invalid shared item index"))? as usize;
+                    (f.items.get(i).ok_or_else(|| malformed("name a shared item that isn't there"))?.clone(), f.item_dates.get(&i).cloned())
+                } else {
+                    cached_item(e, sys).ok_or_else(|| malformed("have an invalid cache item"))?
+                };
+                if let Some(date) = date {
+                    dates.entry(records.len()).or_insert_with(BTreeMap::new).insert(col, date);
                 }
-            } else {
-                item_label_val_el(e, sys).1
-            };
-            rec.push(v);
+                rec.push(value);
+            }
+            records.push(rec);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        if root.name != "pivotCacheRecords" || root.children.iter().any(|c| c.name != "extLst") {
+            return Err("have unexpected elements".into());
         }
-        records.push(rec);
+        if !valid_count(&root, "count", records.len())
+            || declared.is_some_and(|n| n.trim().parse::<u32>().ok().map(|n| n as usize) != Some(records.len()))
+        {
+            return Err("do not match their declared count".into());
+        }
+        Ok((records, dates))
+    })();
+    match result {
+        Ok(records) => Some(records),
+        Err(why) => {
+            cx.warn(format!("a PivotTable's cache records {part} {why}; kept as plain cells"));
+            None
+        }
     }
-    Some(records)
 }
 
 /// Binds the source of every PivotTable read to the defined name or table it stands for
@@ -1020,7 +1171,9 @@ fn read_table(cx: &mut Ctx<'_>, x: &El, cache: &CacheIn, id: u32) -> Option<Pivo
     let report_start_row = loc.start.row.saturating_sub(above);
     let last_range = RangeRef::new(CellRef::new(report_start_row, loc.start.col), loc.end);
     pt.last_range = Some(last_range);
-    pt.style_grid = PivotStyleGrid(Some(Arc::new(read_style_layout(x, loc, loc_el, page_rows, row_x.len(), col_x.len()))));
+    if cache.cached.is_none() {
+        pt.style_grid = PivotStyleGrid(Some(Arc::new(read_style_layout(x, loc, loc_el, page_rows, row_x.len(), col_x.len()))));
+    }
     if let Some(cells) = build_ooxml_data_index(x, loc, loc_el, report_start_row, &row_x, &col_x, &pfs, cache, &pt.values, &data_value) {
         pt.data_index.set_cells(cells);
     }
