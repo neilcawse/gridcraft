@@ -1019,7 +1019,7 @@ fn deleting_a_named_sources_sheet_drops_its_kept_pivots() {
     for scoped in [false, true] {
         let mut s = rename_session(named_hosts(scoped, "Data!$A$1:$B$3"));
         s.execute("sheet.rename", json!({"sheet": "Data", "name": "Src"})).unwrap();
-        s.execute("sheet.delete", json!({"sheet": "Src"})).unwrap();
+        s.execute("home.deleteSheet", json!({"sheet": "Src"})).unwrap();
         let (written, warnings, _) = save_package(&s.doc().unwrap().wb);
         assert!(written.is_empty(), "scoped: {scoped}: {written:?}");
         assert_eq!(warnings.iter().filter(|w| w.contains("was not saved")).count(), 2, "scoped: {scoped}: {warnings:?}");

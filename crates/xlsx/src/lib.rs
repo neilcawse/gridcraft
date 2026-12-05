@@ -60,7 +60,7 @@ use gridcraft_model::Workbook;
 
 pub use crypto::{DEFAULT_PASSWORD, DecryptError, check_encryption, decrypt};
 pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_csv, write_csv_limited, write_tsv};
-pub use import_rules::repair_sheet_names;
+pub use import_rules::{REPAIRED_ONLY, repair_sheet_names};
 pub use ods::{read_ods, read_ods_with};
 pub use package::MAX_PART;
 pub use passthrough::{chart_drawing_parents, place_after_open_sizing, rebase_links, rename_kept_chart_refs, rename_kept_pivot_sources, rewrite_kept_names};

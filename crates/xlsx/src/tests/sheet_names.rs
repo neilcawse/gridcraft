@@ -132,6 +132,39 @@ fn xlsx_sheet_names_the_formats_forbid_are_repaired_and_references_follow() {
     }
 }
 
+/// A formula naming a sheet the file doesn't have stays unresolved when repair gives another sheet
+/// that name: the second `Sheet1` becomes `Sheet1 (2)`, and `'Sheet1 (2)'!A1` (alone, in a range,
+/// as a 3-D span's end, a defined name's reference, a sheet's defined name) named no sheet when
+/// the file was written, so it reads `#REF!` (`#NAME?` for the name), with one warning, and stays
+/// so after a save; references to `Sheet1` still read the first.
+#[test]
+fn a_reference_to_a_name_only_repair_gave_stays_unresolved() {
+    let cell = |r: &str, f: &str| format!(r#"<row r="{}"><c r="{r}"><f>{f}</f><v>0</v></c></row>"#, &r[1..]);
+    let main = [
+        cell("A1", "'Sheet1 (2)'!A1"),
+        cell("A2", "SUM('Sheet1 (2)'!A1:A2)"),
+        cell("A3", "SUM('Main:Sheet1 (2)'!A1)"),
+        cell("A4", "'Sheet1 (2)'!Rate+1"),
+        cell("A5", "Sheet1!A1"),
+    ]
+    .concat();
+    let (first, second) = (r#"<row r="1"><c r="A1"><v>7</v></c></row>"#, r#"<row r="1"><c r="A1"><v>99</v></c></row>"#);
+    let bytes = package(&[("Main", &main), ("Sheet1", first), ("Sheet1", second)], r#"<definedName name="Far">'Sheet1 (2)'!$A$1</definedName>"#);
+    let (mut wb, report) = read_xlsx(&bytes).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "Sheet1", "Sheet1 (2)"]);
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("which the file doesn't have")).count(), 1, "{:?}", report.warnings);
+    let expected = [("A1", "#REF!"), ("A2", "SUM(#REF!)"), ("A3", "SUM(#REF!)"), ("A4", "#NAME?+1"), ("A5", "Sheet1!A1")];
+    for _ in 0..2 {
+        for (a1, text) in expected {
+            assert_eq!(formula(&wb, a1).as_deref(), Some(text), "{a1}");
+        }
+        assert_eq!(wb.names[0].formula, "#REF!");
+        let report;
+        (wb, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("which the file doesn't have")), "{:?}", report.warnings);
+    }
+}
+
 fn control_name_repair_keeps_reference(encoded: &str) {
     let main = format!(r#"<row r="1"><c r="A1"><f>g{encoded}h!A1</f><v>7</v></c></row>"#);
     let data = r#"<row r="1"><c r="A1"><v>7</v></c></row>"#;

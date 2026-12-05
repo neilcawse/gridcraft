@@ -1744,6 +1744,23 @@ mod tests {
         assert!(wb.check_sheet_name("Budget 2026", None).is_ok());
     }
 
+    /// A kept tab's name (a chart, dialog or macro sheet GridCraft keeps as read) is taken: a
+    /// person can't give it to a worksheet, and a made-up name skips it. The worksheet being
+    /// renamed keeps its own name.
+    #[test]
+    fn kept_tab_names_are_taken() {
+        let mut wb = Workbook::new();
+        wb.preserved = Some(Arc::new(crate::Preserved {
+            sheets: vec![crate::PreservedSheet { name: "Sheet2".into(), kind: crate::PreservedSheetKind::Chart, ..Default::default() }],
+            ..Default::default()
+        }));
+        assert_eq!(wb.next_sheet_name(), "Sheet3");
+        assert!(wb.tab_name_taken("SHEET2", None) && wb.tab_name_taken("sheet1", None));
+        assert!(!wb.tab_name_taken("Sheet1", Some(0)) && !wb.tab_name_taken("Sheet3", None));
+        assert_eq!(wb.check_sheet_name("sheet2", Some(0)), Err("That name is already taken. Try a different one.".into()));
+        assert!(wb.check_sheet_name("Sheet1", Some(0)).is_ok());
+    }
+
     /// One rule for every path: what the formats forbid is refused both for a typed name and
     /// for a stored one; only `History` differs, reserved when a person names a sheet.
     #[test]

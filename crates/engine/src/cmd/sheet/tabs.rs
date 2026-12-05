@@ -79,6 +79,18 @@ pub(super) fn delete_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         // Every reference into the deleted sheet becomes #REF!.
         cx.wb.rewrite_references(&|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order));
         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::delete_sheet(e, &name, &order))?;
+        // A PivotTable source naming the deleted sheet's name (`Data!rData`), which the formula
+        // rewrite leaves as a name, can't be found either: it becomes #REF! like a range source.
+        let on_deleted = |pt: &gridcraft_model::PivotTable| gridcraft_core::split_sheet(&pt.source).0.is_some_and(|s| s.eq_ignore_ascii_case(&name));
+        for si in 0..cx.wb.sheets.len() {
+            if !cx.wb.sheets[si].pivots.iter().any(on_deleted) {
+                continue;
+            }
+            let Some(sh) = cx.wb.sheet_mut(si) else { continue };
+            for pt in sh.pivots.iter_mut().filter(|pt| on_deleted(pt)) {
+                pt.source = gridcraft_core::CellError::Ref.as_str().to_owned();
+            }
+        }
         for &(si, c) in &forgotten {
             if let Some(cell) = cx.wb.sheet_mut(si).and_then(|sh| sh.cells.get_mut(c)) {
                 super::edit::forget_value(cell);

@@ -11549,6 +11549,7 @@ fn text_to_columns_keeps_a_mid_field_quote() {
 }
 
 mod seams;
+mod kept_tab_names;
 mod sheet_copy_names;
 mod sheet_copy_tables;
 mod sheet_name_rule;

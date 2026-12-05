@@ -170,7 +170,7 @@ fn sheet_renames<'a>(stored: &[(usize, &'a str)], repaired: &'a [String]) -> Vec
 
 /// Said once when a reference named a sheet the file doesn't have whose name repair gave another
 /// sheet ([`follow_sheet_renames`]).
-pub(crate) const REPAIRED_ONLY: &str =
+pub const REPAIRED_ONLY: &str =
     "Some formulas refer to a sheet the file doesn't have, under a name another sheet was given when it was repaired. GridCraft replaced those references with #REF! (#NAME? for a defined name of that sheet).";
 
 /// Repairs the sheet names of a workbook no reader here built (GridCraft's JSON format) as the
