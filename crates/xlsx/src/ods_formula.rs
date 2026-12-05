@@ -86,12 +86,27 @@ pub(crate) fn cell_formula(src: &str, sheets: &dyn Sheets) -> Result<String, Uns
     };
     match ns {
         "of" | "oooc" => translate(body, sheets, None),
-        // Excel's own syntax is imported as written, which can't follow a rename (a name that reads
-        // as a cell would read the cell): a formula using a renamed name keeps its saved result.
-        "msoxl" if body.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'))).any(|t| sheets.excel_name(t).is_some()) => {
-            Err(Unsupported("names Excel doesn't allow, written in Excel's syntax"))
+        "msoxl" => {
+            if body.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'))).any(|t| sheets.excel_name(t).is_some()) {
+                return Err(Unsupported("names Excel doesn't allow, written in Excel's syntax"));
+            }
+            // Excel-syntax references do not go through the OpenFormula bracket translator.
+            if sheets.repaired() {
+                use gridcraft_formula::lexer::{Tok, tokenize};
+                for token in tokenize(body).map_err(|_| Unsupported("malformed formula"))? {
+                    let Tok::Sheet(first, last) = token.tok else { continue };
+                    if first.starts_with('[') {
+                        continue;
+                    }
+                    for name in std::iter::once(first).chain(last) {
+                        if sheets.sheet(&name)? != name {
+                            return Err(Unsupported("a reference to a sheet whose name was repaired, written in Excel's syntax"));
+                        }
+                    }
+                }
+            }
+            Ok(body.to_string())
         }
-        "msoxl" => Ok(body.to_string()),
         _ => Err(Unsupported("formula syntax of another application")),
     }
 }

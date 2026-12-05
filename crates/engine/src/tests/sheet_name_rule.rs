@@ -103,7 +103,7 @@ fn a_json_reference_to_a_name_only_repair_gave_stays_unresolved() -> Result<(), 
     let mut saved = Workbook::new();
     saved.sheets = ["Main", "Sheet1", "Sheet1"].map(|n| Arc::new(Sheet::new(n))).to_vec();
     let main = Arc::make_mut(&mut saved.sheets[0]);
-    for (a1, f) in [("A1", "'Sheet1 (2)'!A1"), ("A2", "Sheet1!A1")] {
+    for (a1, f) in [("A1", "'Sheet1 (2)'!A1"), ("A2", "Sheet1!A1"), ("A3", "SUM('[1]Main:Sheet1 (2)'!A1)")] {
         main.set_cell(CellRef::parse(a1).ok_or(a1)?, Cell::formula(Formula::new(f)));
     }
     saved.names.push(DefinedName {
@@ -119,7 +119,7 @@ fn a_json_reference_to_a_name_only_repair_gave_stays_unresolved() -> Result<(), 
     assert_eq!(wb.sheets.iter().map(|sh| sh.name.as_str()).collect::<Vec<_>>(), ["Main", "Sheet1", "Sheet1 (2)"]);
     assert_eq!(warnings.iter().filter(|w| *w == gridcraft_xlsx::REPAIRED_ONLY).count(), 1, "{warnings:?}");
     let text = |a1: &str| wb.sheets[0].cell(CellRef::parse(a1)?).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
-    assert_eq!([text("A1"), text("A2")].map(Option::unwrap_or_default), ["#REF!", "Sheet1!A1"]);
+    assert_eq!([text("A1"), text("A2"), text("A3")].map(Option::unwrap_or_default), ["#REF!", "Sheet1!A1", "SUM('[1]Main:Sheet1 (2)'!A1)"]);
     assert_eq!(wb.names[0].formula, "#REF!");
     Ok(())
 }

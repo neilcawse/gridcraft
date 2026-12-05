@@ -146,14 +146,27 @@ fn a_reference_to_a_name_only_repair_gave_stays_unresolved() {
         cell("A3", "SUM('Main:Sheet1 (2)'!A1)"),
         cell("A4", "'Sheet1 (2)'!Rate+1"),
         cell("A5", "Sheet1!A1"),
+        cell("A6", "SUM('Sheet1 (3):Main'!A1)"),
+        cell("A7", "'[1]Sheet1 (2)'!A1"),
     ]
     .concat();
     let (first, second) = (r#"<row r="1"><c r="A1"><v>7</v></c></row>"#, r#"<row r="1"><c r="A1"><v>99</v></c></row>"#);
-    let bytes = package(&[("Main", &main), ("Sheet1", first), ("Sheet1", second)], r#"<definedName name="Far">'Sheet1 (2)'!$A$1</definedName>"#);
+    let bytes = package(
+        &[("Main", &main), ("Sheet1", first), ("Sheet1", second), ("Sheet1", second)],
+        r#"<definedName name="Far">'Sheet1 (2)'!$A$1</definedName>"#,
+    );
     let (mut wb, report) = read_xlsx(&bytes).unwrap();
-    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "Sheet1", "Sheet1 (2)"]);
-    assert_eq!(report.warnings.iter().filter(|w| w.contains("which the file doesn't have")).count(), 1, "{:?}", report.warnings);
-    let expected = [("A1", "#REF!"), ("A2", "SUM(#REF!)"), ("A3", "SUM(#REF!)"), ("A4", "#NAME?+1"), ("A5", "Sheet1!A1")];
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Main", "Sheet1", "Sheet1 (2)", "Sheet1 (3)"]);
+    assert_eq!(report.warnings.iter().filter(|w| w.contains("the file doesn't have")).count(), 1, "{:?}", report.warnings);
+    let expected = [
+        ("A1", "#REF!"),
+        ("A2", "SUM(#REF!)"),
+        ("A3", "SUM(#REF!)"),
+        ("A4", "#NAME?+1"),
+        ("A5", "Sheet1!A1"),
+        ("A6", "SUM(#REF!)"),
+        ("A7", "'[1]Sheet1 (2)'!A1"),
+    ];
     for _ in 0..2 {
         for (a1, text) in expected {
             assert_eq!(formula(&wb, a1).as_deref(), Some(text), "{a1}");
@@ -161,7 +174,7 @@ fn a_reference_to_a_name_only_repair_gave_stays_unresolved() {
         assert_eq!(wb.names[0].formula, "#REF!");
         let report;
         (wb, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
-        assert!(!report.warnings.iter().any(|w| w.contains("which the file doesn't have")), "{:?}", report.warnings);
+        assert!(!report.warnings.iter().any(|w| w.contains("the file doesn't have")), "{:?}", report.warnings);
     }
 }
 

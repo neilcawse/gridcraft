@@ -28,14 +28,13 @@ fn chart_xml(data: &str, cat: &str) -> String {
     )
 }
 
-/// Worksheets Sheet1 and Data, then a chart sheet named `kept` plotting Data, which GridCraft
-/// keeps as read.
-fn package(kept: &str) -> Vec<u8> {
+/// Worksheets Sheet1 and `source`, then a chart sheet named `kept` with the given chart part.
+fn package(kept: &str, source: &str, chart: String) -> Vec<u8> {
     let types = format!(
         r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="{CT}.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="{CT}.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="{CT}.spreadsheetml.worksheet+xml"/><Override PartName="/xl/chartsheets/sheet1.xml" ContentType="{CT}.spreadsheetml.chartsheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="{CT}.drawing+xml"/><Override PartName="/xl/charts/chart1.xml" ContentType="{CT}.drawingml.chart+xml"/></Types>"#
     );
     let workbook = format!(
-        r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/><sheet name="{kept}" sheetId="3" r:id="rId3"/></sheets></workbook>"#
+        r#"<?xml version="1.0"?><workbook xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="{source}" sheetId="2" r:id="rId2"/><sheet name="{kept}" sheetId="3" r:id="rId3"/></sheets></workbook>"#
     );
     let sheet = |rows: &str| format!(r#"<?xml version="1.0"?><worksheet xmlns="{NS_MAIN}"><sheetData>{rows}</sheetData></worksheet>"#);
     let header = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>K</t></is></c><c r="B1" t="inlineStr"><is><t>V</t></is></c></row>"#;
@@ -63,7 +62,7 @@ fn package(kept: &str) -> Vec<u8> {
         ("xl/chartsheets/_rels/sheet1.xml.rels", rels(&[("rId1", "drawing", "../drawings/drawing1.xml")])),
         ("xl/drawings/drawing1.xml", drawing.into()),
         ("xl/drawings/_rels/drawing1.xml.rels", rels(&[("rId1", "chart", "../charts/chart1.xml")])),
-        ("xl/charts/chart1.xml", chart_xml("Data!", "'Data'!")),
+        ("xl/charts/chart1.xml", chart),
     ];
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, text) in &parts {
@@ -75,7 +74,8 @@ fn package(kept: &str) -> Vec<u8> {
 
 fn opened(kept: &str) -> Session {
     let mut s = s();
-    s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&package(kept))})).unwrap();
+    let bytes = package(kept, "Data", chart_xml("Data!", "'Data'!"));
+    s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&bytes)})).unwrap();
     assert_eq!(names(&s), ["Sheet1", "Data"], "the chart sheet is kept, not a worksheet");
     s
 }
@@ -142,6 +142,12 @@ fn generated_sheet_names_skip_kept_tabs() {
         ["Sheet3"]
     );
     assert_eq!(made("Sheet2", &|s| s.execute("data.analysisToolPak", json!({"tool": "histogram", "range": "Data!A2:A3"})).unwrap()), ["Sheet3"]);
+    let forecast = |s: &mut Session| {
+        let rows: Vec<_> = (1..=16).map(|t| json!([t, 2 * t + t % 4])).collect();
+        s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+        s.execute("data.forecastSheet", json!({"range": "A1:B16", "periods": 2})).unwrap()
+    };
+    assert_eq!(made("Sheet2", &forecast), ["Sheet3"]);
     // A scenario summary and a solver report.
     let summary = |s: &mut Session| {
         s.execute("range.setValues", json!({"range": "Sheet1!B2", "values": [[1]]})).unwrap();
@@ -166,8 +172,8 @@ fn generated_sheet_names_skip_kept_tabs() {
 #[test]
 fn a_worksheet_rename_reaches_the_charts_behind_kept_tabs() {
     let mut s = opened("Kept");
-    let renamed = chart_xml("'My Data'!", "'My Data'!");
-    s.execute("sheet.rename", json!({"sheet": "Data", "name": "My Data"})).unwrap();
+    let renamed = chart_xml("'L''été &amp; &lt;𝄞&gt;'!", "'L''été &amp; &lt;𝄞&gt;'!");
+    s.execute("sheet.rename", json!({"sheet": "Data", "name": "L'été & <𝄞>"})).unwrap();
     assert_kept(&s, "Kept", &renamed);
     s.execute("edit.undo", json!({})).unwrap();
     assert_kept(&s, "Kept", &chart_xml("Data!", "'Data'!"));
@@ -178,6 +184,29 @@ fn a_worksheet_rename_reaches_the_charts_behind_kept_tabs() {
         s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&bytes)})).unwrap();
         assert_kept(&s, "Kept", &renamed);
     }
-    s.execute("sheet.rename", json!({"sheet": "My Data", "name": "Plain"})).unwrap();
+    s.execute("sheet.rename", json!({"sheet": "L'été & <𝄞>", "name": "Plain"})).unwrap();
     assert_kept(&s, "Kept", &chart_xml("Plain!", "Plain!"));
+    s.execute("sheet.rename", json!({"sheet": "Plain", "name": "plain"})).unwrap();
+    assert_kept(&s, "Kept", &chart_xml("plain!", "plain!"));
+}
+
+#[test]
+fn a_kept_chart_with_an_equals_prefix_follows_a_case_only_rename() {
+    let mut s = s();
+    let bytes = package("Kept", "Data", chart_xml("=Data!", "=Data!"));
+    s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&bytes)})).unwrap();
+    s.execute("sheet.rename", json!({"sheet": "Data", "name": "data"})).unwrap();
+    assert_kept(&s, "Kept", &chart_xml("=data!", "=data!"));
+}
+
+#[test]
+fn a_kept_chart_does_not_plot_a_sheet_name_only_repair_gave() {
+    let mut s = s();
+    let prefix = "'Sheet1 (2)'!";
+    let chart = chart_xml(prefix, prefix);
+    let bytes = package("Kept", "Sheet1", chart.clone());
+    s.execute("file.open", json!({"name": "kept.xlsx", "base64": base64_encode(&bytes)})).unwrap();
+    assert_eq!(names(&s), ["Sheet1", "Sheet1 (2)"]);
+    let expected = chart.replace("'Sheet1 (2)'!$B$1:$B$3", "#REF!").replace("'Sheet1 (2)'!$A$1:$A$3", "#REF!").replace("'Sheet1 (2)'!$B$1", "#REF!");
+    assert_kept(&s, "Kept", &expected);
 }

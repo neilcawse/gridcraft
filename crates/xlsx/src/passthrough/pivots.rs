@@ -197,6 +197,15 @@ pub fn rename_kept_pivot_sources(wb: &mut gridcraft_model::Workbook, old: &str, 
         a.is_some_and(|a| a.eq_ignore_ascii_case(old)) && b.is_some_and(|b| b == new) && was == now
     };
     let attr = crate::xml::encode_xstring(new);
+    // The same package cache can be kept by several tables on several worksheets.
+    let mut patched = HashMap::<String, Option<Arc<[u8]>>>::new();
+    let mut patch = |parts: &mut [PreservedPart], cache: &str| {
+        let key = normalize(cache);
+        let Some(part) = parts.iter_mut().find(|q| normalize(&q.name) == key) else { return false };
+        let Some(data) = patched.entry(key).or_insert_with(|| patch_source_sheet(&part.data, &attr).map(Arc::from)) else { return false };
+        part.data = Arc::clone(data);
+        true
+    };
     for si in 0..wb.sheets.len() {
         let sheet = &wb.sheets[si];
         let Some(p) = sheet.preserved.as_deref() else { continue };
@@ -217,12 +226,6 @@ pub fn rename_kept_pivot_sources(wb: &mut gridcraft_model::Workbook, old: &str, 
             continue;
         }
         let Some(p) = Arc::make_mut(&mut wb.sheets[si]).preserved.as_mut().map(Arc::make_mut) else { continue };
-        let patch = |parts: &mut [PreservedPart], cache: &str| {
-            let Some(part) = parts.iter_mut().find(|q| normalize(&q.name) == normalize(cache)) else { return false };
-            let Some(data) = patch_source_sheet(&part.data, &attr) else { return false };
-            part.data = Arc::from(data);
-            true
-        };
         for (i, source) in kept {
             let Some(pp) = p.pivots.get_mut(i) else { continue };
             if !patch(&mut pp.parts, &pp.cache) {
@@ -248,18 +251,29 @@ pub fn rename_kept_pivot_sources(wb: &mut gridcraft_model::Workbook, old: &str, 
 /// Patch just the worksheet source's sheet attribute, leaving other attributes intact.
 fn patch_source_sheet(xml: &[u8], sheet: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(xml).ok()?;
-    let mut reader = Reader::from_str(text);
+    let mut reader = quick_xml::NsReader::from_str(text);
+    let mut depth = 0usize;
+    let mut cache_source = false;
     loop {
         let start = usize::try_from(reader.buffer_position()).ok()?;
-        let event = reader.read_event().ok()?;
+        let (ns, event) = reader.read_resolved_event().ok()?;
+        let main =
+            matches!(ns, quick_xml::name::ResolveResult::Bound(uri) if uri.as_ref() == b"http://schemas.openxmlformats.org/spreadsheetml/2006/main");
         let end = usize::try_from(reader.buffer_position()).ok()?;
         match event {
             Event::Eof => return None,
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"worksheetSource" => {
+            Event::Start(e) | Event::Empty(e) if depth == 2 && cache_source && main && e.local_name().as_ref() == b"worksheetSource" => {
                 let (_, value, _) = attribute_spans(text.get(start..end)?).into_iter().find(|(key, _, _)| *key == "sheet")?;
                 let escaped = quick_xml::escape::escape(sheet);
                 return Some(format!("{}{escaped}{}", text.get(..start + value.start)?, text.get(start + value.end..)?).into_bytes());
             }
+            Event::Start(e) => {
+                if depth == 1 {
+                    cache_source = main && e.local_name().as_ref() == b"cacheSource";
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.checked_sub(1)?,
             _ => {}
         }
     }

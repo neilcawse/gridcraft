@@ -2,6 +2,7 @@ use super::*;
 
 /// Repair chart formulas (ECMA-376 Part 1 §21.2.2.65) behind kept tabs. Walk each graph and
 /// patch each shared chart part once. A failed patch leaves that whole part unchanged.
+/// A resolved empty prefix means the source sheet never existed: replace the formula with #REF!.
 pub(crate) fn repair_kept_chart_refs(
     kept: &mut Preserved,
     resolve: impl Fn(&str, Option<&str>) -> Result<Option<String>, ()>,
@@ -83,17 +84,32 @@ fn patch_chart_refs(bytes: &[u8], resolve: &impl Fn(&str, Option<&str>) -> Resul
                     fallback()?;
                     continue;
                 };
-                let mut checked = false;
+                let mut patches = Vec::new();
+                let mut missing = false;
                 for token in tokens {
                     let Tok::Sheet(a, b) = token.tok else { continue };
                     let Some(replacement) = resolve(&a, b.as_deref())? else { continue };
-                    if !checked {
-                        gridcraft_formula::parse(body).map_err(|_| ())?;
-                        checked = true;
+                    if replacement.is_empty() {
+                        missing = true;
+                        break;
                     }
-                    let offset = |at| if cdata { Ok(at) } else { xml_text_offset(raw, at) };
-                    let from = start + offset(eq + token.start)?;
-                    let to = start + offset(eq + token.end)?;
+                    patches.push((token.start, token.end, replacement));
+                }
+                if missing {
+                    let end = start + raw.len();
+                    let first = start + if cdata { eq } else { xml_text_offset(raw, eq)? };
+                    out.extend_from_slice(bytes.get(cursor..first).ok_or(())?);
+                    out.extend_from_slice(b"#REF!");
+                    cursor = end;
+                    continue;
+                }
+                if !patches.is_empty() {
+                    gridcraft_formula::parse(body).map_err(|_| ())?;
+                }
+                let offset = |at| if cdata { Ok(at) } else { xml_text_offset(raw, at) };
+                for (first, last, replacement) in patches {
+                    let from = start + offset(eq + first)?;
+                    let to = start + offset(eq + last)?;
                     out.extend_from_slice(bytes.get(cursor..from).ok_or(())?);
                     if cdata {
                         if replacement.contains("]]>") {

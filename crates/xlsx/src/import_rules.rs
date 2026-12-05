@@ -385,7 +385,7 @@ pub(crate) fn follow_sheet_renames(wb: &mut Workbook, stored: &[(usize, &str)], 
         let e = e.map(&mut |x| match x {
             Expr::Ref(r)
                 if matches!(&r.sheet, SheetSel::Named(n) if only_given(n))
-                    || matches!(&r.sheet, SheetSel::Span(a, b) if only_given(a) || only_given(b)) =>
+                    || matches!(&r.sheet, SheetSel::Span(a, b) if !a.starts_with('[') && (only_given(a) || only_given(b))) =>
             {
                 unbound.set(true);
                 Expr::Error(CellError::Ref)
