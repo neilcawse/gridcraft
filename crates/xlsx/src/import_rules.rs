@@ -170,8 +170,7 @@ fn sheet_renames<'a>(stored: &[(usize, &'a str)], repaired: &'a [String]) -> Vec
 
 /// Said once when a reference named a sheet the file doesn't have whose name repair gave another
 /// sheet ([`follow_sheet_renames`]).
-pub const REPAIRED_ONLY: &str =
-    "Some formulas refer to a sheet the file doesn't have, under a name another sheet was given when it was repaired. GridCraft replaced those references with #REF! (#NAME? for a defined name of that sheet).";
+pub const REPAIRED_ONLY: &str = "Some formulas refer to a sheet the file doesn't have, under a name another sheet was given when it was repaired. GridCraft replaced those references with #REF! (#NAME? for a defined name of that sheet).";
 
 /// Repairs the sheet names of a workbook no reader here built (GridCraft's JSON format) as the
 /// readers do ([`stored_sheet_names`], later duplicates renamed), with every reference to a
@@ -375,7 +374,8 @@ pub(crate) fn follow_sheet_renames(wb: &mut Workbook, stored: &[(usize, &str)], 
     use gridcraft_core::CellError;
     use gridcraft_formula::{Expr, SheetSel};
     let renames = sheet_renames(stored, repaired);
-    let given: Vec<&str> = stored.iter().zip(repaired).filter(|((_, old), new)| !old.eq_ignore_ascii_case(new)).map(|(_, new)| new.as_str()).collect();
+    let given: Vec<&str> =
+        stored.iter().zip(repaired).filter(|((_, old), new)| !old.eq_ignore_ascii_case(new)).map(|(_, new)| new.as_str()).collect();
     if renames.is_empty() && given.is_empty() {
         return false;
     }
@@ -383,7 +383,10 @@ pub(crate) fn follow_sheet_renames(wb: &mut Workbook, stored: &[(usize, &str)], 
     let unbound = std::cell::Cell::new(false);
     wb.rewrite_references(&|_, e| {
         let e = e.map(&mut |x| match x {
-            Expr::Ref(r) if matches!(&r.sheet, SheetSel::Named(n) if only_given(n)) || matches!(&r.sheet, SheetSel::Span(a, b) if only_given(a) || only_given(b)) => {
+            Expr::Ref(r)
+                if matches!(&r.sheet, SheetSel::Named(n) if only_given(n))
+                    || matches!(&r.sheet, SheetSel::Span(a, b) if only_given(a) || only_given(b)) =>
+            {
                 unbound.set(true);
                 Expr::Error(CellError::Ref)
             }

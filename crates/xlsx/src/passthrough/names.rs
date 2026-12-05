@@ -66,5 +66,6 @@ pub fn rename_kept_chart_refs(wb: &mut Workbook, old: &str, new: &str) {
 
 /// Whether a chart formula's sheet qualifier (`Data`, or a 3-D span `Jan:Mar`) names `sheet`.
 fn names_sheet(qualifier: &str, sheet: &str) -> bool {
-    qualifier.eq_ignore_ascii_case(sheet) || qualifier.split_once(':').is_some_and(|(a, b)| a.eq_ignore_ascii_case(sheet) || b.eq_ignore_ascii_case(sheet))
+    qualifier.eq_ignore_ascii_case(sheet)
+        || qualifier.split_once(':').is_some_and(|(a, b)| a.eq_ignore_ascii_case(sheet) || b.eq_ignore_ascii_case(sheet))
 }

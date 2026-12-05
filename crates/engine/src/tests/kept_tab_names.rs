@@ -15,8 +15,7 @@ const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 fn rels(list: &[(&str, &str, &str)]) -> String {
-    let body: String =
-        list.iter().map(|(id, kind, target)| format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#)).collect();
+    let body: String = list.iter().map(|(id, kind, target)| format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#)).collect();
     format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#)
 }
 
@@ -52,7 +51,11 @@ fn package(kept: &str) -> Vec<u8> {
         ("xl/workbook.xml", workbook),
         (
             "xl/_rels/workbook.xml.rels",
-            rels(&[("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet2.xml"), ("rId3", "chartsheet", "chartsheets/sheet1.xml")]),
+            rels(&[
+                ("rId1", "worksheet", "worksheets/sheet1.xml"),
+                ("rId2", "worksheet", "worksheets/sheet2.xml"),
+                ("rId3", "chartsheet", "chartsheets/sheet1.xml"),
+            ]),
         ),
         ("xl/worksheets/sheet1.xml", sheet("")),
         ("xl/worksheets/sheet2.xml", sheet(&data)),
@@ -148,8 +151,11 @@ fn generated_sheet_names_skip_kept_tabs() {
     assert_eq!(made("Scenario Summary", &summary), ["Scenario Summary 2"]);
     let solve = |s: &mut Session| {
         s.execute("range.setValues", json!({"range": "Sheet1!A1", "values": [[1, "=A1*2"]]})).unwrap();
-        s.execute("data.solver", json!({"objective": "B1", "variables": "A1", "constraints": ["A1 <= 5"], "method": "simplex", "reports": ["answer"]}))
-            .unwrap()
+        s.execute(
+            "data.solver",
+            json!({"objective": "B1", "variables": "A1", "constraints": ["A1 <= 5"], "method": "simplex", "reports": ["answer"]}),
+        )
+        .unwrap()
     };
     assert_eq!(made("Answer Report 1", &solve), ["Answer Report 2"]);
 }
