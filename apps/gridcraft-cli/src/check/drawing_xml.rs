@@ -241,24 +241,28 @@ fn normalize_paragraph_props(n: &mut Node, inherited: &Declared) {
 }
 
 /// Normalizes the paragraph's text attributes; returns what its `pPr` inherits.
-fn normalize_paragraph(n: &mut Node, levels: &[Declared; 9]) -> Declared {
+fn normalize_paragraph<'a>(n: &mut Node, base: &'a Declared, levels: &'a [Declared; 9]) -> &'a Declared {
     let ppr = n.child(DML, "pPr");
-    let level = ppr.and_then(|p| p.a("lvl")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    let inherited = levels.get(level).unwrap_or(&levels[0]).clone();
-    let run = declared(&inherited, ppr.and_then(|p| p.child(DML, "defRPr")));
+    // No level means level one. An invalid level selects no level-specific style.
+    let inherited = match ppr.and_then(|p| p.a("lvl")) {
+        None => &levels[0],
+        Some(s) => s.trim().parse::<usize>().ok().and_then(|level| levels.get(level)).unwrap_or(base),
+    };
+    let paragraph = ppr.map(|p| declared(inherited, Some(p)));
+    let run = paragraph.as_ref().unwrap_or(inherited);
     for child in &mut n.kids {
         if child.is(DML, &["pPr"]) {
-            normalize_paragraph_props(child, &inherited);
+            normalize_paragraph_props(child, inherited);
         } else if child.is(DML, &["endParaRPr"]) {
-            normalize_text_attrs(child, &run);
+            normalize_text_attrs(child, run);
         } else if child.is(DML, &["r", "fld", "br"]) {
-            let field = declared(&run, child.child(DML, "pPr").and_then(|p| p.child(DML, "defRPr")));
+            let field = child.child(DML, "pPr").map(|p| declared(run, Some(p)));
             for props in &mut child.kids {
                 if props.is(DML, &["pPr"]) {
-                    normalize_paragraph_props(props, &run);
+                    normalize_paragraph_props(props, run);
                 }
                 if props.is(DML, &["rPr"]) {
-                    normalize_text_attrs(props, &field);
+                    normalize_text_attrs(props, field.as_ref().unwrap_or(run));
                 }
             }
         }
@@ -630,7 +634,7 @@ fn text_body(o: &mut Object, n: Node) {
             }
         } else if c.is(DML, &["p"]) {
             paragraphs += 1;
-            let inherited = normalize_paragraph(&mut c, &levels);
+            let inherited = normalize_paragraph(&mut c, &base, &levels);
             let mut para_runs = 0;
             for mut x in std::mem::take(&mut c.kids) {
                 if x.is(DML, &["r", "fld", "br"]) {
@@ -653,7 +657,7 @@ fn text_body(o: &mut Object, n: Node) {
                     }
                 } else if x.is(DML, &["pPr"]) {
                     // Paragraph alignment is already represented in the model's first paragraph.
-                    if paragraphs == 1 && !overrides(&x, "algn", &inherited) {
+                    if paragraphs == 1 && !overrides(&x, "algn", inherited) {
                         x.attrs.retain(|(ns, k, _)| !(ns.is_empty() && k == "algn"));
                     }
                     for p in std::mem::take(&mut x.kids) {
@@ -1127,6 +1131,29 @@ mod tests {
         same(body(second, "", r#"b="0""#), body(second, "", ""));
         // (The unformatted first run leaves this as the run the model's format comes from.)
         changed(drawing("", &body(second, r#"lvl="1""#, r#"b="0""#), ""), drawing("", &body(second, r#"lvl="1""#, ""), ""), TEXT, "first run b");
+    }
+
+    #[test]
+    fn x98_invalid_list_levels_do_not_select_level_one() {
+        let body = |level, attrs| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:lstStyle><a:defPPr><a:defRPr b="1"/></a:defPPr><a:lvl1pPr><a:defRPr b="0"/></a:lvl1pPr></a:lstStyle><a:p><a:pPr {level}/><a:r><a:rPr {attrs}/><a:t>a</a:t></a:r></a:p></x:txBody>"#
+            )
+        };
+        for level in [r#"lvl="9""#, r#"lvl="-1""#] {
+            changed(drawing("", &body(level, r#"b="0""#), ""), drawing("", &body(level, ""), ""), TEXT, "first run b");
+        }
+        assert!(compare(drawing("", &body("", r#"b="0""#), ""), drawing("", &body("", ""), ""), 1).1.iter().all(|c| c.diffs == 0));
+    }
+
+    #[test]
+    fn x98_field_paragraph_defaults_override_the_enclosing_paragraph() {
+        let body = |field| {
+            format!(
+                r#"<x:txBody><a:bodyPr/><a:p><a:pPr rtl="1"><a:defRPr b="1"/></a:pPr><a:fld id="{{6A}}"><a:rPr b="0"/><a:pPr {field}><a:defRPr b="0"/></a:pPr><a:t>a</a:t></a:fld></a:p></x:txBody>"#
+            )
+        };
+        changed(drawing("", &body(r#"rtl="0""#), ""), drawing("", &body(""), ""), TEXT, "fld");
     }
 
     #[test]
