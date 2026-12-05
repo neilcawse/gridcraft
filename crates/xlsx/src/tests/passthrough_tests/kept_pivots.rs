@@ -283,19 +283,23 @@ fn rebuilt_named_source_uses_only_unique_unqualified_attributes_and_keeps_x14_id
         let mut found = false;
         loop {
             match reader.read_event().unwrap() {
-                quick_xml::events::Event::Empty(e) | quick_xml::events::Event::Start(e) if e.local_name().as_ref() == b"worksheetSource" => {
+                quick_xml::events::Event::Empty(e) | quick_xml::events::Event::Start(e) if e.local_name().as_ref() == "worksheetSource" => {
                     assert!(!found);
                     found = true;
                     let attrs = e
                         .attributes()
                         .map(|a| {
                             let a = a.unwrap();
-                            (a.key.as_ref().to_vec(), a.value.into_owned())
+                            (a.key.as_ref().to_string(), a.value.into_owned())
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(
                         attrs,
-                        [(b"name".to_vec(), b"rData".to_vec()), (b"sheet".to_vec(), b"Data".to_vec()), (b"ref".to_vec(), b"A1:B3".to_vec())]
+                        [
+                            ("name".to_string(), "rData".to_string()),
+                            ("sheet".to_string(), "Data".to_string()),
+                            ("ref".to_string(), "A1:B3".to_string())
+                        ]
                     );
                 }
                 quick_xml::events::Event::Eof => break,
@@ -361,7 +365,7 @@ fn kept_rebuilt_and_slicer_caches_have_distinct_ids() {
     sheet.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Data".into(), name: "Sliced".into() }],
+            pivots: vec![SlicerPivot { sheet: "Data".into(), name: "Sliced".into(), id: None }],
             field: "K".into(),
             sort: PivotSort::Asc,
             cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,

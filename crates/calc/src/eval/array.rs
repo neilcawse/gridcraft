@@ -22,17 +22,32 @@ impl Agg {
 /// What a folded aggregate carries from one value to the next.
 #[derive(Default)]
 pub(super) struct Acc {
-    pub(super) sum: f64,
+    /// The sum of every number but the last, left to right.
+    sum: f64,
+    /// The last number seen: `SUM` snaps only its last addition (see `gridcraft_core::arith::sum_snapped`).
+    last: Option<f64>,
     pub(super) count: u64,
 }
 
 impl Acc {
+    pub(super) fn add(&mut self, n: f64) {
+        if let Some(prev) = self.last.replace(n) {
+            self.sum += prev;
+        }
+    }
+
+    /// Fold a precomputed range sum into an empty accumulator.
+    pub(super) fn add_range_sum(&mut self, sum: f64, count: u64) {
+        self.sum = sum;
+        self.count = self.count.saturating_add(count);
+    }
+
     /// Takes a value found inside a reference: only numbers count. `Err` is an error value that
     /// ends `SUM` and `AVERAGE`; `COUNT` skips errors.
     pub(super) fn add_cell(&mut self, kind: Agg, v: &Value) -> Result<(), CellError> {
         match v {
             Value::Number(n) => {
-                self.sum += n;
+                self.add(*n);
                 self.count = self.count.saturating_add(1);
                 Ok(())
             }
@@ -42,11 +57,12 @@ impl Acc {
     }
 
     pub(super) fn finish(&self, kind: Agg) -> Value {
+        let plain = self.sum + self.last.unwrap_or(0.0);
         match kind {
-            Agg::Sum => Value::number(self.sum),
+            Agg::Sum => Value::number(self.last.map_or(self.sum, |l| gridcraft_core::arith::snap_add(self.sum, l))),
             Agg::Count => Value::number(self.count as f64),
             Agg::Average if self.count == 0 => Value::Error(CellError::Div0),
-            Agg::Average => Value::number(self.sum / self.count as f64),
+            Agg::Average => Value::number(plain / self.count as f64),
         }
     }
 }
@@ -180,7 +196,7 @@ pub fn binary_values(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateS
 
 pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool, final_operation: bool) -> Value {
     if op == BinOp::Concat && (matches!(x, Value::Array(_)) || matches!(y, Value::Array(_))) {
-        return concat_arrays(x, y, sys, MAX_CONCAT_ARRAY_BYTES);
+        return concat_arrays(x, y, sys, transition, MAX_CONCAT_ARRAY_BYTES);
     }
     if final_operation && matches!(op, BinOp::Add | BinOp::Sub) {
         return zip2(x, y, |a, b| {
@@ -211,12 +227,23 @@ pub(super) fn binary_values_in(op: BinOp, x: &Value, y: &Value, sys: gridcraft_c
     zip2(x, y, |a, b| binary_scalar(op, a, b, sys, transition))
 }
 
+/// `a + b` or `a - b` with Excel's snap to zero (see [`super::Evaluator::value_root`]).
+pub(super) fn binary_scalar_snapped(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core::DateSystem, transition: bool) -> Value {
+    match (a, b) {
+        (Value::Error(_), _) | (_, Value::Error(_)) => binary_scalar(op, a, b, sys, transition),
+        _ => match (operator_number(a, sys, transition), operator_number(b, sys, transition)) {
+            (Ok(x), Ok(y)) => Value::number(gridcraft_core::arith::snap_add(x, if op == BinOp::Sub { -y } else { y })),
+            (Err(e), _) | (_, Err(e)) => Value::Error(e),
+        },
+    }
+}
+
 /// `x & y` with at least one array operand, giving `#NUM!` once the texts built so far pass `budget`
 /// bytes.
-fn concat_arrays(x: &Value, y: &Value, sys: gridcraft_core::DateSystem, budget: usize) -> Value {
+fn concat_arrays(x: &Value, y: &Value, sys: gridcraft_core::DateSystem, transition: bool, budget: usize) -> Value {
     let mut used = 0usize;
     try_zip2(x, y, |a, b| {
-        let v = binary_scalar(BinOp::Concat, a, b, sys, false);
+        let v = binary_scalar(BinOp::Concat, a, b, sys, transition);
         if let Value::Text(t) = &v {
             used = used.saturating_add(t.len());
             if used > budget {
@@ -315,10 +342,10 @@ mod tests {
         let col = Value::from(Array::column((0..100).map(|i| Value::number(i as f64)).collect()));
         let long = Value::text("x".repeat(100));
         // 100 cells of 101 or 102 bytes each: about 10 KB in all.
-        let r = concat_arrays(&col, &long, sys, 20_000);
+        let r = concat_arrays(&col, &long, sys, false, 20_000);
         assert!(matches!(&r, Value::Array(a) if a.data.len() == 100), "{r:?}");
-        assert_eq!(concat_arrays(&col, &long, sys, 5_000), Value::Error(CellError::Num));
-        assert_eq!(concat_arrays(&long, &col, sys, 5_000), Value::Error(CellError::Num));
+        assert_eq!(concat_arrays(&col, &long, sys, false, 5_000), Value::Error(CellError::Num));
+        assert_eq!(concat_arrays(&long, &col, sys, false, 5_000), Value::Error(CellError::Num));
         // Through the operator, a small result is unaffected.
         let r = super::binary_values(BinOp::Concat, &col, &Value::text("a"), sys);
         assert!(matches!(&r, Value::Array(a) if a.data.first() == Some(&Value::text("0a"))), "{r:?}");

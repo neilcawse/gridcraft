@@ -1048,3 +1048,292 @@ fn find_and_replace_within_the_selection() {
     let all = s.execute("edit.find", json!({"what": "pear", "all": true})).unwrap();
     assert_eq!(all["count"], 3, "A1, A3 and A4 on the whole sheet");
 }
+
+fn pivot_source_book() -> Session {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [["Region", "Product", "Sales"], ["East", "Apple", 4], ["East", "Pear", 6], ["West", "Pear", 3]]}),
+    )
+    .unwrap();
+    s
+}
+
+fn add_pivot_report(s: &mut Session) {
+    s.execute("insert.pivotTable", json!({"source": "A1:C4", "destination": "D4", "rows": ["Region"], "columns": ["Product"], "values": ["Sales"]}))
+        .unwrap();
+}
+
+fn pivot_cell(s: &Session, addr: &str) -> Value {
+    s.doc().unwrap().wb.sheet(0).unwrap().value(CellRef::parse(addr).unwrap())
+}
+
+fn assert_pivot_refusal(s: &mut Session, id: &str, params: Json) {
+    let d = s.doc().unwrap();
+    let before = d.wb.clone();
+    let history = (d.undo.len(), d.redo.len());
+    let selected = d.selection.a1();
+    let error = s.execute(id, params).unwrap_err().to_string();
+    assert!(error.contains("affect a PivotTable"), "{id}: {error}");
+    let d = s.doc().unwrap();
+    assert_eq!((d.undo.len(), d.redo.len()), history, "{id} must leave history alone");
+    assert_eq!(d.selection.a1(), selected, "{id} must not move the selection");
+    for (old, new) in before.sheets.iter().zip(&d.wb.sheets) {
+        assert!(old.cells.diff(&new.cells).is_empty(), "{id} partially updated a sheet");
+    }
+}
+
+#[test]
+fn pivot_report_labels_values_and_totals_refuse_typing_but_refresh_and_undo_still_work() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    assert_eq!(pivot_cell(&s, "D6"), Value::text("East"));
+    assert_eq!(pivot_cell(&s, "E6"), Value::number(4.0));
+    assert_eq!(pivot_cell(&s, "G6"), Value::number(10.0));
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(13.0));
+    s.execute("cell.set", json!({"cell": "C6", "input": "last edit"})).unwrap();
+    for addr in ["D6", "E6", "G6", "G8"] {
+        assert_pivot_refusal(&mut s, "cell.set", json!({"cell": addr, "input": "changed"}));
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pivot_cell(&s, "C6"), Value::Empty, "Undo reaches the last successful edit");
+    assert_pivot_refusal(&mut s, "cell.set", json!({"cell": "D6", "input": "changed"}));
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(pivot_cell(&s, "C6"), Value::text("last edit"));
+
+    s.execute("cell.set", json!({"cell": "C2", "input": 14})).unwrap();
+    s.execute("pivot.refresh", json!({})).unwrap();
+    assert_eq!(pivot_cell(&s, "G6"), Value::number(20.0));
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(23.0));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(13.0), "Undo can restore an older pivot report");
+}
+
+#[test]
+fn pivot_overlap_refuses_entire_clear_and_array_and_replace() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    s.execute("cell.set", json!({"cell": "C6", "input": "East"})).unwrap();
+    for command in ["edit.clearContents", "edit.clearAll"] {
+        assert_pivot_refusal(&mut s, command, json!({"range": "C6:D6"}));
+    }
+    s.execute("selection.set", json!({"range": "C6:D6"})).unwrap();
+    assert_pivot_refusal(&mut s, "cell.set", json!({"input": "=1", "array": true}));
+    assert_pivot_refusal(&mut s, "edit.replace", json!({"what": "East", "with": "North"}));
+
+    // Clearing formats doesn't clear the label or its value.
+    s.execute("edit.clearFormats", json!({"range": "D6:E6"})).unwrap();
+    assert_eq!(pivot_cell(&s, "D6"), Value::text("East"));
+    assert_eq!(pivot_cell(&s, "E6"), Value::number(4.0));
+}
+
+#[test]
+fn pivot_report_cannot_be_shifted_or_overwritten_by_worksheet_data_tools() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    s.execute("cell.set", json!({"cell": "C6", "input": "outside,inside"})).unwrap();
+    for (command, params) in [
+        ("home.deleteCells", json!({"range": "C6", "shift": "left"})),
+        ("home.insertCells", json!({"range": "E3", "shift": "down"})),
+        ("data.sortAscending", json!({"range": "D6:E7"})),
+        ("data.removeDuplicates", json!({"range": "C6:D7", "header": false})),
+        ("data.textToColumns", json!({"range": "C6", "delimiters": [","]})),
+    ] {
+        assert_pivot_refusal(&mut s, command, params);
+    }
+    s.execute("home.deleteCells", json!({"range": "C6", "shift": "up"})).unwrap();
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(13.0));
+}
+
+#[test]
+fn pivot_paste_checks_tsv_ragged_rows_rich_transpose_and_tiling() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    assert_pivot_refusal(&mut s, "edit.paste", json!({"at": "C6", "text": "outside\tinside"}));
+    assert_pivot_refusal(
+        &mut s,
+        "edit.paste",
+        json!({"at": "C6", "text": "outside\t5", "html": "<table><tr><td>outside</td><td>5</td></tr></table>"}),
+    );
+    assert_pivot_refusal(&mut s, "range.setValues", json!({"range": "C2", "values": [[1], [], [3, 4]]}));
+    // A wide row entirely above the report doesn't make a narrower row intersect it.
+    s.execute("edit.paste", json!({"at": "C3", "text": "outside\twide\nkeep"})).unwrap();
+    assert_eq!(pivot_cell(&s, "C4"), Value::text("keep"));
+    assert_eq!(pivot_cell(&s, "D4"), Value::text("Sum of Sales"));
+
+    s.execute("edit.copy", json!({"range": "A2:B2"})).unwrap();
+    assert_pivot_refusal(&mut s, "edit.paste", json!({"at": "C6"}));
+    assert_pivot_refusal(&mut s, "edit.pasteSpecial", json!({"at": "D3", "what": "values", "transpose": true}));
+    assert_pivot_refusal(&mut s, "edit.pasteSpecial", json!({"at": "C6", "what": "formats", "link": true}));
+    s.execute("selection.set", json!({"range": "C3:D4"})).unwrap();
+    assert_pivot_refusal(&mut s, "edit.pasteSpecial", json!({"what": "values"}));
+    s.execute("edit.pasteSpecial", json!({"at": "D6", "what": "formats"})).unwrap();
+    assert_eq!(pivot_cell(&s, "D6"), Value::text("East"));
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(13.0));
+}
+
+#[test]
+fn pivot_fills_protect_written_cells_but_can_read_a_report_as_the_source() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    s.execute("cell.set", json!({"cell": "E3", "input": 1})).unwrap();
+    assert_pivot_refusal(&mut s, "range.fill", json!({"range": "C6,E6", "input": 99}));
+    assert_pivot_refusal(&mut s, "edit.fillDown", json!({"range": "E3:E5"}));
+    assert_pivot_refusal(&mut s, "edit.autoFill", json!({"source": "E3", "target": "E3:E5"}));
+    assert_pivot_refusal(&mut s, "edit.fillSeries", json!({"range": "E3:E5"}));
+
+    s.execute("edit.fillLeft", json!({"range": "C6:D6"})).unwrap();
+    assert_eq!(pivot_cell(&s, "C6"), Value::text("East"));
+    s.execute("edit.autoFill", json!({"source": "E3", "target": "E3:E5", "mode": "formats"})).unwrap();
+    assert_eq!(pivot_cell(&s, "E5"), Value::text("Apple"));
+}
+
+#[test]
+fn pivot_cut_and_move_cannot_clear_a_report_or_paste_into_it() {
+    let mut s = pivot_source_book();
+    // A once-legal cut must also check the source again when pasted.
+    s.execute("edit.cut", json!({"range": "D6"})).unwrap();
+    add_pivot_report(&mut s);
+    assert_pivot_refusal(&mut s, "edit.paste", json!({"at": "K6"}));
+    assert!(s.clipboard.as_ref().is_some_and(|c| c.cut));
+    assert_pivot_refusal(&mut s, "edit.cut", json!({"range": "C6:D6"}));
+    assert_pivot_refusal(&mut s, "range.move", json!({"range": "D6", "to": "K6"}));
+
+    s.execute("edit.copy", json!({"range": "D6:E6"})).unwrap();
+    s.execute("edit.paste", json!({"at": "K6"})).unwrap();
+    assert_eq!(pivot_cell(&s, "K6"), Value::text("East"), "Copy reads the report without moving it");
+    assert_eq!(pivot_cell(&s, "D6"), Value::text("East"));
+    s.execute("edit.cut", json!({"range": "K6:L6"})).unwrap();
+    assert_pivot_refusal(&mut s, "edit.paste", json!({"at": "C6"}));
+    assert_pivot_refusal(&mut s, "range.move", json!({"range": "K6:L6", "to": "C6"}));
+    s.execute("edit.paste", json!({"at": "M6"})).unwrap();
+    assert_eq!(pivot_cell(&s, "K6"), Value::Empty);
+    assert_eq!(pivot_cell(&s, "M6"), Value::text("East"), "the refused commands leave the cut pending");
+}
+
+#[test]
+fn pivot_blank_report_cells_are_protected_from_flash_fill() {
+    let mut s = pivot_source_book();
+    s.execute("insert.pivotTable", json!({"source": "A1:C4", "destination": "E4", "rows": ["Region"], "values": ["Sales"], "filters": ["Product"]}))
+        .unwrap();
+    s.execute("range.setValues", json!({"range": "D1", "values": [["prefix Kiwi"], ["prefix Product"], ["prefix Carrot"]]})).unwrap();
+    assert_eq!(pivot_cell(&s, "E2"), Value::text("Product"));
+    assert_eq!(pivot_cell(&s, "E3"), Value::Empty, "the filter's separator is inside the report");
+    // E2 provides an example, so Flash Fill would write both E1 (outside) and E3 (inside).
+    assert_pivot_refusal(&mut s, "edit.flashFill", json!({"range": "E1"}));
+}
+
+#[test]
+fn pivot_rich_paste_checks_the_requested_sheet_not_the_active_sheet() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    s.execute("home.insertSheet", json!({"name": "Input"})).unwrap();
+    s.execute("range.setValues", json!({"range": "D4", "values": [["outside", "inside"]]})).unwrap();
+    s.execute("edit.copy", json!({"range": "D4:E4"})).unwrap();
+    assert_pivot_refusal(&mut s, "edit.paste", json!({"sheet": "Sheet1", "at": "C6"}));
+}
+
+#[test]
+fn pivot_report_refuses_data_import_links_merges_tables_and_column_moves() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    for (command, params) in [
+        // With the first cell kept, and the second blank, only the merge would otherwise change.
+        ("home.mergeCenter", json!({"range": "G8:H8"})),
+        ("home.mergeAcross", json!({"range": "G8:H8"})),
+        ("home.mergeCells", json!({"range": "G8:H8"})),
+        ("data.fromTextCsv", json!({"at": "C6", "text": "outside,inside"})),
+        ("data.dataTable", json!({"range": "C5:D6", "columnInput": "A9"})),
+        ("insert.table", json!({"range": "D5:D6", "header": true})),
+        ("home.formatAsTable", json!({"range": "D1:E2", "header": false})),
+        ("insert.link", json!({"cell": "D6", "text": "changed label", "target": "#A1"})),
+        ("sheet.moveColumns", json!({"cols": "D:D", "before": 9})),
+        ("sheet.moveColumns", json!({"cols": "I:I", "before": 4})),
+    ] {
+        assert_pivot_refusal(&mut s, command, params);
+    }
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.merges.is_empty());
+    assert!(sh.tables.is_empty());
+    assert!(sh.hyperlinks.is_empty());
+}
+
+#[test]
+fn formats_only_paste_skips_merges_over_a_pivot_but_pastes_the_number_format() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    s.execute("home.mergeCells", json!({"range": "J1:K1"})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "J1", "code": "0.000"})).unwrap();
+    s.execute("edit.copy", json!({"range": "J1:K1"})).unwrap();
+    s.execute("edit.pasteSpecial", json!({"at": "G8", "what": "formats"})).unwrap();
+    s.execute("edit.pasteSpecial", json!({"at": "J3", "what": "formats"})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    let sh = wb.active().unwrap();
+    assert_eq!(sh.merges.as_slice(), [RangeRef::parse("J1:K1").unwrap(), RangeRef::parse("J3:K3").unwrap()]);
+    let total = CellRef::parse("G8").unwrap();
+    assert_eq!(sh.value(total), Value::number(13.0));
+    assert_eq!(wb.styles.get(sh.style_id(total)).num_fmt.as_str(), "0.000");
+}
+
+#[test]
+fn whole_line_edits_relocate_reports_and_refresh_all_and_delete_can_rewrite_them() {
+    let mut s = pivot_source_book();
+    add_pivot_report(&mut s);
+    s.execute("cell.set", json!({"cell": "C2", "input": 9})).unwrap();
+    let out = s.execute("data.refreshAll", json!({})).unwrap();
+    assert_eq!(out, json!({"refreshed": 1, "errors": []}));
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(18.0));
+
+    s.execute("home.insertRows", json!({"rows": "4:4"})).unwrap();
+    assert_eq!(pivot_cell(&s, "G9"), Value::number(18.0));
+    assert_pivot_refusal(&mut s, "cell.set", json!({"cell": "G9", "input": 0}));
+    s.execute("home.deleteRows", json!({"rows": "4:4"})).unwrap();
+    s.execute("home.insertColumns", json!({"cols": "D:D"})).unwrap();
+    assert_eq!(pivot_cell(&s, "H8"), Value::number(18.0));
+    s.execute("home.deleteColumns", json!({"cols": "D:D"})).unwrap();
+    assert_eq!(pivot_cell(&s, "G8"), Value::number(18.0));
+
+    // The moved column is outside the report, and the report shifts together as one block.
+    s.execute("sheet.moveColumns", json!({"cols": "H:H", "before": 3})).unwrap();
+    assert_eq!(pivot_cell(&s, "H8"), Value::number(18.0));
+    assert_pivot_refusal(&mut s, "cell.set", json!({"cell": "H8", "input": 0}));
+    s.execute("pivot.delete", json!({})).unwrap();
+    assert_eq!(pivot_cell(&s, "H8"), Value::Empty);
+    s.execute("cell.set", json!({"cell": "H8", "input": 1})).unwrap();
+}
+
+#[test]
+fn pivot_report_keeps_its_values_when_precision_as_displayed_is_enabled() {
+    let mut s = pivot_source_book();
+    s.execute("cell.set", json!({"cell": "C2", "input": 4.25})).unwrap();
+    add_pivot_report(&mut s);
+    s.execute("home.numberFormat", json!({"range": "C2,E6", "code": "0"})).unwrap();
+    s.execute("formulas.calculationOptions", json!({"precisionAsDisplayed": true})).unwrap();
+    assert_eq!(pivot_cell(&s, "C2"), Value::number(4.0));
+    assert_eq!(pivot_cell(&s, "E6"), Value::number(4.25));
+    s.execute("home.numberFormat", json!({"range": "G6", "code": "0"})).unwrap();
+    assert_eq!(pivot_cell(&s, "G6"), Value::number(10.25));
+}
+
+#[test]
+fn report_blocks_spills_and_table_growth_without_blocking_neighbouring_edits() {
+    let mut s = pivot_source_book();
+    s.execute("insert.pivotTable", json!({"source": "A1:C4", "destination": "E4", "rows": ["Region"], "values": ["Sales"], "filters": ["Product"]}))
+        .unwrap();
+    s.execute("cell.set", json!({"cell": "D3", "input": "=SEQUENCE(1,2)"})).unwrap();
+    assert_eq!(pivot_cell(&s, "D3"), Value::Error(gridcraft_core::CellError::Spill));
+    assert_eq!(pivot_cell(&s, "E3"), Value::Empty, "the report owns even its blank separator");
+
+    s.execute("insert.table", json!({"range": "D1:D2", "header": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "E1", "input": "outside the report"})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].range.a1(), "D1:D2", "it would grow into the report one row below the entry");
+    assert_eq!(pivot_cell(&s, "E1"), Value::text("outside the report"));
+
+    s.execute("pivot.delete", json!({})).unwrap();
+    assert_eq!(pivot_cell(&s, "E3"), Value::number(2.0), "deleting the report unblocks the spill");
+
+    s.execute("cell.set", json!({"cell": "E1", "input": "new column"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().tables[0].range.a1(), "D1:E2", "deleting the report also unblocks growth");
+}

@@ -153,6 +153,28 @@ fn collapsing_shrinks_the_dialog_and_a_dragged_range_fills_the_box() {
 }
 
 #[test]
+fn clicking_a_pivot_filter_button_picks_the_cell_in_a_reference_box() {
+    let mut s = workbook();
+    s.execute("range.setValues", json!({"range": "A8", "values": [["Region", "Sales"], ["East", 4], ["West", 3]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A8:B10", "destination": "L14", "rows": ["Sales"], "filters": ["Region"], "values": ["Sales"]}))
+        .unwrap();
+    s.execute("selection.set", json!({"cell": "B5"})).unwrap();
+    let mut h = harness(s);
+    let app = h.state();
+    let sheet = app.session.active().unwrap().wb.active().unwrap();
+    let geo = Geo::new(sheet, app.grid.rect.unwrap(), app.view().scroll);
+    let r = geo.cell_rect(sheet, CellRef::parse("M12").unwrap());
+    let at = egui::pos2(r.right() - 5.0, r.bottom() - 5.0);
+    click_at(&mut h, at);
+    assert!(h.query_by_label("East").is_some(), "without a dialog the corner opens the Report Filter");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    open_goal_seek(&mut h);
+    click_button(&mut h, "Collapse dialog", 1);
+    click_at(&mut h, at);
+    assert_eq!(field(&h, "changing"), "$M$12");
+}
+
+#[test]
 fn enter_and_the_expand_button_restore_the_dialog_and_ok_runs_goal_seek() {
     let mut h = harness(workbook());
     open_goal_seek(&mut h);

@@ -108,17 +108,25 @@ fn style_refs(table: &[u8], cache: &[u8], cx: &Ctx<'_>) -> Result<StyleRefs, Str
 /// The kept parts of the PivotTable `pt` of `sheet`, while it is as it was read and stands for
 /// what it stood for as read. Its name and place may have changed since (renamed, or moved by
 /// inserted or deleted cells), as Excel keeps a PivotTable through those; the writer then writes
-/// them into the kept part. Its source text may have changed too (a sheet or the name it names
-/// was renamed) while it is still bound to the same definition; the writer then writes the kept
-/// cache's source anew. Any other change leaves it unkept.
+/// them into the kept part. Its source text may have changed too, while it is still bound to the
+/// same definition (a sheet or the name it names was renamed), or, for one GridCraft can't refresh
+/// (whose source can't be changed, so only a rename changes its text), is the same range on a
+/// renamed sheet; the writer then writes the kept cache's source anew. Any other change leaves it
+/// unkept.
 pub fn kept_pivot<'a>(sheet: &'a Sheet, pt: &PivotTable) -> Option<&'a PreservedPivot> {
     let def = |pt: &PivotTable| pt.binding.0.as_ref().filter(|b| b.text == pt.source).map(|b| b.def.get());
+    // `Data!$A$1:$C$9` read, `Renamed!$A$1:$C$9` now.
+    let same_range = |was: &str| {
+        let ((from, range), (to, now)) = (gridcraft_core::split_sheet(was), gridcraft_core::split_sheet(&pt.source));
+        from.is_some() && to.is_some() && range == now && gridcraft_core::RangeRef::parse(&range.replace('$', "")).is_some()
+    };
     sheet.preserved.as_deref()?.pivots.iter().find(|k| {
         if def(&k.table) != def(pt) {
             return false;
         }
         let moved = PivotTable { name: pt.name.clone(), anchor: pt.anchor, last_range: pt.last_range, ..k.table.clone() };
-        moved == *pt || (def(pt).is_some() && PivotTable { source: pt.source.clone(), ..moved } == *pt)
+        let renamed = pt.import.unrefreshable.is_some() && same_range(&k.table.source);
+        moved == *pt || ((def(pt).is_some() || renamed) && PivotTable { source: pt.source.clone(), ..moved } == *pt)
     })
 }
 
@@ -193,12 +201,12 @@ fn set_worksheet_source(xml: &[u8], attrs: &str) -> Option<Vec<u8>> {
             Event::Empty(e) => (e, true),
             _ => continue,
         };
-        if e.local_name().as_ref() != b"worksheetSource" {
+        if e.local_name().as_ref() != "worksheetSource" {
             continue;
         }
-        let qname = std::str::from_utf8(e.name().as_ref()).ok()?.to_string();
+        let qname = e.name();
         let close = if empty { "/>" } else { ">" };
-        return Some(format!("{}<{qname} {attrs}{close}{}", text.get(..start)?, text.get(end..)?).into_bytes());
+        return Some(format!("{}<{} {attrs}{close}{}", text.get(..start)?, qname.as_ref(), text.get(end..)?).into_bytes());
     }
 }
 
@@ -255,7 +263,7 @@ fn rewrite_x14_cache_id(xml: &[u8], id: u32) -> Option<Vec<u8>> {
                     }
                 }
                 if matches!(ev, Event::Start(_)) {
-                    let expected = [b"pivotCacheDefinition".as_slice(), b"extLst", b"ext"].get(path.len()).copied();
+                    let expected = ["pivotCacheDefinition", "extLst", "ext"].get(path.len()).copied();
                     path.push(expected == Some(e.local_name().as_ref()));
                 }
             }

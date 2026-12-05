@@ -40,6 +40,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command, register_te
 pub use gridcraft_calc as calc;
 pub use gridcraft_core as core;
 pub use gridcraft_formula as formula;
+pub use gridcraft_functions as functions;
 pub use gridcraft_math as math;
 pub use gridcraft_model as model;
 pub use gridcraft_numfmt as numfmt;
@@ -246,6 +247,9 @@ pub struct DocState {
     /// The Distinct Count PivotTable value fields (sheet, pivot, value) an .xlsx save has already
     /// told the user about (#3336), so only a field not yet disclosed raises the notice again.
     pub distinct_disclosed: Vec<(usize, usize, usize)>,
+    /// What opening the workbook couldn't do that the file asked for (a PivotTable set to refresh
+    /// on open that didn't), for the open to report.
+    pub open_notices: Vec<String>,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -327,29 +331,45 @@ fn trim_to_budget(history: &mut Vec<HistoryEntry>, byte_budget: usize) {
     }
 }
 
-fn refresh_empty_pivots(wb: &mut Workbook) -> Vec<(usize, RangeRef)> {
-    // Some Google Sheets exports carry refreshOnLoad pivots with an empty location. The XLSX
-    // reader marks those reports with no last range; populate them before the document is shown.
+/// Refreshes, as a workbook opens, the PivotTables whose file asks for it (`refreshOnLoad`), as
+/// Excel does, and those with an empty report area (some Google Sheets exports carry
+/// `refreshOnLoad` pivots with an empty location; the XLSX reader marks those reports with no
+/// last range). A PivotTable read with losses keeps the report its file saved, unless that is
+/// empty: the reader said so, and a refresh would show another report. Returns the refreshed
+/// areas and a notice for each PivotTable asking for a refresh that didn't get one.
+fn refresh_on_open(wb: &mut Workbook) -> (Vec<(usize, RangeRef)>, Vec<String>) {
     let mut refreshed = Vec::new();
+    let mut notices = Vec::new();
     for si in 0..wb.sheets.len() {
         let count = wb.sheet(si).map(|s| s.pivots.len()).unwrap_or(0);
         for idx in 0..count {
-            let needs_refresh = wb
-                .sheet(si)
-                .and_then(|s| {
-                    let pt = s.pivots.get(idx)?;
-                    Some(match pt.last_range {
-                        None => true,
-                        Some(r) => !s.cells.iter_range(r).any(|(_, c)| c.has_content()),
-                    })
-                })
-                .unwrap_or(false);
-            if needs_refresh && let Ok(range) = crate::pivot::refresh(wb, si, idx, false) {
-                refreshed.push((si, range));
+            let Some((needs_refresh, asked)) = wb.sheet(si).and_then(|s| {
+                let pt = s.pivots.get(idx)?;
+                let empty = match pt.last_range {
+                    None => true,
+                    Some(r) => !s.cells.iter_range(r).any(|(_, c)| c.has_content()),
+                };
+                Some((empty || (pt.import.refresh_on_load && !pt.import.losses), pt.import.refresh_on_load))
+            }) else {
+                continue;
+            };
+            if !needs_refresh {
+                continue;
+            }
+            match crate::pivot::refresh(wb, si, idx, false) {
+                Ok(range) => refreshed.push((si, range)),
+                Err(e) if asked => {
+                    let (sheet, name) =
+                        wb.sheet(si).map(|s| (s.name.clone(), s.pivots.get(idx).map(|p| p.name.clone()).unwrap_or_default())).unwrap_or_default();
+                    notices.push(format!(
+                        "PivotTable \"{name}\" on sheet \"{sheet}\" is set to refresh when the file opens, but couldn't be refreshed ({e}): it shows the result Excel last saved"
+                    ));
+                }
+                Err(_) => {}
             }
         }
     }
-    refreshed
+    (refreshed, notices)
 }
 
 /// A writer that only counts the bytes written to it.
@@ -373,20 +393,21 @@ impl DocState {
         let _ = gridcraft_model::PIVOT_INDEXER.set(pivot::index_cells);
         let mut calc = Calc::new();
         calc.recalc_all(&mut wb);
-        if !refresh_empty_pivots(&mut wb).is_empty() {
+        let (refreshed, notices) = refresh_on_open(&mut wb);
+        if !refreshed.is_empty() {
             calc.recalc_all(&mut wb);
         }
-        Self::with_calc(wb, calc, path, title, trust)
+        Self::with_calc(wb, calc, path, title, trust, notices)
     }
     /// A workbook as its file saved it: the dependency graph is built and stored cell values are
-    /// kept as-is, except that any PivotTable whose worksheet target area is blank (`last_range`
-    /// is `None` or contains no content, as in `refreshOnLoad` exports with an unpopulated placeholder
-    /// location) is refreshed from its source and recalculates only formulas that depend on the
-    /// refreshed cells. `trust` is as for [`DocState::new`].
+    /// kept as-is, except for the PivotTables refreshed as it opens (as [`DocState::new`] does:
+    /// those set to refresh on open and those whose report area is blank), after which only the
+    /// formulas that depend on the refreshed cells recalculate. `trust` is as for
+    /// [`DocState::new`].
     pub fn from_saved(mut wb: Workbook, path: Option<String>, title: String, trust: Trust) -> DocState {
         let mut calc = Calc::new();
         calc.rebuild(&wb);
-        let refreshed = refresh_empty_pivots(&mut wb);
+        let (refreshed, notices) = refresh_on_open(&mut wb);
         if !refreshed.is_empty() {
             let changed: Vec<(usize, CellRef)> = refreshed.iter().flat_map(|(si, r)| r.iter().map(move |c| (*si, c))).collect();
             let prev_mode = wb.calc.mode;
@@ -394,9 +415,9 @@ impl DocState {
             calc.cells_changed(&mut wb, &changed);
             wb.calc.mode = prev_mode;
         }
-        Self::with_calc(wb, calc, path, title, trust)
+        Self::with_calc(wb, calc, path, title, trust, notices)
     }
-    fn with_calc(mut wb: Workbook, calc: Calc, path: Option<String>, title: String, trust: Trust) -> DocState {
+    fn with_calc(mut wb: Workbook, calc: Calc, path: Option<String>, title: String, trust: Trust, open_notices: Vec<String>) -> DocState {
         // Equations arrive without a layout (files never store one); painting reads only the cache.
         wb.refresh_equations();
         let scripts_trusted = !cmd::extra::has_scripts(&wb);
@@ -427,6 +448,7 @@ impl DocState {
             edits: None,
             go_to_recent: vec![],
             distinct_disclosed: vec![],
+            open_notices,
         }
     }
     pub fn is_dirty(&self) -> bool {

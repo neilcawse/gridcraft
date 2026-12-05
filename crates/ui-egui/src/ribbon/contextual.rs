@@ -1,6 +1,18 @@
 use super::controls::{act, anchor_keytip, control_keytip, keytip, menu_items, sep};
 use super::galleries::{paint_table_swatch, table_gallery};
 use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, icon_button, json, keytip_table, vec2};
+use gridcraft_engine::cmd::slicer::pivot_in_selection;
+use gridcraft_engine::core::RangeRef;
+use gridcraft_engine::model::PivotTable;
+
+pub(crate) fn selected_pivot(app: &SheetApp) -> Option<&PivotTable> {
+    let doc = app.session.active()?;
+    pivot_in_selection(&doc.wb.active()?.pivots, &doc.selection).map(|(_, pivot)| pivot)
+}
+
+pub(super) fn report_range(pivot: &PivotTable) -> RangeRef {
+    pivot.last_range.unwrap_or_else(|| RangeRef::cell(pivot.anchor))
+}
 
 /// Draws the Table Design tab: rename, resize, remove duplicates, convert to range, slicer, table options and the style strip.
 pub(super) fn table_design(app: &mut SheetApp, ui: &mut Ui) {
@@ -160,6 +172,7 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
             ("Doughnut", "doughnut", ""),
             ("Scatter", "scatter", ""),
             ("Radar", "radar", ""),
+            ("Pareto", "pareto", ""),
             ("Waterfall", "waterfall", ""),
             ("Funnel", "funnel", ""),
             ("Treemap", "treemap", ""),

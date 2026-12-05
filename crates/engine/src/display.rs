@@ -7,15 +7,21 @@ use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_model::{Sheet, Workbook};
 use gridcraft_numfmt::{Formatted, NumberFormat, format_value, format_value_full};
 
+/// Process-wide cache of parsed number formats, keyed by format code.
+static PARSED_CACHE: std::sync::LazyLock<Mutex<HashMap<String, NumberFormat>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Parsed number formats are cached by code.
 pub(crate) fn parsed(code: &str) -> NumberFormat {
-    static CACHE: std::sync::LazyLock<Mutex<HashMap<String, NumberFormat>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    parsed_in(&PARSED_CACHE, code)
+}
+
+fn parsed_in(cache: &Mutex<HashMap<String, NumberFormat>>, code: &str) -> NumberFormat {
     // A code of more bytes than 4 × the character limit can't be within it: it shows as General
     // without being hashed or scanned again for every cell that shares it.
     if code.len() > 4 * gridcraft_numfmt::MAX_FORMAT_CODE_CHARS {
         return NumberFormat::parse("General");
     }
-    let lock = || CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(f) = lock().get(code) {
         return f.clone();
     }
@@ -102,7 +108,7 @@ pub fn cell_look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut crat
         }
         conditional_font(&mut style.font, st);
         // In a differential style General means "not set" (#1163), unless explicitly stated.
-        if st.num_fmt.as_str() != "General" || st.dxf_stated.num_fmt {
+        if crate::cf::style_sets_num_fmt(st) {
             style.num_fmt = st.num_fmt.clone();
         }
         if st.align.reading_order.is_some() {
@@ -321,6 +327,13 @@ fn effective_code<'a>(wb: &'a Workbook, sheet: &'a Sheet, c: CellRef) -> std::bo
 pub fn value_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     let code = effective_code(wb, sheet, c);
     with_fill_space(format_value_full(&sheet.value(c), &parsed(&code), wb.date_system))
+}
+
+/// Formats a value given apart from the cell (such as a formula's result not yet stored) at full
+/// width, through the cell's base number format in the workbook's display region.
+pub(crate) fn value_text_of(wb: &Workbook, sheet: &Sheet, c: CellRef, v: &Value) -> String {
+    let style = wb.styles.get(sheet.style_id(c));
+    with_fill_space(format_value_full(v, &parsed(style.num_fmt.display_code(wb.region)), wb.date_system))
 }
 
 /// Like [`value_text`], reusing a caller-owned [`crate::cf::CfCache`] across a range so conditional
@@ -624,6 +637,76 @@ mod tests {
         let vals = crate::cmd::data::filter_values(&wb, 0, 0);
         assert_eq!(vals.len(), 39);
         assert_eq!(crate::cf::scanned_count(), 40, "filter_values must reuse one CfCache across all rows");
+    }
+
+    #[test]
+    fn explicit_general_dxf_num_fmt_roundtrips_and_overrides_percent_base_format() {
+        use gridcraft_model::{CfOperator, CfRule, CondFormat, NumFmt, Style};
+
+        let mut wb = Workbook::new();
+        let pct = wb.styles.intern(Style { num_fmt: NumFmt::new("0.00%"), ..Style::default() });
+        let mut explicit_general = Style::default();
+        explicit_general.dxf_stated.num_fmt = true;
+        let mut bold_only = Style::default();
+        bold_only.font.bold = true;
+
+        {
+            let sh = wb.sheet_mut(0).unwrap();
+            for row in 0..2 {
+                let c = CellRef::new(row, 0);
+                sh.set_value(c, Value::Number(0.25));
+                sh.set_style(c, pct);
+            }
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::cell(CellRef::new(0, 0))],
+                priority: 1,
+                stop_if_true: false,
+                rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(explicit_general) },
+            });
+            sh.cond_formats.push(CondFormat {
+                ranges: vec![RangeRef::cell(CellRef::new(1, 0))],
+                priority: 2,
+                stop_if_true: false,
+                rule: CfRule::CellIs { op: CfOperator::Greater, a: "0".into(), b: None, style: Box::new(bold_only) },
+            });
+        }
+
+        let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+        let (reopened, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+        let sh = reopened.sheet(0).unwrap();
+        let st_gen = sh.cond_formats[0].rule.style().unwrap();
+        let st_bold = sh.cond_formats[1].rule.style().unwrap();
+        assert!(crate::cf::style_sets_num_fmt(st_gen), "explicit General dxf numFmt must satisfy style_sets_num_fmt");
+        assert!(!crate::cf::style_sets_num_fmt(st_bold), "bold-only dxf must not claim to set numFmt");
+        assert_eq!(cell_text(&reopened, sh, CellRef::new(0, 0)), "0.25");
+        assert_eq!(value_text(&reopened, sh, CellRef::new(0, 0)), "0.25");
+        assert_eq!(cell_text(&reopened, sh, CellRef::new(1, 0)), "25.00%");
+    }
+
+    /// `parsed` returns a plain `General` early for codes over `4 * MAX_FORMAT_CODE_CHARS`
+    /// without copying the overlong code (unlike `number_format`) or inserting into the cache.
+    #[test]
+    fn parsed_overlong_code_returns_general_without_caching() {
+        let overlong = format!("#,##0;{}", "\"x\"".repeat(4 * gridcraft_numfmt::MAX_FORMAT_CODE_CHARS));
+        assert!(overlong.len() > 4 * gridcraft_numfmt::MAX_FORMAT_CODE_CHARS);
+
+        let local_cache: Mutex<HashMap<String, NumberFormat>> = Mutex::new(HashMap::new());
+        let f = parsed_in(&local_cache, &overlong);
+        assert!(f.is_general());
+        assert_eq!(f.code(), "General");
+        assert_eq!(f, NumberFormat::parse("General"));
+        assert_eq!(local_cache.lock().unwrap().len(), 0, "overlong code must not be cached");
+
+        // Positive control: a normal code is cached and increases cache length.
+        let normal = parsed_in(&local_cache, "0.00");
+        assert_eq!(normal.code(), "0.00");
+        assert_eq!(local_cache.lock().unwrap().len(), 1);
+
+        // Overlong call against the process-wide `parsed()` cache also returns `General` without inserting.
+        let global = parsed(&overlong);
+        assert!(global.is_general());
+        assert_eq!(global.code(), "General");
+        assert!(!PARSED_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&overlong));
     }
 
     /// Excel for Mac 16.115.2, object-model measurement: a conditional format whose differential

@@ -32,22 +32,18 @@ fn scan_preserved(xml: &[u8], si: usize, out: &mut HashSet<Key>) {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"c" => {
-                    cell = e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == b"r").and_then(|a| {
-                        let r = String::from_utf8_lossy(&a.value).into_owned();
-                        CellRef::parse(r.trim())
-                    });
+                "c" => {
+                    cell = e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == "r").and_then(|a| CellRef::parse(a.value.trim()));
                 }
-                b"v" => {
-                    let preserved =
-                        e.attributes().with_checks(false).flatten().any(|a| a.key.as_ref() == b"xml:space" && a.value.as_ref() == b"preserve");
+                "v" => {
+                    let preserved = e.attributes().with_checks(false).flatten().any(|a| a.key.as_ref() == "xml:space" && a.value == "preserve");
                     if let (true, Some(c)) = (preserved, cell) {
                         out.insert((si, c));
                     }
                 }
                 _ => {}
             },
-            Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"c" => cell = None,
+            Ok(Event::End(e)) if local_name(e.name().as_ref()) == "c" => cell = None,
             Ok(Event::Eof) | Err(_) => break,
             Ok(_) => {}
         }

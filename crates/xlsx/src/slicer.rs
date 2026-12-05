@@ -404,24 +404,37 @@ pub fn resolve(
             (tab.items.iter().any(|(_, s)| !s) && !sel.is_empty()).then_some(sel)
         });
         for &(psi, pi) in &targets {
-            let Some(pt) = wb.sheet_mut(psi).and_then(|sh| sh.pivots.get_mut(pi)) else { continue };
+            let Some(sh) = wb.sheet_mut(psi) else { continue };
+            let Some(pt) = sh.pivots.get_mut(pi) else { continue };
             if pt.filters.iter().any(|f| f.source_col.eq_ignore_ascii_case(&def.source)) {
                 continue;
             }
+            if selected.is_none() && (group == PivotDateGroup::None || pt.field_group(&def.source) == group) {
+                continue;
+            }
+            // The kept parts of the PivotTable ([`crate::passthrough::kept_pivot`]) hold the
+            // slicer's selection already, as the file had it: they still describe the PivotTable
+            // with the filter it gets here.
+            let kept_at = sh.preserved.as_ref().and_then(|p| p.pivots.iter().position(|pp| pp.table == *pt));
             match &selected {
                 Some(sel) => pt.set_filter(&def.source, Some(sel.clone()), group),
-                None if group != PivotDateGroup::None && pt.field_group(&def.source) != group => {
+                None => {
                     pt.filters.push(PivotFilter { source_col: def.source.clone(), selected: None, hidden: true, date_group: group });
                     pt.normalize_filter_groups();
                 }
-                None => {}
+            }
+            if let Some(i) = kept_at
+                && let Some(kept) = sh.preserved.as_mut()
+                && let Some(pp) = std::sync::Arc::make_mut(kept).pivots.get_mut(i)
+            {
+                pp.table.filters.clone_from(&pt.filters);
             }
         }
         let pivots = targets
             .iter()
             .filter_map(|&(psi, pi)| {
                 let sh = wb.sheet(psi)?;
-                Some(SlicerPivot { sheet: sh.name.clone(), name: sh.pivots.get(pi)?.name.clone() })
+                Some(SlicerPivot { sheet: sh.name.clone(), name: sh.pivots.get(pi)?.name.clone(), id: None })
             })
             .collect();
         let slicer = Slicer {
@@ -630,7 +643,10 @@ impl SlicerWriter {
                         for p in pivots {
                             let Some(psi) = wb.sheet_index(&p.sheet) else { continue };
                             let Some(sh) = wb.sheet(psi) else { continue };
-                            let Some(pi) = sh.pivots.iter().position(|t| t.name.eq_ignore_ascii_case(&p.name)) else { continue };
+                            let Some(pi) = sh.pivots.iter().position(|t| t.name.eq_ignore_ascii_case(&p.name) && p.id.is_none_or(|id| id == t.id))
+                            else {
+                                continue;
+                            };
                             let ok = sh.pivots.get(pi).is_some_and(|pt| crate::pivot::slicer_field_ok(wb, wb, pt, psi, field));
                             if ok && !targets.contains(&(psi, pi)) {
                                 targets.push((psi, pi));
@@ -920,9 +936,13 @@ fn pivot_cache_xml(
     let labels: &[String] = field.map(|f| f.labels.as_slice()).unwrap_or(&[]);
     // The selection at the base cache field's level (the items written below).
     let level = pt.field_group(&p.field);
-    let sel =
-        pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(&p.field) && pt.filter_group(f) == level).and_then(|f| f.selected.as_deref());
-    let mut on: Vec<bool> = labels.iter().map(|l| sel.is_none_or(|s| s.iter().any(|x| x.eq_ignore_ascii_case(l)))).collect();
+    let sel = pt
+        .filters
+        .iter()
+        .find(|f| f.source_col.eq_ignore_ascii_case(&p.field) && pt.filter_group(f) == level)
+        .and_then(|f| f.selected.as_ref())
+        .map(|items| items.iter().map(|item| item.to_lowercase()).collect::<HashSet<_>>());
+    let mut on: Vec<bool> = labels.iter().map(|l| sel.as_ref().is_none_or(|s| s.contains(&l.to_lowercase()))).collect();
     if !on.contains(&true) {
         on.iter_mut().for_each(|o| *o = true);
     }
@@ -945,8 +965,8 @@ fn pivot_cache_xml(
             continue;
         }
         let Some(tab) = sheet_ids.get(psi) else { continue };
-        let pname = if t.name.trim().is_empty() { format!("PivotTable{}", pi + 1) } else { t.name.clone() };
-        let _ = write!(x, "<pivotTable tabId=\"{tab}\" name=\"{}\"/>", esc_attr(&pname));
+        let pname = pivots.renamed_table(psi, pi).unwrap_or(&t.name);
+        let _ = write!(x, "<pivotTable tabId=\"{tab}\" name=\"{}\"/>", esc_attr(pname));
     }
     let _ = write!(x, "</pivotTables><data><tabular pivotCacheId=\"{}\"", info.cache_id);
     if sort == PivotSort::Desc {
@@ -1083,7 +1103,7 @@ mod tests {
                 row_height: None,
                 imported_cache: Default::default(),
                 source: SlicerSource::Pivot {
-                    pivots: targets.iter().map(|n| SlicerPivot { sheet: "Data".into(), name: (*n).into() }).collect(),
+                    pivots: targets.iter().map(|n| SlicerPivot { sheet: "Data".into(), name: (*n).into(), id: None }).collect(),
                     field: "K".into(),
                     sort: PivotSort::Asc,
                     cross_filter: SlicerCrossFilter::ShowItemsWithDataAtTop,
@@ -1115,6 +1135,7 @@ mod tests {
             filter: vec![],
             table_type: None,
             connection_id: None,
+            query_table: None,
         });
         assert!(writer.prune_targets(&wb, &catalog));
         writer.finish_plan(&wb, &catalog);

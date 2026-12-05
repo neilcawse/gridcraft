@@ -11,6 +11,11 @@ the tag annotation. Compare that checksum before replacing an existing artifact.
 crates and web app are still version `0.20.0`, and `gridcraft-web-0.20.0.zip` is also the
 upstream artifact name. Neither the version string nor the filename distinguishes the fork.
 
+On the integration branch, the parity hand-off and the IT-38579 fixes are merged alongside the
+large-workbook, pagination and web host work. The tag and its checksum still identify the original
+parity hand-off, not a ZIP rebuilt from `integrated`. Use the exact integration commit and the
+checksum of the rebuilt ZIP to identify that artifact.
+
 ## What differs from upstream
 
 | Area | Behavior at this hand-off | Details |

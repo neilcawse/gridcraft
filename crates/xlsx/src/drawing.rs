@@ -133,7 +133,7 @@ fn from_craft_el(e: &craft_xml::El) -> El {
             craft_xml::Node::Pi { .. } | craft_xml::Node::Comment(_) => {}
         }
     }
-    El { name, attrs, children, text }
+    El { name, attrs, children, text, ..El::default() }
 }
 
 /// Colour of a DrawingML colour choice inside `e` (e.g. a `solidFill`), honouring `srgbClr`,
@@ -424,10 +424,8 @@ pub fn preserved_ids(xml: &str) -> impl Iterator<Item = usize> + '_ {
     std::iter::from_fn(move || {
         loop {
             match reader.read_event().ok()? {
-                quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) if e.local_name().as_ref() == b"cNvPr" => {
-                    if let Some(id) =
-                        e.attributes().flatten().find(|a| a.key.as_ref() == b"id").and_then(|a| std::str::from_utf8(&a.value).ok()?.parse().ok())
-                    {
+                quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) if e.local_name().as_ref() == "cNvPr" => {
+                    if let Some(id) = e.attributes().flatten().find(|a| a.key.as_ref() == "id").and_then(|a| a.value.parse().ok()) {
                         return Some(id);
                     }
                 }

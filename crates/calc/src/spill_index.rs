@@ -146,28 +146,42 @@ impl SpillIndex {
         found
     }
 
+    /// Whether any indexed area meets `range`, without collecting its anchors.
+    pub(crate) fn intersects(&self, sheet: usize, range: RangeRef) -> bool {
+        self.any_meeting(sheet, range, |_| true)
+    }
+
     /// The anchors of the areas whose rectangle meets `range` (an empty area counts through its
     /// anchor cell), sorted by anchor.
     pub(crate) fn meeting(&self, sheet: usize, range: RangeRef, out: &mut Vec<CellRef>) {
         out.clear();
-        let Some(areas) = self.sheets.get(&sheet) else { return };
+        self.any_meeting(sheet, range, |anchor| {
+            out.push(anchor);
+            false
+        });
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    fn any_meeting(&self, sheet: usize, range: RangeRef, mut f: impl FnMut(CellRef) -> bool) -> bool {
+        let Some(areas) = self.sheets.get(&sheet) else { return false };
         let (r0, r1, c0, c1) = block_span(&range);
         let touched = u64::from(r1 - r0 + 1) * u64::from(c1 - c0 + 1);
         if touched > 4 * areas.entries.len() as u64 + 16 {
             // A range wider than the areas are many: look at each area once.
-            out.extend(areas.entries.iter().filter(|(_, e)| e.rect.intersects(&range)).map(|(a, _)| *a));
-        } else {
-            for br in r0..=r1 {
-                for bc in c0..=c1 {
-                    if let Some(list) = areas.blocks.get(&(br, bc)) {
-                        out.extend(list.iter().copied().filter(|a| areas.entries.get(a).is_some_and(|e| e.rect.intersects(&range))));
-                    }
+            return areas.entries.iter().any(|(&a, e)| e.rect.intersects(&range) && f(a));
+        }
+        let mut meets = |&a: &CellRef| areas.entries.get(&a).is_some_and(|e| e.rect.intersects(&range)) && f(a);
+        for br in r0..=r1 {
+            for bc in c0..=c1 {
+                if let Some(list) = areas.blocks.get(&(br, bc))
+                    && list.iter().any(&mut meets)
+                {
+                    return true;
                 }
             }
-            out.extend(areas.big.iter().copied().filter(|a| areas.entries.get(a).is_some_and(|e| e.rect.intersects(&range))));
         }
-        out.sort_unstable();
-        out.dedup();
+        areas.big.iter().any(meets)
     }
 
     /// The rectangle indexed for `anchor` and whether it covers no cells.

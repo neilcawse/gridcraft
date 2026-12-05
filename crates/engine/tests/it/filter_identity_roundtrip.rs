@@ -195,6 +195,33 @@ fn slicer_date_tile_selects_the_same_row_in_another_display_region() {
 }
 
 #[test]
+fn conditional_builtin_date_slicer_keeps_its_selection_across_regions() {
+    let mut s = Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["When"], [36932], [36933]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A3", "header": true, "name": "Days"})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap().cond_formats.push(CondFormat {
+        ranges: vec![RangeRef::parse("A2:A3").unwrap()],
+        priority: 1,
+        stop_if_true: false,
+        rule: CfRule::Expression {
+            formula: "TRUE".into(),
+            style: Box::new(Style { num_fmt: NumFmt::from_builtin_id(14).unwrap(), ..Style::default() }),
+        },
+    });
+    s.execute("insert.slicer", json!({"table": "Days", "column": "When"})).unwrap();
+    s.execute("slicer.toggle", json!({"value": "2001-02-10"})).unwrap();
+    assert_eq!(hidden(&s, 0, 1..=2), [2]);
+    Arc::make_mut(&mut s.doc_mut().unwrap().wb).region = gridcraft_core::region::lookup("en-US");
+    s.execute("data.reapply", json!({})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, 0, &wb.active().unwrap().slicers[0]);
+    assert_eq!((&*tiles[0].label, tiles[0].selected), ("2/10/2001", true));
+    assert_eq!((&*tiles[1].label, tiles[1].selected), ("2/11/2001", false));
+    assert_eq!(hidden(&s, 0, 1..=2), [2]);
+}
+
+#[test]
 fn regional_slicer_key_beats_an_earlier_label() {
     let mut s = Session::with_display_region(gridcraft_core::region::lookup("en-CA"));
     s.new_workbook();

@@ -12,6 +12,7 @@ use std::path::Path;
 
 /// "File" is not a ribbon tab: its sequence opens the Backstage view.
 const TABS: &[&str] = &["File", "Home", "Insert", "Draw", "Page Layout", "Formulas", "Data", "Review", "View", "Automate"];
+const PIVOT_TABS: &[&str] = &["PivotTable Analyze", "PivotTable Design"];
 
 /// Commands whose empty-params behaviour depends on the host machine (e.g. the
 /// system dictionary). These are never probed; their tests assert "invoked
@@ -159,8 +160,8 @@ fn parse_and_probe(source: &str) -> Result<(Vec<Entry>, Probe), String> {
         };
         match kind.as_str() {
             "tab" => {
-                if target.is_empty() || !TABS.contains(&target.as_str()) {
-                    return Err(format!("{at}: tab target {target:?} is not one of {TABS:?}"));
+                if !TABS.contains(&target.as_str()) && !PIVOT_TABS.contains(&target.as_str()) {
+                    return Err(format!("{at}: unknown ribbon tab {target:?}"));
                 }
             }
             "command" | "dialog" | "control" => {
@@ -287,6 +288,8 @@ fn test_name(seq: &str) -> String {
 
 fn render_tests(entries: &[Entry], probe: &Probe) -> String {
     let mut out = String::from(HEADER);
+    let pivot_prefixes: Vec<&str> =
+        entries.iter().filter(|e| e.kind == "tab" && PIVOT_TABS.contains(&e.target.as_str())).map(|e| e.seq.as_str()).collect();
     for e in entries {
         let body = match e.kind.as_str() {
             "tab" if e.target == "File" => format!(
@@ -331,10 +334,19 @@ fn render_tests(entries: &[Entry], probe: &Probe) -> String {
                 "sequence(&mut h, {seq:?}, false);\n    assert!(h.state().backstage.is_some(), \"{seq} must open the Options page\");",
                 seq = e.seq,
             ),
+            // An unavailable host clipboard must report why it cannot open the dialog.
+            "dialog" if e.target == "fromClipboard" => format!(
+                "sequence(&mut h, {seq:?}, false);\n    assert!(h.state().message.as_ref().is_some_and(|(_, m)| m.contains(\"clipboard\")), \"{seq} must open From Clipboard, which says there is no clipboard here\");",
+                seq = e.seq,
+            ),
             "dialog" => format!(
                 "sequence(&mut h, {seq:?}, false);\n    assert!(h.state().dialog.is_some(), \"{seq} must open the {dialog} dialog\");",
                 seq = e.seq,
                 dialog = e.target,
+            ),
+            "control" if e.target == "insert.slicer" => format!(
+                "sequence(&mut h, {seq:?}, false);\n    assert!(h.query_by_label(\"Choose a field\").is_some(), \"{seq} must open the PivotTable slicer picker\");",
+                seq = e.seq,
             ),
             "control" => format!(
                 "sequence(&mut h, {seq:?}, false);\n    assert!(h.state().message.is_none() && h.state().toast.is_none(), \"{seq} must route to its control without an error box\");\n    assert_eq!(h.state().keytips.prefix(), None);",
@@ -347,7 +359,8 @@ fn render_tests(entries: &[Entry], probe: &Probe) -> String {
             // All kinds are validated during parse; anything else cannot occur.
             _ => String::new(),
         };
-        out.push_str(&format!("\n#[test]\nfn {}() {{\n    let mut h = harness(blank());\n    {body}\n}}\n", test_name(&e.seq)));
+        let fixture = if e.target == "insert.slicer" || pivot_prefixes.iter().any(|&p| e.seq.starts_with(p)) { "pivot()" } else { "blank()" };
+        out.push_str(&format!("\n#[test]\nfn {}() {{\n    let mut h = harness({fixture});\n    {body}\n}}\n", test_name(&e.seq)));
     }
     out.push_str(&format!(
         "\n#[test]\nfn generated_test_count_matches_the_table() {{\n    const EXPECTED: usize = {};\n    assert_eq!(gridcraft_ui_egui::keytips::keytip_table::SEQUENCES.len(), EXPECTED);\n}}\n",
@@ -367,6 +380,7 @@ const HEADER: &str = r#"//! GENERATED from keytips.json by `cargo xtask keytips`
 
 use egui::{Event, Key, Modifiers};
 use egui::os::OperatingSystem;
+use egui_kittest::kittest::Queryable as _;
 use gridcraft_engine::Session;
 use gridcraft_ui_egui::SheetApp;
 
@@ -379,6 +393,15 @@ fn harness(session: Session) -> Harness {
 fn blank() -> Session {
     let mut s = Session::new();
     s.new_workbook();
+    s
+}
+
+fn pivot() -> Session {
+    use serde_json::json;
+    let mut s = blank();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Store", "Sales"], ["East", "A", 10], ["East", "B", 20]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C3", "destination": "Sheet1!E4", "rows": ["Region", "Store"], "values": ["Sales"]})).unwrap();
+    s.execute("selection.set", json!({"range": "E4"})).unwrap();
     s
 }
 

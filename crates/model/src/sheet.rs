@@ -137,9 +137,10 @@ pub struct Sheet {
     pub geometry: crate::Geometry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_geometry: Option<crate::SavedSheetGeometry>,
-    /// Whether `sheetFormatPr customHeight="1"` was set in the source XLSX file. Not in JSON.
-    #[serde(skip)]
-    pub default_row_height_custom: bool,
+    /// Whether `sheetFormatPr customHeight="1"` was set in the source file (`None` when
+    /// created programmatically or unspecified, falling back to `DEFAULT_ROW_HEIGHT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_row_height_custom: Option<bool>,
     pub merges: Vec<RangeRef>,
     /// Frozen rows and columns (top/left).
     pub freeze: Option<(u32, u32)>,
@@ -161,6 +162,10 @@ pub struct Sheet {
     #[serde(default = "yes")]
     pub summary_right: bool,
     pub right_to_left: bool,
+    /// Excel's Show page breaks (Options › Advanced, "Display options for this worksheet"): dashed
+    /// page boundaries in Normal view. Page Break Preview turns it on; not saved with the file.
+    #[serde(skip)]
+    pub show_page_breaks: bool,
     pub zoom: u16,
     pub cond_formats: Vec<CondFormat>,
     pub validations: Vec<Validation>,
@@ -260,7 +265,7 @@ impl Sheet {
             xlsx_base_col_width: None,
             geometry: crate::Geometry::default(),
             saved_geometry: None,
-            default_row_height_custom: false,
+            default_row_height_custom: None,
             merges: vec![],
             freeze: None,
             tab_color: None,
@@ -273,6 +278,7 @@ impl Sheet {
             show_formulas: false,
             show_zeros: true,
             right_to_left: false,
+            show_page_breaks: false,
             zoom: 100,
             cond_formats: vec![],
             validations: vec![],

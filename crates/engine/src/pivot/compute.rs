@@ -1,7 +1,9 @@
-use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, is_collapsed, item_label, selects};
+use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, label_passes, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
+use gridcraft_model::PivotValueFilter;
+
 use super::{
     CalcSet, CellError, CellRef, HashMap, HashSet, MAX_AXIS_FIELDS, MAX_COLS, MAX_INDEXED_CELLS, MAX_VALUE_FIELDS, NumFmt, PivotDataCell,
     PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotItemRef, PivotLayout, PivotShowAs, PivotTable, PivotValue, Source, Value, Workbook,
@@ -70,6 +72,7 @@ pub(super) struct Probe {
     cells: Option<HashSet<(usize, usize)>>,
 }
 
+#[derive(Clone, Copy)]
 struct AggregateInput<'a> {
     wb: &'a Workbook,
     pt: &'a PivotTable,
@@ -80,13 +83,20 @@ struct AggregateInput<'a> {
     extra: &'a [usize],
     filters: &'a [(usize, &'a PivotFilter, PivotDateGroup, bool)],
     filter_fmts: &'a [NumFmt],
-    /// Each filter's selected labels, ASCII-lowercased, so a record's test is one probe.
+    /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
     filter_sets: &'a [Option<HashSet<String>>],
+    /// Label filters, with the source column, date grouping and number format of their field.
+    label_filters: &'a [(usize, &'a gridcraft_model::PivotLabelFilter, PivotDateGroup, &'a NumFmt)],
+    col_collapsed: &'a [HashSet<String>],
     row_fmts: &'a [NumFmt],
     col_fmts: &'a [NumFmt],
     row_dates: &'a [Vec<bool>],
     col_dates: &'a [Vec<bool>],
     empty: bool,
+    /// Only the records set here count (those the value filters let through), when given.
+    keep: Option<&'a [bool]>,
+    /// Each counted record's row and column item paths are kept ([`AggregateData::paths`]).
+    record_paths: bool,
 }
 
 #[derive(Default)]
@@ -97,6 +107,8 @@ struct AggregateData {
     row_set: HashSet<Vec<u32>>,
     col_set: HashSet<Vec<u32>>,
     col_leaves: HashSet<Vec<u32>>,
+    /// (record, row path, column path) of each record counted, when asked for.
+    paths: Option<Vec<ProbePath>>,
 }
 
 /// Most accumulators (groups times value columns) one report may hold: twice what the 5 million
@@ -110,13 +122,20 @@ fn aggregate_record(
     ri: usize,
     rec: &[Value],
 ) -> Result<(), String> {
-    let _ = input.filter_sets;
-    for ((c, field, group, _), fmt) in input.filters.iter().zip(input.filter_fmts) {
-        if let Some(selected) = &field.selected {
+    if input.keep.is_some_and(|keep| !keep.get(ri).copied().unwrap_or(false)) {
+        return Ok(());
+    }
+    for (((c, _, group, _), fmt), selected) in input.filters.iter().zip(input.filter_fmts).zip(input.filter_sets) {
+        if let Some(selected) = selected {
             let value = rec.get(*c).unwrap_or(&Value::Empty);
-            if !selects(selected, value, &item_label(input.wb, value, *group, fmt.display_code(input.wb.region)), *group) {
+            if !selects(selected, input.wb, value, *group, fmt.display_code(input.wb.region)) {
                 return Ok(());
             }
+        }
+    }
+    for (c, filter, group, fmt) in input.label_filters {
+        if !label_passes(filter, input.wb, rec.get(*c).unwrap_or(&Value::Empty), *group, fmt.display_code(input.wb.region)) {
+            return Ok(());
         }
     }
     if input.empty {
@@ -167,14 +186,17 @@ fn aggregate_record(
         }
     }
     let shown_depth = input
-        .cols
+        .col_collapsed
         .iter()
-        .zip(data.col_items.iter())
-        .zip(col_path.iter())
-        .position(|(((_, field), items), &item)| !field.collapsed_items.is_empty() && is_collapsed(field, &items.label(item)))
+        .zip(&data.col_items)
+        .zip(&col_path)
+        .position(|((collapsed, items), &item)| !collapsed.is_empty() && items.label_key(item).is_some_and(|key| collapsed.contains(key)))
         .map_or(col_path.len(), |depth| depth + 1);
     data.col_leaves.insert(col_path[..shown_depth].to_vec());
     if let Some(paths) = probe.as_deref_mut().and_then(|value| value.paths.as_mut()) {
+        paths.push((ri, row_path.clone(), col_path.clone()));
+    }
+    if let Some(paths) = data.paths.as_mut() {
         paths.push((ri, row_path.clone(), col_path.clone()));
     }
     data.row_set.insert(row_path);
@@ -194,6 +216,7 @@ fn aggregate_source(input: AggregateInput<'_>, probe: &mut Option<&mut Probe>) -
     let mut data = AggregateData {
         row_items: input.rows.iter().map(|_| FieldItems::default()).collect(),
         col_items: input.cols.iter().map(|_| FieldItems::default()).collect(),
+        paths: input.record_paths.then(Vec::new),
         ..AggregateData::default()
     };
     for (ri, record) in input.src.rows.iter().enumerate() {
@@ -562,6 +585,139 @@ fn data_columns(specs: &[ColSpec], has_column_fields: bool, on_rows: bool, value
     Ok(columns)
 }
 
+/// The value of the `vi`th value field from one group's accumulators (`accs`): its summary, or a
+/// calculated field evaluated on the group's sums.
+fn acc_value(input: &AggregateInput<'_>, calc: &CalcSet, accs: &[Acc], vi: usize) -> Option<Value> {
+    let (vs, v) = input.vals.get(vi)?;
+    match vs {
+        ValSrc::Col(_) => accs.get(vi).map(|a| a.result(v.func)),
+        ValSrc::Calc(i) => {
+            let k = input.vals.len();
+            let sum = |name: &str| -> Value {
+                input
+                    .src
+                    .col(name)
+                    .and_then(|c| input.extra.iter().position(|x| *x == c))
+                    .and_then(|j| accs.get(k + j))
+                    .map(|a| a.result(PivotFunc::Sum))
+                    .unwrap_or(Value::Number(0.0))
+            };
+            Some(calc.value(input.wb, *i, &sum))
+        }
+    }
+}
+
+/// The items, of one group of an axis field's items, that pass the value filter `f`, given each
+/// item's value (`None` when it isn't a number, which fails every test). Top 10 ranks by value,
+/// then in item order, and keeps every item tied with the last one it needs, as Excel does.
+fn value_filter_items(f: &PivotValueFilter, items: Vec<(u32, Option<f64>)>) -> Vec<u32> {
+    use gridcraft_model::PivotValueOp as Op;
+    // Between takes its bounds in either order.
+    let (lo, hi) = {
+        let v2 = f.value2.unwrap_or(f.value);
+        (f.value.min(v2), f.value.max(v2))
+    };
+    let between = |v: f64| v >= lo && v <= hi;
+    let test = |v: f64| match f.op {
+        Op::Equal => v == f.value,
+        Op::NotEqual => v != f.value,
+        Op::GreaterThan => v > f.value,
+        Op::GreaterThanOrEqual => v >= f.value,
+        Op::LessThan => v < f.value,
+        Op::LessThanOrEqual => v <= f.value,
+        Op::Between => between(v),
+        Op::NotBetween => !between(v),
+        Op::Count | Op::Percent | Op::Sum => true,
+    };
+    if !matches!(f.op, Op::Count | Op::Percent | Op::Sum) {
+        return items.into_iter().filter(|(_, v)| v.is_some_and(test)).map(|(i, _)| i).collect();
+    }
+    let mut ranked: Vec<(u32, f64)> = items.into_iter().filter_map(|(i, v)| Some((i, v?))).collect();
+    ranked.sort_by(|a, b| {
+        let by_value = a.1.total_cmp(&b.1);
+        (if f.bottom { by_value } else { by_value.reverse() }).then(a.0.cmp(&b.0))
+    });
+    // How many first items the filter needs (at least one while there are any)…
+    let needed = if f.op == Op::Count {
+        // The `value` first items, or all of them when there are fewer. (A float saturates.)
+        (f.value.floor() as usize).min(ranked.len())
+    } else {
+        // The fewest first items whose values add up to the target: `value` itself, or `value` %
+        // of the group's total. A relative tolerance keeps 10 % of 30 from wanting more than 3.
+        let target = if f.op == Op::Percent { ranked.iter().map(|(_, v)| v).sum::<f64>() * f.value / 100.0 } else { f.value };
+        let reached = |sum: f64| sum >= target - 1e-9 * target.abs().max(1.0);
+        let mut sum = 0.0;
+        ranked
+            .iter()
+            .position(|(_, v)| {
+                sum += v;
+                reached(sum)
+            })
+            .map_or(ranked.len(), |last| last + 1)
+    };
+    // …and every item tied with the last of them.
+    let Some(&(_, cut)) = needed.checked_sub(1).and_then(|last| ranked.get(last)) else { return Vec::new() };
+    ranked.into_iter().enumerate().take_while(|(k, (_, v))| *k < needed || *v == cut).map(|(_, (i, _))| i).collect()
+}
+
+/// The records a PivotTable's value filters let through (`None` when it has none that apply): the
+/// filters run in turn, Rows fields outer to inner, then Columns fields, and on one field in
+/// their evaluation order. Each tests the items of its field within each item of the fields
+/// outside it on the same axis, on their totals across the other axis, counting only the records
+/// the filters before it let through; the records of the items that fail count in no total.
+fn value_filter_keep(input: AggregateInput<'_>, calc: &CalcSet) -> Result<Option<Vec<bool>>, String> {
+    // (on Rows, depth on its axis, value field, filter). A filter whose field left Rows and
+    // Columns, or whose value field left Values, filters nothing.
+    let mut filters: Vec<(bool, usize, usize, &PivotValueFilter)> = input
+        .pt
+        .value_filters
+        .iter()
+        .filter_map(|f| {
+            let c = input.src.col(&f.source_col)?;
+            let on = |axis: &[(usize, &PivotField)]| axis.iter().position(|(ac, af)| *ac == c && af.date_group == PivotDateGroup::None);
+            let (on_rows, depth) = match on(input.rows) {
+                Some(d) => (true, d),
+                None => (false, on(input.cols)?),
+            };
+            let vi = input.vals.iter().position(|(_, v)| v.name.eq_ignore_ascii_case(&f.value_field))?;
+            Some((on_rows, depth, vi, f))
+        })
+        .collect();
+    if filters.is_empty() || input.empty {
+        return Ok(None);
+    }
+    filters.sort_by_key(|(on_rows, depth, _, f)| (!on_rows, *depth, f.eval_order.unwrap_or(-1)));
+    let mut keep: Option<Vec<bool>> = None;
+    for (on_rows, depth, vi, f) in filters {
+        let data = aggregate_source(AggregateInput { keep: keep.as_deref(), record_paths: true, ..input }, &mut None)?;
+        // Each item's value at the filter's depth, by the items outside it (its parent path).
+        let mut groups: HashMap<&[u32], Vec<(u32, Option<f64>)>> = HashMap::new();
+        for ((rp, cp), accs) in &data.aggs {
+            let (path, other) = if on_rows { (rp, cp) } else { (cp, rp) };
+            let (Some(&item), true) = (path.get(depth), other.is_empty() && path.len() == depth + 1) else { continue };
+            let value = acc_value(&input, calc, accs, vi).as_ref().and_then(Value::as_f64);
+            groups.entry(&path[..depth]).or_default().push((item, value));
+        }
+        let mut passed: HashSet<Vec<u32>> = HashSet::new();
+        for (parent, items) in groups {
+            for item in value_filter_items(f, items) {
+                let mut p = parent.to_vec();
+                p.push(item);
+                passed.insert(p);
+            }
+        }
+        let mut next = vec![false; input.src.rows.len()];
+        for (ri, rp, cp) in data.paths.iter().flatten() {
+            let path = if on_rows { rp } else { cp };
+            if let (Some(slot), Some(prefix)) = (next.get_mut(*ri), path.get(..=depth)) {
+                *slot = passed.contains(prefix);
+            }
+        }
+        keep = Some(next);
+    }
+    Ok(keep)
+}
+
 pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut probe: Option<&mut Probe>) -> Result<Output, String> {
     let fmt_of = |c: usize| src.formats.get(c).cloned().unwrap_or_default();
     let rows: Vec<(usize, &PivotField)> = pt.rows.iter().filter_map(|f| src.col(&f.source_col).map(|c| (c, f))).collect();
@@ -597,33 +753,47 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     // ---- aggregate
     let filter_fmts: Vec<_> = filters.iter().map(|f| fmt_of(f.0)).collect();
     let filter_sets: Vec<Option<HashSet<String>>> =
-        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_ascii_lowercase()).collect())).collect();
+        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_lowercase()).collect())).collect();
+    let col_collapsed: Vec<HashSet<String>> = cols.iter().map(|(_, f)| f.collapsed_items.iter().map(|v| v.to_lowercase()).collect()).collect();
     let field_fmt = |c: usize, f: &PivotField| f.number_format.clone().unwrap_or_else(|| fmt_of(c));
     let row_fmts: Vec<_> = rows.iter().map(|(c, f)| field_fmt(*c, f)).collect();
     let col_fmts: Vec<_> = cols.iter().map(|(c, f)| field_fmt(*c, f)).collect();
     let row_dates: Vec<Vec<bool>> = rows.iter().map(|(c, f)| date_flags(wb, src, *c, f.date_group)).collect();
     let col_dates: Vec<Vec<bool>> = cols.iter().map(|(c, f)| date_flags(wb, src, *c, f.date_group)).collect();
-    let aggregate = aggregate_source(
-        AggregateInput {
-            wb,
-            pt,
-            src,
-            rows: &rows,
-            cols: &cols,
-            vals: &vals,
-            extra: &extra,
-            filters: &filters,
-            filter_fmts: &filter_fmts,
-            filter_sets: &filter_sets,
-            row_fmts: &row_fmts,
-            col_fmts: &col_fmts,
-            row_dates: &row_dates,
-            col_dates: &col_dates,
-            empty,
-        },
-        &mut probe,
-    )?;
-    let AggregateData { mut row_items, mut col_items, aggs, row_set, col_set, col_leaves: _ } = aggregate;
+    // A label filter on a field no longer in Rows or Columns filters nothing.
+    let label_filters: Vec<_> = pt
+        .label_filters
+        .iter()
+        .filter_map(|lf| {
+            let c = src.col(&lf.source_col)?;
+            let ((_, f), fmt) = rows.iter().zip(&row_fmts).chain(cols.iter().zip(&col_fmts)).find(|((fc, _), _)| *fc == c)?;
+            Some((c, lf, f.date_group, fmt))
+        })
+        .collect();
+    let base = AggregateInput {
+        wb,
+        pt,
+        src,
+        rows: &rows,
+        cols: &cols,
+        vals: &vals,
+        extra: &extra,
+        filters: &filters,
+        filter_fmts: &filter_fmts,
+        filter_sets: &filter_sets,
+        label_filters: &label_filters,
+        col_collapsed: &col_collapsed,
+        row_fmts: &row_fmts,
+        col_fmts: &col_fmts,
+        row_dates: &row_dates,
+        col_dates: &col_dates,
+        empty,
+        keep: None,
+        record_paths: false,
+    };
+    let keep = value_filter_keep(base, &calc)?;
+    let aggregate = aggregate_source(AggregateInput { keep: keep.as_deref(), ..base }, &mut probe)?;
+    let AggregateData { mut row_items, mut col_items, aggs, row_set, col_set, col_leaves: _, paths: _ } = aggregate;
 
     for (fi, (_, f)) in row_items.iter_mut().zip(rows.iter()) {
         fi.apply(f);
@@ -632,23 +802,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
         fi.apply(f);
     }
 
-    let get = |rp: &[u32], cp: &[u32], vi: usize| -> Option<Value> {
-        let (vs, v) = vals.get(vi)?;
-        let accs = aggs.get(&(rp.to_vec(), cp.to_vec()))?;
-        match vs {
-            ValSrc::Col(_) => accs.get(vi).map(|a| a.result(v.func)),
-            ValSrc::Calc(i) => {
-                let sum = |name: &str| -> Value {
-                    src.col(name)
-                        .and_then(|c| extra.iter().position(|x| *x == c))
-                        .and_then(|j| accs.get(k + j))
-                        .map(|a| a.result(PivotFunc::Sum))
-                        .unwrap_or(Value::Number(0.0))
-                };
-                Some(calc.value(wb, *i, &sum))
-            }
-        }
-    };
+    let get = |rp: &[u32], cp: &[u32], vi: usize| -> Option<Value> { acc_value(&base, &calc, aggs.get(&(rp.to_vec(), cp.to_vec()))?, vi) };
 
     // ---- axes
     let row_fields: Vec<&PivotField> = rows.iter().map(|(_, f)| *f).collect();
@@ -985,4 +1139,48 @@ fn item_refs(fields: &[&PivotField], items: &[FieldItems], path: &[u32]) -> Vec<
             Some(PivotItemRef { field: f.source_col.clone(), label: item.label.clone(), value: item.value.clone() })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod value_filter_tests {
+    use gridcraft_model::{PivotValueFilter, PivotValueOp as Op};
+
+    use super::value_filter_items;
+
+    /// The items (by position in `values`) the filter keeps, in order.
+    fn kept(op: Op, value: f64, value2: Option<f64>, bottom: bool, values: &[f64]) -> Vec<u32> {
+        let f = PivotValueFilter { op, value, value2, bottom, ..Default::default() };
+        let mut kept = value_filter_items(&f, values.iter().zip(0..).map(|(v, i)| (i, Some(*v))).collect());
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn top_n_keeps_every_item_when_there_are_fewer_than_n() {
+        // Excel's default Top 10 over three items, and a bottom 3 over one.
+        assert_eq!(kept(Op::Count, 10.0, None, false, &[50.0, 25.0, 30.0]), [0, 1, 2]);
+        assert_eq!(kept(Op::Count, 3.0, None, true, &[5.0]), [0]);
+        assert_eq!(kept(Op::Count, 0.0, None, false, &[5.0]), [0; 0]);
+    }
+
+    #[test]
+    fn top_percent_and_sum_keep_the_items_tied_at_the_cut() {
+        // 60 % of 100, or a sum of 60, is reached with B (75); C ties B, so it stays too.
+        assert_eq!(kept(Op::Percent, 60.0, None, false, &[50.0, 25.0, 25.0]), [0, 1, 2]);
+        assert_eq!(kept(Op::Sum, 60.0, None, false, &[50.0, 25.0, 25.0]), [0, 1, 2]);
+        assert_eq!(kept(Op::Percent, 60.0, None, false, &[50.0, 25.0, 20.0]), [0, 1]);
+    }
+
+    #[test]
+    fn top_percent_of_negative_values_keeps_the_items_reaching_it() {
+        // 50 % of -60 is -30, which the largest item (-10) reaches on its own.
+        assert_eq!(kept(Op::Percent, 50.0, None, false, &[-10.0, -20.0, -30.0]), [0]);
+    }
+
+    #[test]
+    fn between_takes_its_bounds_in_either_order() {
+        let values = [10.0, 20.0, 50.0, 80.0, 90.0];
+        assert_eq!(kept(Op::Between, 80.0, Some(20.0), false, &values), [1, 2, 3]);
+        assert_eq!(kept(Op::NotBetween, 80.0, Some(20.0), false, &values), [0, 4]);
+    }
 }

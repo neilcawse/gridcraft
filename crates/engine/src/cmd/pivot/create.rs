@@ -156,10 +156,9 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
         let sh = cx.sheet_mut(si)?;
         sh.pivots.push(pt);
         let pi = sh.pivots.len() - 1;
-        let area = pv::refresh(&mut cx.wb, si, pi, replace).map_err(other)?;
+        let area = cx.refresh_pivot_report(si, pi, replace).map_err(other)?;
         cx.wb.set_active_sheet(si);
         *cx.sel = crate::Selection::at(anchor);
-        cx.structural = true;
         let sheet_name = cx.wb.sheet(si).map(|s| s.name.clone()).unwrap_or_default();
         Ok(json!({
             "id": id,
@@ -308,7 +307,16 @@ pub(super) fn options(s: &mut Session, p: &Json) -> Result<Json> {
         return current(s);
     }
     edit(s, |cx| {
+        let sheet_name = cx.wb.sheet(si).map(|sh| sh.name.clone()).unwrap_or_default();
         let pt = cx.sheet_mut(si)?.pivots.get_mut(pi).ok_or_else(|| other("There's no such PivotTable."))?;
+        // A PivotTable GridCraft can't refresh is saved as the file had it only while unchanged.
+        if let Some(why) = pt.import.unrefreshable {
+            return Err(other(format!(
+                "PivotTable \"{}\" on sheet \"{sheet_name}\" can't be changed here: {}. It keeps the options Excel saved.",
+                pt.name,
+                why.describe()
+            )));
+        }
         pt.enable_show_details = on;
         Ok(json!({"enableShowDetails": on}))
     })
