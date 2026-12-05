@@ -5,13 +5,16 @@ use serde_json::{Value as Json, json};
 use super::{CommandSpec, Result, Session, always, bad, bool_param, cmd, edit, has_doc, ok, str_param, target_sheet, u32_param};
 use crate::{DocState, EngineError};
 
+mod losses;
+pub use losses::{SaveLosses, save_losses, xlsx_save_losses};
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "file.new", "New Workbook", ["File"], Some("Cmd+N"), "{sample?: \"budget\"|\"sales\"|\"grades\"}", always, new_workbook),
         cmd!(noundo "file.open", "Open…", ["File"], Some("Cmd+O"), "{path} | {name, base64}, plus {password} for a password-protected workbook, {modifyPassword} for one with a password to modify (or {readOnly: true} to open it without; Save then asks for a new file), and {csvAsText?: bool} to keep every csv/tsv/txt field as text, with no number or date conversion (xlsx, xlsm, xls import, xlsb and ods data import, csv, tsv, txt, json)", always, open),
-        cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?, region?} (xlsx by default; .csv/.tsv/.json/.html/.pdf by extension; `region` overrides the data export region) → {path, bytes, warnings?}", has_doc, save),
-        cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path, region?} (.xlsx, .csv, .tsv, .json, .html, or .pdf: a PDF of the active sheet; `region` overrides the data export region)", has_doc, save_as),
-        cmd!(query "file.saveBytes", "Encode Workbook", [], None, "{format?: xlsx|csv|tsv|json|html, region?} → {name, base64, bytes, warnings?}", has_doc, save_bytes),
+        cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?, region?} (xlsx by default; .csv/.tsv/.json/.html/.pdf by extension; `region` overrides the data export region) → {path, bytes, warnings?}", has_doc, |s, p| losses::reported(s, "file.save", p, save)),
+        cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path?, region?} (.xlsx, .csv, .tsv, .json, .html, or .pdf: a PDF of the active sheet; `region` overrides the data export region) → {path, bytes, warnings?}", has_doc, |s, p| losses::reported(s, "file.saveAs", p, save_as)),
+        cmd!(query "file.saveBytes", "Encode Workbook", [], None, "{format?: xlsx|csv|tsv|json|html, region?} → {name, base64, bytes, warnings?}", has_doc, |s, p| losses::reported_bytes(s, p, save_bytes)),
         cmd!(noundo "file.close", "Close", ["File"], Some("Cmd+W"), "{force?: bool, document?: bool} (closes the active window, or with `document` the workbook and all its windows; the workbook closes with its last window)", has_doc, close),
         cmd!(noundo "file.exportCsv", "Export as CSV", ["File", "Export"], None, "{path, sheet?, region?, values?: bool} → {path, bytes}: writes formatted cell text; `values: true` writes raw values instead (full-precision numbers, ISO 8601 dates and times, TRUE/FALSE)", has_doc, |s, p| export(s, p, "csv")),
         cmd!(noundo "file.exportHtml", "Save as Web Page", ["File", "Export"], None, "{path, region?}", has_doc, |s, p| export(s, p, "html")),
@@ -160,9 +163,8 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let region = export_region(s, p)?;
     let d = s.doc_mut()?;
-    // The document's own file keeps the format its content had when opened; any other path
-    // goes by its extension. Relative paths to linked workbooks are rewritten for the new folder.
-    let kind = crate::io::FileKind::from_path(&path).or(d.content_kind.filter(|_| d.path.as_deref() == Some(path.as_str())));
+    // Relative paths to linked workbooks are rewritten for the new folder.
+    let kind = save_kind(d, &path);
     let rebased = crate::io::source_dir(&path).and_then(|f| gridcraft_xlsx::rebase_links(&d.wb, &f));
     let wb = rebased.as_ref().unwrap_or(&d.wb);
     let (bytes, warnings) = match kind {
@@ -197,6 +199,12 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     } else {
         Ok(json!({"path": path, "bytes": bytes.len(), "warnings": warnings}))
     }
+}
+
+/// The format saving `d` at `path` writes: the document's own file keeps the format its content
+/// had when opened; any other path goes by its extension.
+fn save_kind(d: &DocState, path: &str) -> Option<crate::io::FileKind> {
+    crate::io::FileKind::from_path(path).or(d.content_kind.filter(|_| d.path.as_deref() == Some(path)))
 }
 
 /// Shown when a workbook with a Distinct Count PivotTable value field is saved as .xlsx for the first time (#3336): the

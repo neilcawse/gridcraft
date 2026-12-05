@@ -6,6 +6,16 @@ use std::borrow::Cow;
 use gridcraft_formula::Expr;
 use gridcraft_model::Formula;
 
+struct Xlsx;
+
+const XLSX_SCALAR_TEXT_LIMIT: usize = 255;
+
+impl gridcraft_formula::printer::Dialect for Xlsx {
+    fn scalar_text_limit(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(XLSX_SCALAR_TEXT_LIMIT)
+    }
+}
+
 /// Cell formula spelling, keeping the canonical export path (including legacy intersection)
 /// unless the stored presentation can be written in file syntax and reads back unchanged.
 pub(crate) fn cell_to_file(f: &Formula, legacy: Option<String>) -> Cow<'_, str> {
@@ -29,7 +39,7 @@ pub(crate) fn saves_canonical_text(f: &Formula, legacy: impl FnOnce() -> Option<
 fn presented_file_text<'a>(f: &Formula, display: &'a str, file: &mut Option<String>) -> Option<Cow<'a, str>> {
     // Reading strips compatibility prefixes the formula bar may still show, so a presentation
     // that mentions one must take the canonical writer's prefixes, not keep its own.
-    let candidate = if file.is_some() || mentions_file_prefix(display) || f.expr_shifted().is_none_or(|(e, _, _)| needs_file_spelling(e)) {
+    let candidate = if file.is_some() || mentions_file_prefix(display) || f.expr_shifted().is_none_or(|(e, _, _)| needs_file_spelling(e, true)) {
         apply_file_spelling(display, file.get_or_insert_with(|| to_file(f)))?
     } else {
         Cow::Borrowed(display)
@@ -190,7 +200,7 @@ pub fn to_file(f: &Formula) -> String {
     }
     match f.expr_arc() {
         // Most formulas have nothing the file spells differently: print them without copying.
-        Some(e) if !needs_file_spelling(&e) => gridcraft_formula::print(&e),
+        Some(e) if !needs_file_spelling(&e, false) => gridcraft_formula::printer::print_with(&e, &Xlsx),
         Some(e) => expr_to_file(Expr::clone(&e)),
         None => f.text().into_owned(),
     }
@@ -198,20 +208,16 @@ pub fn to_file(f: &Formula) -> String {
 
 /// File-format spelling of `base` shifted by `(dr, dc)` without cloning when no file-spelling rewrite applies.
 pub fn to_file_shifted(base: &Expr, dr: i32, dc: i32) -> String {
-    if !needs_file_spelling(base) {
-        return if dr == 0 && dc == 0 {
-            gridcraft_formula::print(base)
-        } else {
-            gridcraft_formula::print_shifted(base, i64::from(dr), i64::from(dc))
-        };
+    if !needs_file_spelling(base, false) {
+        return gridcraft_formula::printer::print_shifted_with(base, i64::from(dr), i64::from(dc), &Xlsx);
     }
     let expr = if dr == 0 && dc == 0 { base.clone() } else { gridcraft_formula::adjust::shift_relative(base.clone(), i64::from(dr), i64::from(dc)) };
     expr_to_file(expr)
 }
 
-/// Whether [`expr_to_file`] would change anything in `e`: a LET or LAMBDA (parameter prefixes),
-/// a function with a file prefix, a spill, `@` or trim operator, or a structured reference.
-fn needs_file_spelling(e: &Expr) -> bool {
+/// Whether the expression needs a file-spelling rewrite before printing. When keeping the
+/// stored presentation, also check the text limit which the file printer would enforce itself.
+fn needs_file_spelling(e: &Expr, preserving_display: bool) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
         found |= match x {
@@ -220,6 +226,9 @@ fn needs_file_spelling(e: &Expr) -> bool {
             }
             Expr::Unary(gridcraft_formula::UnOp::Spill | gridcraft_formula::UnOp::At | gridcraft_formula::UnOp::Trim(_), _) => true,
             Expr::Struct(_) => true,
+            Expr::Text(t) if preserving_display && t.len() > XLSX_SCALAR_TEXT_LIMIT => {
+                t.encode_utf16().take(XLSX_SCALAR_TEXT_LIMIT + 1).count() > XLSX_SCALAR_TEXT_LIMIT
+            }
             _ => false,
         }
     });
@@ -335,7 +344,7 @@ fn expr_to_file(e: Expr) -> String {
         }
         other => other,
     });
-    gridcraft_formula::print(&e)
+    gridcraft_formula::printer::print_with(&e, &Xlsx)
 }
 
 /// The operands whose parentheses the reader adds back to `_xlfn.SINGLE(x)` (see the formula
@@ -541,7 +550,7 @@ pub(crate) fn strip_param_prefixes(e: Expr) -> Expr {
 
 /// The function Google Sheets' XLSX export wraps formulas in when it thinks Excel lacks one of
 /// their functions.
-const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
+pub(crate) const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
 
 /// Whether `text` may hold Google Sheets' export wrapper: a cheap test before parsing.
 fn mentions_dummy_function(text: &str) -> bool {
@@ -654,7 +663,26 @@ pub(crate) fn test_known_function(n: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xlsx_long_text_is_written_as_short_quoted_literals() {
+        let first = "a".repeat(254);
+        let rest = "😀\"last";
+        let input = format!("LEN(\"{first}{}\")", rest.replace('"', "\"\""));
+        let expected = format!("LEN((\"{first}\"&\"😀\"\"last\"))");
+        assert_eq!(to_file(&Formula::new(&input)), expected);
+        assert_eq!(text_to_file(&input), expected);
+        let mut f = Formula::new(&input);
+        f.set_display_text(format!(" {input} "));
+        assert_eq!(cell_to_file(&f, None), expected);
+    }
     use super::*;
+
+    #[test]
+    fn shared_formula_xlsx_splits_overlong_scalar_literals() {
+        let first = "a".repeat(254);
+        let base = gridcraft_formula::parse(&format!("A1&\"{first}😀\"")).unwrap();
+        assert_eq!(to_file_shifted(&base, 1, 1), format!("B2&(\"{first}\"&\"😀\")"));
+    }
 
     /// Formulas without a file spelling skip the rewrite; the text must be what it would give.
     #[test]

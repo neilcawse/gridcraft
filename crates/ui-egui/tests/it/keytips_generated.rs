@@ -8,6 +8,7 @@
 
 use egui::os::OperatingSystem;
 use egui::{Event, Key, Modifiers};
+use egui_kittest::kittest::Queryable as _;
 use gridcraft_engine::Session;
 use gridcraft_ui_egui::SheetApp;
 
@@ -20,6 +21,15 @@ fn harness(session: Session) -> Harness {
 fn blank() -> Session {
     let mut s = Session::new();
     s.new_workbook();
+    s
+}
+
+fn pivot() -> Session {
+    use serde_json::json;
+    let mut s = blank();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Store", "Sales"], ["East", "A", 10], ["East", "B", 20]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "A1:C3", "destination": "Sheet1!E4", "rows": ["Region", "Store"], "values": ["Sales"]})).unwrap();
+    s.execute("selection.set", json!({"range": "E4"})).unwrap();
     s
 }
 
@@ -1339,9 +1349,9 @@ fn keytip_nsd_() {
 
 #[test]
 fn keytip_nsf_() {
-    let mut h = harness(blank());
+    let mut h = harness(pivot());
     sequence(&mut h, "NSF", false);
-    assert!(h.state().message.is_some() || h.state().toast.is_some(), "NSF must invoke insert.slicer and surface its missing-params error");
+    assert!(h.query_by_label("Choose a field").is_some(), "NSF must open the PivotTable slicer picker");
 }
 
 #[test]
@@ -2094,6 +2104,16 @@ fn keytip_apn_() {
 }
 
 #[test]
+fn keytip_apnc_() {
+    let mut h = harness(blank());
+    sequence(&mut h, "APNC", false);
+    assert!(
+        h.state().message.as_ref().is_some_and(|(_, m)| m.contains("clipboard")),
+        "APNC must open From Clipboard, which says there is no clipboard here"
+    );
+}
+
+#[test]
 fn keytip_apnd_() {
     let mut h = harness(blank());
     sequence(&mut h, "APND", false);
@@ -2717,6 +2737,139 @@ fn keytip_jtv_() {
 }
 
 #[test]
+fn keytip_jp_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JP", false);
+    assert_eq!(h.state().ui.ribbon_tab, "PivotTable Analyze", "JP must switch to the PivotTable Analyze tab");
+}
+
+#[test]
+fn keytip_jpc_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPC", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPC must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpd_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPD", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPD must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpe_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPE", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPE must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpf_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPF", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPF must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpl_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPL", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPL must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpo_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPO", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPO must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpr_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPR", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPR must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jps_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPS", false);
+    assert!(h.query_by_label("Choose a field").is_some(), "JPS must open the PivotTable slicer picker");
+}
+
+#[test]
+fn keytip_jpu_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPU", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPU must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jpz_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JPZ", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JPZ must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jy_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JY", false);
+    assert_eq!(h.state().ui.ribbon_tab, "PivotTable Design", "JY must switch to the PivotTable Design tab");
+}
+
+#[test]
+fn keytip_jyg_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JYG", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JYG must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jyh_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JYH", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JYH must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jyl_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JYL", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JYL must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jys_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JYS", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JYS must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
+fn keytip_jyt_() {
+    let mut h = harness(pivot());
+    sequence(&mut h, "JYT", false);
+    assert!(h.state().message.is_none() && h.state().toast.is_none(), "JYT must route to its control without an error box");
+    assert_eq!(h.state().keytips.prefix(), None);
+}
+
+#[test]
 fn keytip_fa_() {
     let mut h = harness(blank());
     sequence(&mut h, "FA", false);
@@ -3086,7 +3239,7 @@ fn keytip_q_() {
 
 #[test]
 fn generated_test_count_matches_the_table() {
-    const EXPECTED: usize = 413;
+    const EXPECTED: usize = 431;
     assert_eq!(gridcraft_ui_egui::keytips::keytip_table::SEQUENCES.len(), EXPECTED);
 }
 

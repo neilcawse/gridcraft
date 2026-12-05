@@ -2,7 +2,7 @@
 use super::clock::monotonic_ms;
 use super::clock::now_ms;
 use super::services::{Chrome, Services};
-use super::state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
+use super::state::{AfterSave, NoticeKind, OpenWindow, PendingSave, SaveAnswer, SaveLossAnswer, SaveRequest, SheetView};
 #[cfg(not(target_arch = "wasm32"))]
 use super::updates_ui;
 use super::{
@@ -76,6 +76,9 @@ impl SheetApp {
             chart_cache: Default::default(),
             clipboard_text_at_copy: None,
             cut_text: None,
+            accepted_losses: Default::default(),
+            held_losses: Default::default(),
+            after_save: None,
             tab_run: None,
             macros: macro_ui::MacroUi::default(),
             started: now_ms(),
@@ -242,7 +245,9 @@ impl SheetApp {
                 tabs::status_bar(self, ui);
             }
             tabs::sheet_tabs(self, ui);
-            pivot_pane::show(self, ui);
+            if ribbon::field_list_enabled(self, &ctx) {
+                pivot_pane::show(self, ui);
+            }
             panes::show(self, ui);
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.grid_bg)).show(ui, |ui| {
                 let g0 = now_ms();

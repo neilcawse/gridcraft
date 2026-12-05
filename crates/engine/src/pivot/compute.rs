@@ -1,4 +1,4 @@
-use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, is_collapsed, item_label, selects};
+use super::items::{Acc, ByValue, FieldItems, build_tree, collect_siblings, date_flags, selects};
 use super::output::{
     AggMap, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, RowKind, ValSrc, caption, data_cols_exceed_sheet, flatten_cols,
 };
@@ -80,8 +80,9 @@ struct AggregateInput<'a> {
     extra: &'a [usize],
     filters: &'a [(usize, &'a PivotFilter, PivotDateGroup, bool)],
     filter_fmts: &'a [NumFmt],
-    /// Each filter's selected labels, ASCII-lowercased, so a record's test is one probe.
+    /// Each filter's selected Unicode-lowercase labels, so each record can probe by key.
     filter_sets: &'a [Option<HashSet<String>>],
+    col_collapsed: &'a [HashSet<String>],
     row_fmts: &'a [NumFmt],
     col_fmts: &'a [NumFmt],
     row_dates: &'a [Vec<bool>],
@@ -110,11 +111,10 @@ fn aggregate_record(
     ri: usize,
     rec: &[Value],
 ) -> Result<(), String> {
-    let _ = input.filter_sets;
-    for ((c, field, group, _), fmt) in input.filters.iter().zip(input.filter_fmts) {
-        if let Some(selected) = &field.selected {
+    for (((c, _, group, _), fmt), selected) in input.filters.iter().zip(input.filter_fmts).zip(input.filter_sets) {
+        if let Some(selected) = selected {
             let value = rec.get(*c).unwrap_or(&Value::Empty);
-            if !selects(selected, value, &item_label(input.wb, value, *group, fmt.display_code(input.wb.region)), *group) {
+            if !selects(selected, input.wb, value, *group, fmt.display_code(input.wb.region)) {
                 return Ok(());
             }
         }
@@ -167,11 +167,11 @@ fn aggregate_record(
         }
     }
     let shown_depth = input
-        .cols
+        .col_collapsed
         .iter()
-        .zip(data.col_items.iter())
-        .zip(col_path.iter())
-        .position(|(((_, field), items), &item)| !field.collapsed_items.is_empty() && is_collapsed(field, &items.label(item)))
+        .zip(&data.col_items)
+        .zip(&col_path)
+        .position(|((collapsed, items), &item)| !collapsed.is_empty() && items.label_key(item).is_some_and(|key| collapsed.contains(key)))
         .map_or(col_path.len(), |depth| depth + 1);
     data.col_leaves.insert(col_path[..shown_depth].to_vec());
     if let Some(paths) = probe.as_deref_mut().and_then(|value| value.paths.as_mut()) {
@@ -597,7 +597,8 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
     // ---- aggregate
     let filter_fmts: Vec<_> = filters.iter().map(|f| fmt_of(f.0)).collect();
     let filter_sets: Vec<Option<HashSet<String>>> =
-        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_ascii_lowercase()).collect())).collect();
+        filters.iter().map(|(_, field, _, _)| field.selected.as_ref().map(|s| s.iter().map(|v| v.to_lowercase()).collect())).collect();
+    let col_collapsed: Vec<HashSet<String>> = cols.iter().map(|(_, f)| f.collapsed_items.iter().map(|v| v.to_lowercase()).collect()).collect();
     let field_fmt = |c: usize, f: &PivotField| f.number_format.clone().unwrap_or_else(|| fmt_of(c));
     let row_fmts: Vec<_> = rows.iter().map(|(c, f)| field_fmt(*c, f)).collect();
     let col_fmts: Vec<_> = cols.iter().map(|(c, f)| field_fmt(*c, f)).collect();
@@ -615,6 +616,7 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
             filters: &filters,
             filter_fmts: &filter_fmts,
             filter_sets: &filter_sets,
+            col_collapsed: &col_collapsed,
             row_fmts: &row_fmts,
             col_fmts: &col_fmts,
             row_dates: &row_dates,

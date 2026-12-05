@@ -922,6 +922,7 @@ mod tests {
             filter: Vec::new(),
             table_type: None,
             connection_id: None,
+            query_table: None,
             uid: Default::default(),
         });
         let inputs = vec![("Input".to_string(), place("B2:D2"), true), ("Plain".to_string(), place("B2:D2"), false)];

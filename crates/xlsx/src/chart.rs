@@ -1923,6 +1923,74 @@ fn strip_book(link: &str) -> &str {
     link.strip_prefix('[').and_then(|r| r.split_once(']')).map_or(link, |(_, rest)| rest)
 }
 
+/// Locate the pivot source name's text without reserializing a kept chart or its extensions.
+fn pivot_source_name(xml: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut depth = 0;
+    let mut in_source = false;
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                match (depth, e.local_name().as_ref()) {
+                    (0, "chartSpace") => {}
+                    (0, _) | (1, "chart") => return None,
+                    (1, "pivotSource") => in_source = true,
+                    (2, "name") if in_source => {
+                        let span = reader.read_to_end(e.name()).ok()?;
+                        let end = reader.buffer_position() as usize;
+                        let name = crate::xml::parse(&xml[start..end]).ok()?.text;
+                        return Some((span.start as usize..span.end as usize, name));
+                    }
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Event::End(_) if depth <= 2 => {
+                if depth == 1 || in_source {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Event::End(_) => depth -= 1,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Patch just the link's text when its original PivotTable has a unique renamed target.
+pub(crate) fn rebind_pivot_source<'a>(data: &mut Vec<u8>, book_name: &str, rename: impl FnOnce(&str, &str) -> Option<&'a str>) -> Option<()> {
+    use std::borrow::Cow;
+
+    let xml = crate::xml::to_utf8(data);
+    let (span, link) = pivot_source_name(&xml)?;
+    let (qualifier, original) = strip_book(link.trim()).rsplit_once('!')?;
+    let name = rename(&gridcraft_core::unquote_sheet(qualifier), original.trim())?;
+    let link = format!("[{}]{}!{}", esc(book_name), esc(qualifier), esc(name));
+    match xml {
+        Cow::Borrowed(xml) => {
+            let bom = data.len() - xml.len();
+            data.splice(span.start + bom..span.end + bom, link.bytes());
+        }
+        Cow::Owned(xml) => {
+            // A kept UTF-16 chart retains both its original encoding and declaration.
+            let (bom, little_endian) = match data.as_slice() {
+                [0xFF, 0xFE, ..] => (2, true),
+                [0xFE, 0xFF, ..] => (2, false),
+                [0, ..] => (0, false),
+                _ => (0, true),
+            };
+            let offset = |i| Some(bom + 2 * std::str::from_utf8(&xml[..i]).ok()?.encode_utf16().count());
+            let units = link.encode_utf16().flat_map(|u| if little_endian { u.to_le_bytes() } else { u.to_be_bytes() });
+            data.splice(offset(span.start)?..offset(span.end)?, units);
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 /// Chart part XML for a model chart on sheet `si`.
 pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> String {

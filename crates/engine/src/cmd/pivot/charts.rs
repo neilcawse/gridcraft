@@ -28,6 +28,28 @@ fn chart_pivot(s: &Session, p: &Json) -> Result<(usize, usize)> {
 
 pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, pi) = chart_pivot(s, p)?;
+    let kind = crate::cmd::insert::chart_kind(str_param(p, "type").unwrap_or("column"), str_param(p, "subtype").unwrap_or(""));
+    let chart = build_pivot_chart(s, si, pi, kind, p)?;
+    let pivot_name = s.doc()?.wb.sheet(si).and_then(|sh| sh.pivots.get(pi)).map(|pt| pt.name.clone()).unwrap_or_default();
+    let (id, n) = (chart.id, chart.series.len());
+    edit(s, |cx| {
+        cx.sheet_mut(si)?.charts.push(chart);
+        Ok(json!({"chart": id, "pivot": pivot_name, "series": n}))
+    })
+}
+
+/// The PivotTable on the active sheet whose report holds the active cell (or whose report starts
+/// there, before its first refresh): a chart inserted from there charts the PivotTable.
+pub(crate) fn pivot_at_active_cell(s: &Session) -> Option<(usize, usize)> {
+    let d = s.doc().ok()?;
+    let si = d.wb.active_sheet();
+    let at = d.selection.active;
+    d.wb.sheet(si)?.pivots.iter().position(|pt| pt.last_range.is_some_and(|r| r.contains(at)) || pt.anchor == at).map(|pi| (si, pi))
+}
+
+/// The PivotChart of PivotTable `pi` on sheet `si` that `insert.pivotChart` adds, without adding
+/// it: categories are the innermost row items, series the column items × value fields.
+pub(crate) fn build_pivot_chart(s: &Session, si: usize, pi: usize, kind: ChartKind, p: &Json) -> Result<Chart> {
     let d = s.doc()?;
     let sh = d.wb.sheet(si).ok_or(EngineError::NoDocument)?;
     let pt = sh.pivots.get(pi).ok_or_else(|| other("There's no such PivotTable."))?;
@@ -37,8 +59,6 @@ pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(other("Add a field to the Values area and one to Rows or Columns before creating a PivotChart."));
     }
     let series = pv::chart_series(&sh.name, area.start, &out);
-    let t = str_param(p, "type").unwrap_or("column");
-    let kind = crate::cmd::insert::chart_kind(t, str_param(p, "subtype").unwrap_or(""));
     let at =
         cell_param(s, p, "at")?.unwrap_or_else(|| CellRef::new(area.start.row, area.end.col.saturating_add(2).min(gridcraft_core::MAX_COLS - 1)));
     let title = match p.get("title") {
@@ -48,9 +68,7 @@ pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let id = d.wb.next_object_id();
     let link = pv::chart_link(&sh.name, &pt.name);
-    let pivot_name = pt.name.clone();
-    let n = series.len();
-    let chart = Chart {
+    Ok(Chart {
         id,
         kind,
         anchor: Anchor {
@@ -79,10 +97,6 @@ pub(super) fn insert_pivot_chart(s: &mut Session, p: &Json) -> Result<Json> {
         pivot_label_formats: Vec::new(),
         area_style: Default::default(),
         user_shapes: Vec::new(),
-    };
-    edit(s, |cx| {
-        cx.sheet_mut(si)?.charts.push(chart);
-        Ok(json!({"chart": id, "pivot": pivot_name, "series": n}))
     })
 }
 

@@ -59,6 +59,7 @@ pub fn chart_kind(t: &str, sub: &str) -> ChartKind {
         ("bubble", _) => ChartKind::Bubble,
         ("radar", _) => ChartKind::Radar,
         ("histogram", _) => ChartKind::Histogram,
+        ("pareto", _) => ChartKind::Pareto,
         ("waterfall", _) => ChartKind::Waterfall,
         ("funnel", _) => ChartKind::Funnel,
         ("treemap", _) => ChartKind::Treemap,
@@ -182,12 +183,18 @@ pub fn scatter_x_from_first(kind: ChartKind, series: &mut Vec<Series>) {
 /// Most cells a chart's source block may span (bounds the series it builds).
 const MAX_CHART_CELLS: u64 = 1_000_000;
 
-/// Chart types that suit the shape of the data, best first, as `(type, subtype, label)` for
-/// `insert.chart`. Our own heuristic from the shape of the block (series count, points per
-/// series, text categories, negative values), not a copy of Excel's ranking: two numeric columns
-/// without labels → scatter; one short series → column, pie, bar; long series → line; several
-/// series → clustered and stacked columns and bars, line.
-pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
+/// What chart recommendations look at: series count, points in the first series, whether the
+/// series have category labels or run along rows, and whether every value is non-negative.
+struct Shape {
+    series: usize,
+    points: u64,
+    labelled: bool,
+    by_rows: bool,
+    non_negative: bool,
+}
+
+/// The shape of the block a chart of the cells would plot.
+fn cells_shape(s: &Session, p: &Json) -> Result<Shape> {
     let areas = chart_areas(s, p)?;
     if areas.iter().fold(0_u64, |count, area| count.saturating_add(area.count())) > MAX_CHART_CELLS {
         return Err(bad("insert.chart", "range too large for a chart"));
@@ -213,6 +220,39 @@ pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'st
         return Err(EngineError::Other("Select data for the chart first.".into()));
     }
     let labelled = series.first().is_some_and(|x| x.categories.is_some());
+    Ok(Shape { series: series.len(), points, labelled, by_rows, non_negative })
+}
+
+/// The shape of the PivotChart of PivotTable `pi` on sheet `si`: its series are labelled by the
+/// row items, whatever the report's cells hold.
+fn pivot_shape(s: &Session, si: usize, pi: usize, p: &Json) -> Result<Shape> {
+    let chart = crate::cmd::pivot::build_pivot_chart(s, si, pi, chart_kind("column", ""), p)?;
+    let data = gridcraft_chart::resolve(&s.doc()?.wb, si, &chart);
+    let points = data.series.first().map_or(0, |x| x.values.len() as u64);
+    let non_negative = data.series.iter().flat_map(|x| x.values.iter().flatten()).all(|n| *n >= 0.0);
+    Ok(Shape { series: data.series.len(), points, labelled: true, by_rows: false, non_negative })
+}
+
+/// With no `range`, a chart inserted from a cell of a PivotTable's report is a PivotChart of that
+/// PivotTable, the one `insert.pivotChart` makes, not a chart of the report's cells (their
+/// caption, totals and date items don't read as categories and series).
+fn pivot_source(s: &Session, p: &Json) -> Option<(usize, usize)> {
+    if p.get("range").is_some() {
+        return None;
+    }
+    crate::cmd::pivot::pivot_at_active_cell(s)
+}
+
+/// Chart types that suit the shape of the data, best first, as `(type, subtype, label)` for
+/// `insert.chart`. Our own heuristic from the shape of the block (series count, points per
+/// series, text categories, negative values), not a copy of Excel's ranking: two numeric columns
+/// without labels → scatter; one short series → column, pie, bar; long series → line; several
+/// series → clustered and stacked columns and bars, line.
+pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
+    let Shape { series, points, labelled, by_rows, non_negative } = match pivot_source(s, p) {
+        Some((si, pi)) => pivot_shape(s, si, pi, p)?,
+        None => cells_shape(s, p)?,
+    };
     const COLUMN: (&str, &str, &str) = ("column", "", "Clustered Column");
     const BAR: (&str, &str, &str) = ("bar", "", "Clustered Bar");
     const LINE: (&str, &str, &str) = ("line", "", "Line");
@@ -224,9 +264,9 @@ pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'st
     const STACKED_COLUMN: (&str, &str, &str) = ("column", "stacked", "Stacked Column");
     const STACKED_BAR: (&str, &str, &str) = ("bar", "stacked", "Stacked Bar");
     let mut out = Vec::new();
-    if series.len() == 2 && !labelled && !by_rows {
+    if series == 2 && !labelled && !by_rows {
         out.extend([SCATTER, LINE_MARKERS, COLUMN]);
-    } else if series.len() == 1 {
+    } else if series == 1 {
         if points > 12 {
             out.extend([LINE, COLUMN, AREA]);
         } else {
@@ -247,16 +287,19 @@ pub fn recommend_charts(s: &Session, p: &Json) -> Result<Vec<(&'static str, &'st
 /// The chart `insert.chart` would insert for these params, without inserting it: the sheet it
 /// goes on and the chart (previews in the Recommended Charts dialog).
 pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
-    let areas = chart_areas(s, p)?;
-    if areas.iter().fold(0_u64, |count, area| count.saturating_add(area.count())) > MAX_CHART_CELLS {
-        return Err(bad("insert.chart", "range too large for a chart"));
-    }
     let mut t = str_param(p, "type").unwrap_or("column").to_string();
     let mut sub = str_param(p, "subtype").unwrap_or("").to_string();
     if t == "auto" {
         let first = recommend_charts(s, p)?.into_iter().next().unwrap_or(("column", "", ""));
         t = first.0.into();
         sub = first.1.into();
+    }
+    if let Some((si, pi)) = pivot_source(s, p) {
+        return Ok((si, crate::cmd::pivot::build_pivot_chart(s, si, pi, chart_kind(&t, &sub), p)?));
+    }
+    let areas = chart_areas(s, p)?;
+    if areas.iter().fold(0_u64, |count, area| count.saturating_add(area.count())) > MAX_CHART_CELLS {
+        return Err(bad("insert.chart", "range too large for a chart"));
     }
     let sheet = target_sheet(s, p)?;
     let d = s.doc()?;
@@ -289,7 +332,11 @@ pub fn build_chart(s: &Session, p: &Json) -> Result<(usize, Chart)> {
         },
         title,
         series,
-        legend: if matches!(kind, ChartKind::Pie | ChartKind::Doughnut) { LegendPos::Right } else { LegendPos::Bottom },
+        legend: match kind {
+            ChartKind::Pie | ChartKind::Doughnut => LegendPos::Right,
+            ChartKind::Pareto => LegendPos::None,
+            _ => LegendPos::Bottom,
+        },
         data_labels: false,
         data_table: None,
         gridlines: !matches!(kind, ChartKind::Pie | ChartKind::Doughnut | ChartKind::Treemap | ChartKind::Sunburst | ChartKind::Funnel),

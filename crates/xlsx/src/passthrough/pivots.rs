@@ -193,12 +193,12 @@ fn set_worksheet_source(xml: &[u8], attrs: &str) -> Option<Vec<u8>> {
             Event::Empty(e) => (e, true),
             _ => continue,
         };
-        if e.local_name().as_ref() != b"worksheetSource" {
+        if e.local_name().as_ref() != "worksheetSource" {
             continue;
         }
-        let qname = std::str::from_utf8(e.name().as_ref()).ok()?.to_string();
+        let qname = e.name();
         let close = if empty { "/>" } else { ">" };
-        return Some(format!("{}<{qname} {attrs}{close}{}", text.get(..start)?, text.get(end..)?).into_bytes());
+        return Some(format!("{}<{} {attrs}{close}{}", text.get(..start)?, qname.as_ref(), text.get(end..)?).into_bytes());
     }
 }
 
@@ -255,7 +255,7 @@ fn rewrite_x14_cache_id(xml: &[u8], id: u32) -> Option<Vec<u8>> {
                     }
                 }
                 if matches!(ev, Event::Start(_)) {
-                    let expected = [b"pivotCacheDefinition".as_slice(), b"extLst", b"ext"].get(path.len()).copied();
+                    let expected = ["pivotCacheDefinition", "extLst", "ext"].get(path.len()).copied();
                     path.push(expected == Some(e.local_name().as_ref()));
                 }
             }

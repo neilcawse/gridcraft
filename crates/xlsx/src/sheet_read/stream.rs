@@ -5,6 +5,7 @@
 //! non-`<sheetData>` worksheet children (`cols`, `sheetViews`, `mergeCells`, `conditionalFormatting`,
 //! `autoFilter`, `printOptions`, `extLst`, …) into a compact `xml::El` root.
 
+use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
 use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
@@ -150,36 +151,17 @@ fn append_normalized_str(dst: &mut String, s: &str) {
 }
 
 #[inline]
-fn append_xml_bytes(dst: &mut String, raw: &[u8]) {
-    match std::str::from_utf8(raw) {
-        Ok(s) => append_normalized_str(dst, s),
-        Err(_) => {
-            let lossy = String::from_utf8_lossy(raw);
-            append_normalized_str(dst, &lossy);
-        }
-    }
-}
-
-#[inline]
-fn append_text_event(dst: &mut String, t: &quick_xml::events::BytesText<'_>) {
-    append_xml_bytes(dst, t.as_ref());
-}
-
-#[inline]
 fn append_general_ref(dst: &mut String, r: &quick_xml::events::BytesRef<'_>) {
     match r.resolve_char_ref() {
         Ok(Some(c)) => dst.push(c),
-        _ => {
-            let name = String::from_utf8_lossy(r);
-            match xml::named_entity(&name) {
-                Some(c) => dst.push(c),
-                None => {
-                    dst.push('&');
-                    dst.push_str(&name);
-                    dst.push(';');
-                }
+        _ => match xml::named_entity(r) {
+            Some(c) => dst.push(c),
+            None => {
+                dst.push('&');
+                dst.push_str(r);
+                dst.push(';');
             }
-        }
+        },
     }
 }
 
@@ -301,7 +283,7 @@ pub(super) struct StreamResult {
     pub metadata_complete: bool,
 }
 
-fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: &mut Sheet) -> Option<u32> {
+fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Option<u32> {
     let mut r_attr: Option<Option<u32>> = None;
     let mut ht: Option<f64> = None;
     let mut custom_height = false;
@@ -312,17 +294,18 @@ fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: 
     let mut custom_format = false;
     let mut thick_edges = (false, false);
     for a in e.attributes().with_checks(false).flatten() {
-        match local_bytes(a.key.as_ref()) {
-            b"r" => r_attr = Some(parse_u32_bytes(a.value.as_ref())),
-            b"ht" => ht = parse_f64_bytes(a.value.as_ref()),
-            b"customHeight" => custom_height = parse_bool_bytes(a.value.as_ref()).unwrap_or(false),
-            b"hidden" => hidden = parse_bool_bytes(a.value.as_ref()).unwrap_or(false),
-            b"outlineLevel" => outline = parse_u32_bytes(a.value.as_ref()).unwrap_or(0).min(7) as u8,
-            b"collapsed" => collapsed = parse_bool_bytes(a.value.as_ref()).unwrap_or(false),
-            b"s" => style_id = parse_u32_bytes(a.value.as_ref()),
-            b"customFormat" => custom_format = parse_bool_bytes(a.value.as_ref()).unwrap_or(false),
-            b"thickTop" => thick_edges.0 = parse_bool_bytes(a.value.as_ref()).unwrap_or(false),
-            b"thickBot" => thick_edges.1 = parse_bool_bytes(a.value.as_ref()).unwrap_or(false),
+        let value = a.value.as_bytes();
+        match local_bytes(a.key.as_ref().as_bytes()) {
+            b"r" => r_attr = Some(parse_u32_bytes(value)),
+            b"ht" => ht = parse_f64_bytes(value),
+            b"customHeight" => custom_height = parse_bool_bytes(value).unwrap_or(false),
+            b"hidden" => hidden = parse_bool_bytes(value).unwrap_or(false),
+            b"outlineLevel" => outline = parse_u32_bytes(value).unwrap_or(0).min(7) as u8,
+            b"collapsed" => collapsed = parse_bool_bytes(value).unwrap_or(false),
+            b"s" => style_id = parse_u32_bytes(value),
+            b"customFormat" => custom_format = parse_bool_bytes(value).unwrap_or(false),
+            b"thickTop" => thick_edges.0 = parse_bool_bytes(value).unwrap_or(false),
+            b"thickBot" => thick_edges.1 = parse_bool_bytes(value).unwrap_or(false),
             _ => {}
         }
     }
@@ -348,8 +331,12 @@ fn parse_row_start(e: &BytesStart<'_>, next_row: &mut u32, cx: &Ctx<'_>, sheet: 
     if custom_format && let Some(s) = style_id {
         info.style = Some(cx.style(Some(s)));
     }
-    if info != LineInfo::default() {
-        sheet.rows.insert(index, info);
+    if info != LineInfo::default() && sheet.rows.insert(index, info).is_some_and(|previous| !previous.saved_element) {
+        st.repeated = st.repeated.saturating_add(1);
+    }
+    if st.seen_row != Some(index) {
+        st.seen.clear();
+        st.seen_row = Some(index);
     }
     Some(index)
 }
@@ -367,14 +354,15 @@ fn parse_cell_start(e: &BytesStart<'_>, row_idx: u32, next_col: &mut u32, acc: &
     let mut r_present = false;
     let mut r_parsed: Option<CellRef> = None;
     for a in e.attributes().with_checks(false).flatten() {
-        match local_bytes(a.key.as_ref()) {
+        let value = a.value.as_bytes();
+        match local_bytes(a.key.as_ref().as_bytes()) {
             b"r" => {
                 r_present = true;
-                r_parsed = parse_cell_ref_bytes(a.value.as_ref());
+                r_parsed = parse_cell_ref_bytes(value);
             }
-            b"s" => acc.style = parse_u32_bytes(a.value.as_ref()).unwrap_or(0),
+            b"s" => acc.style = parse_u32_bytes(value).unwrap_or(0),
             b"t" => {
-                acc.ty = match a.value.as_ref() {
+                acc.ty = match value {
                     b"s" => CellType::Shared,
                     b"str" => CellType::Str,
                     b"inlineStr" => CellType::InlineStr,
@@ -384,8 +372,8 @@ fn parse_cell_start(e: &BytesStart<'_>, row_idx: u32, next_col: &mut u32, acc: &
                     _ => CellType::Number,
                 };
             }
-            b"cm" => acc.cm = parse_u32_bytes(a.value.as_ref()),
-            b"vm" => acc.vm = parse_u32_bytes(a.value.as_ref()),
+            b"cm" => acc.cm = parse_u32_bytes(value),
+            b"vm" => acc.vm = parse_u32_bytes(value),
             _ => {}
         }
     }
@@ -408,21 +396,17 @@ fn parse_f_attrs(e: &BytesStart<'_>, acc: &mut CellAcc) {
     acc.f_si = None;
     acc.f_ref = None;
     for a in e.attributes().with_checks(false).flatten() {
-        match local_bytes(a.key.as_ref()) {
+        match local_bytes(a.key.as_ref().as_bytes()) {
             b"t" => {
                 acc.f_kind = match a.value.as_ref() {
-                    b"shared" => StreamedFormulaKind::Shared,
-                    b"array" => StreamedFormulaKind::Array,
-                    b"dataTable" => StreamedFormulaKind::DataTable,
+                    "shared" => StreamedFormulaKind::Shared,
+                    "array" => StreamedFormulaKind::Array,
+                    "dataTable" => StreamedFormulaKind::DataTable,
                     _ => StreamedFormulaKind::Normal,
                 };
             }
-            b"si" => acc.f_si = parse_u32_bytes(a.value.as_ref()),
-            b"ref" => {
-                if let Ok(s) = std::str::from_utf8(a.value.as_ref()) {
-                    acc.f_ref = RangeRef::parse(s.trim());
-                }
-            }
+            b"si" => acc.f_si = parse_u32_bytes(a.value.as_bytes()),
+            b"ref" => acc.f_ref = RangeRef::parse(a.value.trim()),
             _ => {}
         }
     }
@@ -474,18 +458,20 @@ fn decode_cell_value(
     sheet: &mut Sheet,
     acc: &CellAcc,
     val_buf: &str,
-    is_buf: &str,
-    parts: &InlineParts,
+    inline: (&str, &InlineParts),
     rich: &mut gridcraft_model::RichId,
+    long: &mut bool,
 ) -> Value {
+    let (is_buf, parts) = inline;
     match acc.ty {
         CellType::Shared => {
             if !acc.has_v {
                 return Value::Empty;
             }
             match val_buf.trim().parse::<u32>() {
-                Ok(idx) => match cx.sst.get(idx as usize) {
+                Ok(idx) => match cx.sst.get(idx as usize).and_then(Option::as_ref) {
                     Some(s) => {
+                        *long = s.len() > gridcraft_core::MAX_CELL_CHARS as usize && cx.long_strings.contains(&(idx as usize));
                         if let (Some(&Some(reading)), Some(pos)) = (cx.si_phonetics.get(idx as usize), acc.pos) {
                             sheet.phonetic_cells.insert(pos, reading);
                         }
@@ -520,7 +506,9 @@ fn decode_cell_value(
         }
         CellType::Str => {
             if acc.has_v {
-                Value::Text(Arc::from(xml::decode_xstring(val_buf)))
+                let text = xml::decode_xstring(val_buf);
+                *long = xml::exceeds_cell_text(&text);
+                Value::Text(Arc::from(text))
             } else {
                 Value::Empty
             }
@@ -534,9 +522,12 @@ fn decode_cell_value(
                 } else {
                     xml::decode_xstring(is_buf)
                 };
+                *long = xml::exceeds_cell_text(&text);
                 Value::Text(Arc::from(text))
             } else if acc.has_v {
-                Value::Text(Arc::from(xml::decode_xstring(val_buf)))
+                let text = xml::decode_xstring(val_buf);
+                *long = xml::exceeds_cell_text(&text);
+                Value::Text(Arc::from(text))
             } else {
                 Value::Empty
             }
@@ -582,6 +573,7 @@ struct SheetStreamer {
     next_row: u32,
     cur_row: Option<u32>,
     next_col: u32,
+    rightmost: Option<u32>,
     row_node_count: usize,
     rows_read: u64,
     total_cells: u64,
@@ -609,6 +601,7 @@ impl SheetStreamer {
             next_row: 0,
             cur_row: None,
             next_col: 0,
+            rightmost: None,
             row_node_count: 0,
             rows_read: 0,
             total_cells: 0,
@@ -624,36 +617,85 @@ impl SheetStreamer {
         }
     }
 
+    /// Tracks even blank cells in consecutive elements for their row, without retaining an
+    /// address set for the worksheet. For an older row, only stored cells and the highest address
+    /// seen so far can be recognized as repeats.
+    fn record_cell(&mut self, sheet: &mut Sheet, st: &mut RowState, pos: CellRef) {
+        let own_row = self.cur_row == Some(pos.row);
+        let mut held = false;
+        if own_row {
+            let word = (pos.col / 64) as usize;
+            let bit = 1u64 << (pos.col % 64);
+            if word >= st.seen.len() {
+                st.seen.resize(word + 1, 0);
+            }
+            held = st.seen[word] & bit != 0;
+            st.seen[word] |= bit;
+        }
+        let past = st.furthest.is_none_or(|f| pos > f);
+        let repeat = held
+            || !past
+                && (st.furthest == Some(pos)
+                    || sheet.cells.get(pos).is_some()
+                    || sheet.cell_pictures.contains_key(&pos)
+                    || sheet.spill.contains_key(&pos));
+        if repeat {
+            st.repeated = st.repeated.saturating_add(1);
+            sheet.phonetic_cells.remove(&pos);
+        } else if !own_row || self.rightmost.is_some_and(|m| pos.col <= m) {
+            st.elsewhere = st.elsewhere.saturating_add(1);
+        }
+        if past {
+            st.furthest = Some(pos);
+        }
+        self.rightmost = self.rightmost.max(Some(pos.col));
+    }
+
+    fn charge_row_node(&mut self, sheet: &Sheet) -> Result<(), IoError> {
+        self.row_node_count += 1;
+        if self.row_node_count > MAX_XML_NODES {
+            return Err(IoError::Format(format!("sheet \"{}\" is damaged (more than {MAX_XML_NODES} elements in one row)", sheet.name)));
+        }
+        Ok(())
+    }
+
     fn finish_cell(&mut self, cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, empty: bool) -> Result<(), IoError> {
         let Some(pos) = self.cell_acc.pos else { return Ok(()) };
         charge_cells(cx, 1)?;
         self.total_cells += 1;
+        self.record_cell(sheet, st, pos);
         let (vb, ib, fb) = if empty { ("", "", "") } else { (self.val_buf.as_str(), self.is_buf.as_str(), self.fmla_buf.as_str()) };
         let mut rich = gridcraft_model::RichId::NONE;
-        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, ib, &self.is_parts, &mut rich);
+        let mut long = false;
+        let value = decode_cell_value(cx, sheet, &self.cell_acc, vb, (ib, &self.is_parts), &mut rich, &mut long);
         let formula = self.cell_acc.has_f.then_some(StreamedFormula {
             kind: self.cell_acc.f_kind,
             text: fb.trim(),
             shared_index: self.cell_acc.f_si,
             range: self.cell_acc.f_ref,
         });
-        apply_streamed_cell(cx, sheet, st, pos, self.cell_acc.style, value, formula, self.cell_acc.vm, self.cell_acc.cm, rich);
+        apply_streamed_cell(cx, sheet, st, pos, self.cell_acc.style, value, formula, self.cell_acc.vm, self.cell_acc.cm, rich, long);
         Ok(())
     }
 
-    fn handle_sd_start(&mut self, e: &BytesStart<'_>, cx: &Ctx<'_>, sheet: &mut Sheet) -> Result<(), IoError> {
+    fn handle_sd_start(&mut self, e: &BytesStart<'_>, cx: &Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Result<(), IoError> {
         let qname = e.name();
-        let name = local_bytes(qname.as_ref());
+        let name = local_bytes(qname.as_ref().as_bytes());
         if self.stack.len() + self.sd_stack.len() >= MAX_DEPTH {
             return Err(IoError::Format(format!("sheet \"{}\" is damaged (XML nested too deeply)", sheet.name)));
         }
         let depth = self.sd_stack.len();
+        if depth > 0 {
+            self.charge_row_node(sheet)?;
+        } else {
+            self.row_node_count = 0;
+        }
         self.sd_stack.push(SdTag::from_local(name));
         match depth {
             0 => {
                 if name == b"row" {
-                    self.row_node_count = 0;
-                    self.cur_row = parse_row_start(e, &mut self.next_row, cx, sheet);
+                    self.rightmost = None;
+                    self.cur_row = parse_row_start(e, &mut self.next_row, cx, sheet, st);
                     if self.cur_row.is_some() {
                         self.rows_read += 1;
                     } else {
@@ -665,10 +707,6 @@ impl SheetStreamer {
                 }
             }
             1 => {
-                self.row_node_count += 1;
-                if self.row_node_count > MAX_XML_NODES {
-                    return Err(IoError::Format(format!("sheet \"{}\" is damaged (more than {MAX_XML_NODES} elements in one row)", sheet.name)));
-                }
                 self.val_buf.clear();
                 self.fmla_buf.clear();
                 self.is_buf.clear();
@@ -688,7 +726,6 @@ impl SheetStreamer {
                 }
             }
             2 => {
-                self.row_node_count += 1;
                 if self.cell_acc.pos.is_some() {
                     match name {
                         b"v" => {
@@ -712,7 +749,6 @@ impl SheetStreamer {
                 }
             }
             _ => {
-                self.row_node_count += 1;
                 if let CellSub::Is { in_t } = &mut self.cell_acc.sub {
                     *in_t = matches!(self.sd_stack.get(3..), Some([SdTag::T] | [SdTag::R, SdTag::T]));
                     match self.sd_stack.get(3..) {
@@ -732,11 +768,14 @@ impl SheetStreamer {
 
     fn handle_sd_empty(&mut self, e: &BytesStart<'_>, cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Result<(), IoError> {
         let qname = e.name();
-        let name = local_bytes(qname.as_ref());
+        let name = local_bytes(qname.as_ref().as_bytes());
+        if !self.sd_stack.is_empty() {
+            self.charge_row_node(sheet)?;
+        }
         match self.sd_stack.len() {
             0 => {
                 if name == b"row" {
-                    if let Some(r) = parse_row_start(e, &mut self.next_row, cx, sheet) {
+                    if let Some(r) = parse_row_start(e, &mut self.next_row, cx, sheet, st) {
                         keep_bare_row(sheet, r);
                         self.rows_read += 1;
                     } else {
@@ -745,10 +784,6 @@ impl SheetStreamer {
                 }
             }
             1 => {
-                self.row_node_count += 1;
-                if self.row_node_count > MAX_XML_NODES {
-                    return Err(IoError::Format(format!("sheet \"{}\" is damaged (more than {MAX_XML_NODES} elements in one row)", sheet.name)));
-                }
                 if name == b"c" && self.sd_stack.first() == Some(&SdTag::Row) {
                     if let Some(r) = self.cur_row {
                         if parse_cell_start(e, r, &mut self.next_col, &mut self.cell_acc) {
@@ -763,7 +798,6 @@ impl SheetStreamer {
                 }
             }
             2 => {
-                self.row_node_count += 1;
                 if self.cell_acc.pos.is_some() {
                     match name {
                         b"v" => {
@@ -784,7 +818,6 @@ impl SheetStreamer {
                 }
             }
             _ => {
-                self.row_node_count += 1;
                 if matches!(self.cell_acc.sub, CellSub::Is { .. }) {
                     match self.sd_stack.get(3..) {
                         Some([SdTag::R]) if name == b"rPr" => self.is_parts.rpr = Some(El { name: "rPr".into(), ..El::default() }),
@@ -836,7 +869,7 @@ impl SheetStreamer {
 
     fn handle_sd_end(&mut self, e: &quick_xml::events::BytesEnd<'_>, cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Result<(), IoError> {
         let qname = e.name();
-        let name = local_bytes(qname.as_ref());
+        let name = local_bytes(qname.as_ref().as_bytes());
         if let Some(pos) = self.sd_stack.iter().rposition(|t| t.matches(name)) {
             while self.sd_stack.len() > pos {
                 self.pop_sd_level(cx, sheet, st)?;
@@ -887,7 +920,7 @@ impl SheetStreamer {
                     self.damaged = Some("XML nested too deeply".into());
                     return false;
                 }
-                let is_sd = self.stack.len() == 1 && local_bytes(e.name().as_ref()) == b"sheetData";
+                let is_sd = self.stack.len() == 1 && local_bytes(e.name().as_ref().as_bytes()) == b"sheetData";
                 self.stack.push(xml::start_el(&e));
                 if is_sd {
                     self.in_sheet_data = true;
@@ -902,12 +935,12 @@ impl SheetStreamer {
             }
             Event::Text(t) => {
                 if let Some(top) = self.stack.last_mut() {
-                    append_text_event(&mut top.text, &t);
+                    append_normalized_str(&mut top.text, &t);
                 }
             }
             Event::CData(t) => {
                 if let Some(top) = self.stack.last_mut() {
-                    append_xml_bytes(&mut top.text, t.as_ref());
+                    append_normalized_str(&mut top.text, &t);
                 }
             }
             Event::GeneralRef(r) => {
@@ -922,11 +955,51 @@ impl SheetStreamer {
     }
 }
 
+/// quick-xml 0.42 requires valid UTF-8 before emitting events. Borrow the valid
+/// spans and substitute invalid sequences without copying the worksheet.
+struct LossyUtf8<'a> {
+    remaining: &'a [u8],
+    chunk: &'a [u8],
+}
+
+impl BufRead for LossyUtf8<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.chunk.is_empty() && !self.remaining.is_empty() {
+            let len = self.remaining.len().min(64 * 1024);
+            let valid = match std::str::from_utf8(&self.remaining[..len]) {
+                Ok(_) => len,
+                // Serve the valid prefix first. If the window splits a codepoint,
+                // the next window begins at that codepoint and can validate it whole.
+                Err(err) if err.valid_up_to() != 0 => err.valid_up_to(),
+                Err(err) => {
+                    self.remaining = &self.remaining[err.error_len().unwrap_or(len)..];
+                    self.chunk = "\u{FFFD}".as_bytes();
+                    return Ok(self.chunk);
+                }
+            };
+            (self.chunk, self.remaining) = self.remaining.split_at(valid);
+        }
+        Ok(self.chunk)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.chunk = &self.chunk[amt..];
+    }
+}
+
+impl Read for LossyUtf8<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let count = self.fill_buf()?.read(out)?;
+        self.consume(count);
+        Ok(count)
+    }
+}
+
 /// Streams `xml` in a single pass: cells inside `<worksheet>/<sheetData>` go straight into
 /// `sheet`, while all other elements of `<worksheet>` are collected into `StreamResult::root`.
 pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState) -> Result<StreamResult, IoError> {
     let data = xml::to_utf8(xml);
-    let mut reader = Reader::from_reader(data.as_ref());
+    let mut reader = Reader::from_reader(LossyUtf8 { remaining: data.as_ref(), chunk: &[] });
     {
         let cfg = reader.config_mut();
         cfg.check_end_names = false;
@@ -947,25 +1020,31 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
         let ev = match reader.read_event_into(&mut buf) {
             Ok(ev) => ev,
             Err(e) => {
+                if s.in_sheet_data {
+                    while !s.sd_stack.is_empty() {
+                        s.pop_sd_level(cx, sheet, st)?;
+                    }
+                    s.in_sheet_data = false;
+                }
                 s.damaged = Some(format!("{e} at byte {}", reader.buffer_position()));
                 break;
             }
         };
         if s.in_sheet_data {
             match ev {
-                Event::Start(e) => s.handle_sd_start(&e, cx, sheet)?,
+                Event::Start(e) => s.handle_sd_start(&e, cx, sheet, st)?,
                 Event::Empty(e) => s.handle_sd_empty(&e, cx, sheet, st)?,
                 Event::End(e) => s.handle_sd_end(&e, cx, sheet, st)?,
                 Event::Text(t) => match s.cell_acc.sub {
-                    CellSub::V => append_text_event(&mut s.val_buf, &t),
-                    CellSub::F => append_text_event(&mut s.fmla_buf, &t),
-                    CellSub::Is { in_t: true } => append_text_event(&mut s.is_buf, &t),
+                    CellSub::V => append_normalized_str(&mut s.val_buf, &t),
+                    CellSub::F => append_normalized_str(&mut s.fmla_buf, &t),
+                    CellSub::Is { in_t: true } => append_normalized_str(&mut s.is_buf, &t),
                     _ => {}
                 },
                 Event::CData(t) => match s.cell_acc.sub {
-                    CellSub::V => append_xml_bytes(&mut s.val_buf, t.as_ref()),
-                    CellSub::F => append_xml_bytes(&mut s.fmla_buf, t.as_ref()),
-                    CellSub::Is { in_t: true } => append_xml_bytes(&mut s.is_buf, t.as_ref()),
+                    CellSub::V => append_normalized_str(&mut s.val_buf, &t),
+                    CellSub::F => append_normalized_str(&mut s.fmla_buf, &t),
+                    CellSub::Is { in_t: true } => append_normalized_str(&mut s.is_buf, &t),
                     _ => {}
                 },
                 Event::GeneralRef(r) => match s.cell_acc.sub {
@@ -974,7 +1053,14 @@ pub(super) fn stream_worksheet(xml: &[u8], cx: &mut Ctx<'_>, sheet: &mut Sheet, 
                     CellSub::Is { in_t: true } => append_general_ref(&mut s.is_buf, &r),
                     _ => {}
                 },
-                Event::Eof => break,
+                Event::Eof => {
+                    while !s.sd_stack.is_empty() {
+                        s.pop_sd_level(cx, sheet, st)?;
+                    }
+                    s.in_sheet_data = false;
+                    s.damaged.get_or_insert_with(|| "unexpected end of file".into());
+                    break;
+                }
                 _ => {}
             }
         } else {

@@ -2,7 +2,7 @@
 //! source that carries a payload, where a drop lands among a list's rows, the line that marks it,
 //! and the label that follows the pointer.
 
-use egui::{DragAndDrop, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{DragAndDrop, Id, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
 use crate::theme::{self, Tokens};
 
@@ -14,33 +14,33 @@ pub fn insert_index(rows: &[Rect], y: f32) -> usize {
 /// Starts dragging `payload` when `r` (a widget sensing drags) begins a drag, and shows the grab
 /// cursor over it.
 pub fn drag_source<T: std::any::Any + Send + Sync>(ui: &Ui, r: &egui::Response, payload: T) {
+    drag_source_with(ui, r, || payload);
+}
+
+pub fn drag_source_with<T: std::any::Any + Send + Sync>(ui: &Ui, r: &egui::Response, payload: impl FnOnce() -> T) {
     if r.drag_started() {
-        DragAndDrop::set_payload(ui.ctx(), payload);
+        DragAndDrop::set_payload(ui.ctx(), payload());
     }
     if r.hovered() && !DragAndDrop::has_any_payload(ui.ctx()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 }
 
-/// A drag handle under a widget that only senses clicks (a checkbox): it covers where the widget
-/// was last frame (stored under `id`) and is added first, so clicks still reach the widget on top.
-pub fn drag_under<T: std::any::Any + Send + Sync>(ui: &mut Ui, id: Id, payload: T) {
-    let Some(rect) = ui.ctx().data(|d| d.get_temp::<Rect>(id)) else { return };
-    let r = ui.interact(rect, id, Sense::drag());
-    drag_source(ui, &r, payload);
-}
-
 /// While dragging: outlines `zone` and draws the line where a drop at `y` would land among `rows`.
 pub fn drop_marker(ui: &Ui, zone: Rect, rows: &[Rect], y: f32) {
+    drop_marker_at(ui, zone, rows, insert_index(rows, y));
+}
+
+pub fn drop_marker_at(ui: &Ui, zone: Rect, rows: &[Rect], k: usize) {
     let t = Tokens::get(ui.ctx());
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("dnd_drop_marker")));
     painter.rect_stroke(zone, 4.0, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
-    let k = insert_index(rows, y);
     let y = match (rows.get(k), k.checked_sub(1).and_then(|j| rows.get(j))) {
         (Some(r), _) => r.top() - 2.0,
         (None, Some(r)) => r.bottom() + 2.0,
         (None, None) => zone.top() + 4.0,
     };
+    let y = y.clamp(zone.top(), zone.bottom());
     painter.line_segment([pos2(zone.left() + 4.0, y), pos2(zone.right() - 4.0, y)], Stroke::new(2.0, t.accent));
 }
 

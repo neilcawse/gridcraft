@@ -14,4 +14,3 @@ gridcraft-formula = { workspace = true }
 gridcraft-functions = { workspace = true }
 gridcraft-numfmt = { workspace = true }
 gridcraft-model = { workspace = true }
-log = { workspace = true }

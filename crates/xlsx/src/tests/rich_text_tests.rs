@@ -160,8 +160,15 @@ fn a_table_header_keeps_runs_that_spell_its_column_name() {
     use gridcraft_model::{Table, TableColumn, TotalsFn};
     let (mut wb, _) = read_xlsx(&minimal(SHEET_BODY, &[("xl/sharedStrings.xml", SST)], SST_RELS, "")).unwrap();
     let header = runs_of(&wb, "B1").cloned().expect("inline runs");
-    let column =
-        |name: &str| TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None };
+    let column = |name: &str| TableColumn {
+        name: name.into(),
+        totals: TotalsFn::None,
+        totals_label: None,
+        formula: None,
+        unique_name: None,
+        query_field_id: None,
+        xml: None,
+    };
     // A header cell is saved with its column's name, here the cell's own text.
     wb.sheet_mut(0).unwrap().tables.push(Table {
         id: 1,
@@ -181,6 +188,7 @@ fn a_table_header_keeps_runs_that_spell_its_column_name() {
         table_type: None,
         connection_id: None,
         uid: Default::default(),
+        query_table: None,
     });
     let (again, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     let table = &again.sheet(0).unwrap().tables[0];

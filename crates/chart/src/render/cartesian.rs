@@ -155,6 +155,8 @@ impl BarSink {
         if !merge {
             let (fill, stroke) = style;
             let (x, y, w, h) = if self.horizontal { (lo, pos, len, self.bw) } else { (pos, lo, self.bw, len) };
+            // Omit the outline when a bar is no wider/taller than the stroke, so the inner fill never disappears.
+            let stroke = stroke.filter(|(_, sw)| w > *sw && h > *sw);
             if fill.is_some() || stroke.is_some() {
                 ctx.out.push(Prim::Rect { x, y, w, h, fill, stroke, radius: 0.0 });
             }
@@ -515,9 +517,8 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                         let c = center(j);
                         let lo = pb.min(pt);
                         let len = (pb - pt).abs();
-                        // The style outline is omitted when a bar is no wider/taller than the stroke, so the inner fill never disappears.
-                        let (w, h) = if horizontal { (len, bw) } else { (bw, len) };
-                        let style = bar_style(s, j, style_stroke.filter(|(_, sw)| w > *sw && h > *sw));
+                        // BarSink suppresses outlines that would consume the entire bar.
+                        let style = bar_style(s, j, style_stroke);
                         let fill = style.0;
                         sink.bar(ctx, cull, c, lo, len, style);
                         if labels_on

@@ -1,5 +1,6 @@
 //! Writing worksheet parts and the parts they own (tables, comments, drawings, charts).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use craft_xlsx::{
     SheetFormat as CraftSheetFormat, SheetPart as CraftSheetPart, SheetView as CraftSheetView,
 };
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
+use gridcraft_formula::Expr;
 use gridcraft_model::{
     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, FormControl, LineInfo, NoteBox, Orientation, PageOrder,
     RichId, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
@@ -19,11 +21,12 @@ use gridcraft_model::{
 use crate::drawing::{Obj, image_content_type, image_ext};
 use crate::fmla::text_to_file;
 use crate::passthrough::TableBinding;
+use crate::sheet_read::{MAX_SHARED_FORMULA_BYTES, shared_master_extra_cost};
 use crate::styles::{color_attrs, dxf_id, dxf_xml};
 use crate::tables::{paper_id, px_to_col_width, px_to_pt};
 use crate::write::{
-    CT_CHART, CT_COMMENTS, CT_DRAWING, CT_TABLE, CT_THREADED_COMMENTS, NS_MAIN, NS_REL, NS_THREADED, Out, REL_THREADED_COMMENT, Rels, XML_DECL,
-    x14_cf_rule_guid,
+    CT_CHART, CT_COMMENTS, CT_DRAWING, CT_QUERY_TABLE, CT_TABLE, CT_THREADED_COMMENTS, NS_MAIN, NS_REL, NS_THREADED, Out, REL_THREADED_COMMENT, Rels,
+    XML_DECL, x14_cf_rule_guid,
 };
 use crate::xml::{encode_xstring, esc, esc_attr, num, push_a1, push_esc, push_num, push_u64};
 /// The worksheet extension holding Excel 2010 conditional formats.
@@ -34,7 +37,8 @@ mod rules;
 
 pub(crate) use parts::password_attrs;
 use parts::{
-    autofilter_xml, comments_xml, protected_ranges_xml, table_column_id, table_columns, table_filter, table_xml, thread_ids, threaded_xml, vml_xml,
+    autofilter_xml, comments_xml, protected_ranges_xml, remap_query_fields, table_column_id, table_columns, table_filter, table_xml, thread_ids,
+    threaded_xml, vml_xml,
 };
 use rules::{cf_rule_xml, solid_bar_x14, validation_xml, x14_cf_rule_xml};
 
@@ -79,6 +83,38 @@ pub(crate) fn table_names(wb: &Workbook) -> Vec<Vec<Option<String>>> {
     wb.sheets.iter().map(|sheet| sheet.tables.iter().map(|t| writes_table(t).then(|| t.name.clone())).collect()).collect()
 }
 
+fn sheet_properties(sheet: &Sheet) -> Option<craft_xml::El> {
+    let fit = sheet.print.fit_to.is_some();
+    let summary = !sheet.summary_below || !sheet.summary_right;
+    if sheet.tab_color.is_none() && !fit && !summary && !sheet.transition_evaluation {
+        return None;
+    }
+    let mut pr = craft_xml::El::new("sheetPr");
+    if sheet.transition_evaluation {
+        pr.set_attr("transitionEvaluation", "1");
+    }
+    if let Some(c) = &sheet.tab_color {
+        let xml = format!("<tabColor {}/>", color_attrs(c));
+        if let Some(el) = parse_craft_fragment(&xml) {
+            pr.push(el);
+        }
+    }
+    if summary {
+        let mut outline = craft_xml::El::new("outlinePr");
+        if !sheet.summary_below {
+            outline.set_attr("summaryBelow", "0");
+        }
+        if !sheet.summary_right {
+            outline.set_attr("summaryRight", "0");
+        }
+        pr.push(outline);
+    }
+    if fit {
+        pr.push(craft_xml::El::new("pageSetUpPr").with_attr("fitToPage", "1"));
+    }
+    Some(pr)
+}
+
 pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Option<String>], out: &mut Out) -> (String, Rels) {
     let mut rels = Rels::default();
     let Some(sheet) = wb.sheet(si) else { return (String::new(), rels) };
@@ -116,60 +152,10 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             }
         }
     }
-    // Dynamic-array spills: anchor → range, and the spilled values to cache. A legacy formula
-    // over a linked workbook is saved as read, without its spill (`external::saved_as_read`).
-    let as_read = |a: &CellRef| sheet.cells.get(*a).and_then(|c| c.formula.as_ref()).is_some_and(|f| crate::external::saved_as_read(f));
-    let dynamic: BTreeMap<CellRef, RangeRef> = sheet
-        .spill_ranges
-        .iter()
-        .filter(|(a, r)| {
-            !r.is_single()
-                && sheet.cells.get(**a).is_some_and(|c| c.py.is_some() || c.formula.as_ref().is_some_and(|f| f.array.is_none()))
-                && !as_read(a)
-        })
-        .map(|(a, r)| (*a, *r))
-        .collect();
-    let mut extra: BTreeMap<CellRef, Value> = BTreeMap::new();
-    // Values inside spills and legacy array ranges.
-    for (a, r) in sheet.spill_ranges.iter().filter(|(a, r)| !r.is_single() && !as_read(a)) {
-        for c in r.iter().take(1_000_000) {
-            if c != *a
-                && let Some(v) = sheet.spill.get(&c)
-                && sheet.cells.get(c).is_none_or(|x| x.formula.is_none() && x.value.is_empty())
-            {
-                extra.insert(c, v.clone());
-            }
-        }
-    }
+    let (spills, extra) = spill_exports(wb, si, sheet, out);
 
     let mut part = CraftSheetPart { root: craft_xml::El::new("worksheet"), ..Default::default() };
-    // sheetPr
-    let fit = sheet.print.fit_to.is_some();
-    let summary = !sheet.summary_below || !sheet.summary_right;
-    if sheet.tab_color.is_some() || fit || summary || sheet.transition_evaluation {
-        let mut pr = craft_xml::El::new("sheetPr");
-        if sheet.transition_evaluation {
-            pr.set_attr("transitionEvaluation", "1");
-        }
-        if let Some(c) = &sheet.tab_color {
-            let xml = format!("<tabColor {}/>", color_attrs(c));
-            if let Some(el) = parse_craft_fragment(&xml) {
-                pr.push(el);
-            }
-        }
-        if summary {
-            let mut outline = craft_xml::El::new("outlinePr");
-            if !sheet.summary_below {
-                outline.set_attr("summaryBelow", "0");
-            }
-            if !sheet.summary_right {
-                outline.set_attr("summaryRight", "0");
-            }
-            pr.push(outline);
-        }
-        if fit {
-            pr.push(craft_xml::El::new("pageSetUpPr").with_attr("fitToPage", "1"));
-        }
+    if let Some(pr) = sheet_properties(sheet) {
         part.root.push(pr);
     }
 
@@ -190,7 +176,14 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
         && (!omit_xfd_width
             || saved
                 .is_some_and(|g| sheet.geometry.inherited_width_px(g.has_format, g.base_col_width, g.default_col_width) == sheet.default_col_width));
-    if saved.is_none_or(|g| g.has_format) || !keep_format_width || !height_unchanged || max_row_outline != 0 || max_col_outline != 0 {
+    let custom_height_unchanged = saved.is_some_and(|g| sheet.default_row_height_custom == g.has_format.then_some(g.custom_height.unwrap_or(false)));
+    if saved.is_none_or(|g| g.has_format)
+        || !keep_format_width
+        || !height_unchanged
+        || !custom_height_unchanged
+        || max_row_outline != 0
+        || max_col_outline != 0
+    {
         part.features.format = Some(CraftSheetFormat {
             base_col_width: saved.filter(|_| keep_format_width).and_then(|g| g.base_col_width),
             default_col_width: if keep_format_width {
@@ -200,10 +193,13 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
                     .then(|| stored_width(geometry, sheet.default_col_width))
             },
             default_row_height: if height_unchanged { saved.and_then(|g| g.default_row_height) } else { Some(px_to_pt(sheet.default_row_height)) },
-            custom_height: if height_unchanged {
+            custom_height: if height_unchanged && custom_height_unchanged {
                 saved.and_then(|g| g.custom_height)
             } else {
-                (sheet.default_row_height_custom || (sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01).then_some(true)
+                sheet
+                    .default_row_height_custom
+                    .unwrap_or((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01)
+                    .then_some(true)
             },
             outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
             outline_level_col: (max_col_outline > 0).then_some(u32::from(max_col_outline)),
@@ -232,14 +228,22 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
             out.tables += 1;
             out.table_id += 1;
             let n = out.tables;
-            let bound = kept.table_binding(t.id, cols);
+            let bound = kept.table_binding(t, cols);
+            let query = t.query_table.as_deref().filter(|_| bound.is_some() || !kept.narrowed_table(t));
             let filter = table_filter(sheet, t);
-            let xml = table_xml(t, cols, name, out.table_id, &filter, bound.as_ref(), out);
+            let xml = table_xml(t, cols, name, &filter, bound.as_ref(), query.is_some(), out);
             out.slicers.table_written((si, *ti), out.table_id, cols, |i| table_column_id(bound.as_ref(), i));
             let path = format!("xl/tables/table{n}.xml");
             out.part(&path, Some(CT_TABLE), xml.into_bytes());
             if let Some(b) = &bound {
-                b.write(&path, out);
+                let query = query.map(|q| remap_query_fields(q, t, b.ids()));
+                b.write(&path, out, query, n);
+            } else if let Some(query) = query {
+                let query_path = out.kept.claim(&format!("xl/queryTables/queryTable{n}.xml"));
+                out.part(&query_path, Some(CT_QUERY_TABLE), remap_query_fields(query, t, &[]).into_owned().into_bytes());
+                let mut table_rels = Rels::default();
+                table_rels.add("queryTable", &format!("/{query_path}"));
+                out.part(&format!("xl/tables/_rels/table{n}.xml.rels"), None, table_rels.xml().into_bytes());
             }
             part.features.table_parts.push(rels.add("table", &format!("../tables/table{n}.xml")));
         }
@@ -258,7 +262,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
     } else {
         (shell.len(), shell.len())
     };
-    let data = SheetCellData { workbook: wb, index: si, sheet, overrides: &overrides, extra: &extra, dynamic: &dynamic };
+    let data = SheetCellData { workbook: wb, index: si, sheet, overrides: &overrides, extra: &extra, spills };
     let (sheet_data, used_dim) = stream_sheet_data(data, &sid, out);
 
     let mut xml = String::with_capacity(shell.len() + sheet_data.len() + notes_frag.len() + 32);
@@ -290,6 +294,52 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, table_names: &[Opti
         xml.push_str(suffix);
     }
     (xml, rels)
+}
+
+fn spill_exports(wb: &Workbook, si: usize, sheet: &Sheet, out: &mut Out) -> (BTreeMap<CellRef, SpillExport>, BTreeMap<CellRef, Value>) {
+    let mut spills = BTreeMap::new();
+    let mut extra = BTreeMap::new();
+    // Decide how each stored spill is saved before materializing any of its cached values.
+    for (&a, &r) in sheet.spill_ranges.iter().filter(|(_, r)| !r.is_single()) {
+        if let Some(cell) = sheet.cells.get(a) {
+            if let Some(f) = cell.formula.as_deref().filter(|f| f.array.is_none()) {
+                // An unchanged legacy linked formula is saved as read, whatever it calculated.
+                if crate::external::saved_as_read(f) {
+                    continue;
+                }
+                // Import may have replaced implicit intersection with explicit `@`, clearing
+                // the legacy marker. A formula that exports back to legacy syntax still doesn't
+                // spill; its old cached range must not override that decision.
+                if !f.dynamic {
+                    let legacy = match crate::array_formula::export(wb, si, a, f, out.functions, &mut out.names) {
+                        crate::array_formula::Export::Legacy(e) => Some(crate::fmla::to_file_shifted(&e, 0, 0)),
+                        crate::array_formula::Export::LegacyShared(base) => {
+                            let (_, dr, dc) = f.expr_shifted().unwrap_or((&base, 0, 0));
+                            Some(crate::fmla::to_file_shifted(&base, dr, dc))
+                        }
+                        _ => None,
+                    };
+                    if let Some(text) = legacy {
+                        spills.insert(a, SpillExport::Legacy(text));
+                        continue;
+                    }
+                }
+                spills.insert(a, SpillExport::Dynamic(r));
+            } else if cell.py.is_some() {
+                spills.insert(a, SpillExport::Dynamic(r));
+            }
+        }
+        // Values inside dynamic spills and legacy array ranges.
+        for c in r.iter().take(1_000_000) {
+            if c != a
+                && let Some(v) = sheet.spill.get(&c)
+                && sheet.cells.get(c).is_none_or(|x| x.formula.is_none() && x.value.is_empty())
+            {
+                extra.insert(c, v.clone());
+            }
+        }
+    }
+    (spills, extra)
 }
 
 fn stored_width(geometry: gridcraft_model::Geometry, px: f32) -> f64 {
@@ -458,7 +508,7 @@ struct CellWriteInput<'a> {
     picture: Option<&'a std::sync::Arc<gridcraft_model::CellPicture>>,
     header_override: Option<&'a String>,
     spill_value: Option<&'a Value>,
-    dynamic_range: Option<&'a RangeRef>,
+    spill: Option<SpillExport>,
     /// The `vm` of value metadata kept by pass-through, for a cell that still holds its value.
     value_meta: Option<u32>,
     /// The reading (furigana) a text cell names instead of its text's first ([`named_reading`]).
@@ -732,8 +782,12 @@ fn build_sheet_printing(sheet: &Sheet, print: &mut CraftPrint, kept: &crate::pas
         footer: Some(m(5)),
         ..Default::default()
     });
+    let paper_size = paper_id(&p.paper);
+    let custom_paper = if paper_size.is_none() { gridcraft_model::paper::size_pt(&p.paper) } else { None };
     print.setup = Some(CraftPageSetup {
-        paper_size: paper_id(&p.paper).filter(|&id| id != 1),
+        paper_size: paper_size.filter(|&id| id != 1),
+        paper_width: custom_paper.map(|(w, _)| format!("{w}pt")),
+        paper_height: custom_paper.map(|(_, h)| format!("{h}pt")),
         scale: (p.scale != 100 && (10..=400).contains(&p.scale)).then_some(u32::from(p.scale)),
         first_page_number: p.first_page_number,
         fit_to_width: p.fit_to.map(|(w, _)| u32::from(w)).filter(|&w| w != 1),
@@ -877,13 +931,18 @@ fn build_sheet_rules(
     (frag, x14_cf)
 }
 
+enum SpillExport {
+    Dynamic(RangeRef),
+    Legacy(String),
+}
+
 struct SheetCellData<'a> {
     workbook: &'a Workbook,
     index: usize,
     sheet: &'a Sheet,
     overrides: &'a BTreeMap<CellRef, String>,
     extra: &'a BTreeMap<CellRef, Value>,
-    dynamic: &'a BTreeMap<CellRef, RangeRef>,
+    spills: BTreeMap<CellRef, SpillExport>,
 }
 
 /// A contiguous vertical shared-formula run in one column (`start_row..=end_row`).
@@ -891,7 +950,30 @@ struct SharedRun {
     start_row: u32,
     end_row: u32,
     si: u32,
+    /// Exactly the master text used when charging the reader's expansion budget.
+    text: String,
 }
+
+struct OpenRun<'a> {
+    base: Arc<Expr>,
+    dr: i32,
+    dc: i32,
+    start_row: u32,
+    end_row: u32,
+    /// Original presentation and whether the shared base is its legacy rewrite.
+    presentation: Option<(&'a gridcraft_model::Formula, bool)>,
+}
+
+impl OpenRun<'_> {
+    fn extends(&self, base: &Arc<Expr>, dr: i32, dc: i32, row: u32) -> bool {
+        self.end_row + 1 == row
+            && self.dc == dc
+            && i64::from(dr) - i64::from(self.dr) == i64::from(row - self.start_row)
+            && Arc::ptr_eq(&self.base, base)
+    }
+}
+
+const MIN_SHARED_RUN: u32 = 64;
 
 /// Valid `(min_dr, max_dr, min_dc, max_dc)` relative-shift bounds for `e` such that no
 /// `Expr::Ref` shifts outside `0..MAX_ROWS` × `0..MAX_COLS` (producing `#REF!`), or `None` when
@@ -900,8 +982,8 @@ struct SharedRun {
 /// deleted `#REF!` literals, array constants, reference operators `:` / `,` / intersection,
 /// sheet-qualified/external names `PtgNameX`, `RTD` (`0x017B`), `LAMBDA`/invocations, structured
 /// table references, spill `#` references, or trim-range references).
-fn shared_run_bounds(e: &gridcraft_formula::Expr) -> Option<(i64, i64, i64, i64)> {
-    use gridcraft_formula::{BinOp, Expr, RefKind, SheetSel, UnOp};
+fn shared_run_bounds(e: &Expr) -> Option<(i64, i64, i64, i64)> {
+    use gridcraft_formula::{BinOp, RefKind, SheetSel, UnOp};
     let mut min_dr = i64::MIN;
     let mut max_dr = i64::MAX;
     let mut min_dc = i64::MIN;
@@ -922,14 +1004,20 @@ fn shared_run_bounds(e: &gridcraft_formula::Expr) -> Option<(i64, i64, i64, i64)
     e.walk(&mut |x| match x {
         Expr::Struct(_)
         | Expr::Unary(UnOp::Spill | UnOp::Trim(_), _)
-        | Expr::LinkedRefError(_)
         | Expr::Error(CellError::Ref)
+        | Expr::LinkedRefError(_)
         | Expr::Array(_)
         | Expr::Binary(BinOp::Range | BinOp::Union | BinOp::Intersect, _, _)
         | Expr::Invoke(_, _) => supported = false,
         Expr::Name(n) if n.contains('!') => supported = false,
-        Expr::Call(name, _) if gridcraft_formula::builtin_identity(name).eq_ignore_ascii_case("LAMBDA") || name.eq_ignore_ascii_case("RTD") => {
-            supported = false
+        Expr::Call(name, _)
+            if gridcraft_formula::builtin_identity(name).eq_ignore_ascii_case("LAMBDA")
+                || name.eq_ignore_ascii_case("RTD")
+                // An optional reader callback unwraps the text, whose relative references
+                // shared expansion would shift even though ordinary emission does not.
+                || name.eq_ignore_ascii_case(crate::fmla::DUMMY_FUNCTION) =>
+        {
+            supported = false;
         }
         Expr::Ref(r) => {
             if !matches!(r.sheet, SheetSel::Current) {
@@ -969,30 +1057,24 @@ fn shared_run_bounds(e: &gridcraft_formula::Expr) -> Option<(i64, i64, i64, i64)
 /// Assigns `si = 0, 1, 2, ...` strictly monotonically in `(start_row, col)` order so
 /// every master appears in ascending `si` document order in `<sheetData>` (required by Excel).
 fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, Vec<SharedRun>> {
-    let SheetCellData { workbook, index, sheet, overrides, dynamic, .. } = data;
+    fn flush<'a>(col: u32, run: OpenRun<'a>, finished: &mut Vec<(u32, OpenRun<'a>)>) {
+        if run.end_row - run.start_row + 1 >= MIN_SHARED_RUN {
+            finished.push((col, run));
+        }
+    }
+
+    let SheetCellData { workbook, index, sheet, overrides, spills, .. } = data;
     if !sheet.cells.iter().any(|(_, c)| c.formula.as_ref().is_some_and(|f| f.is_shared())) {
         return HashMap::new();
     }
-    struct OpenRun {
-        base_ptr: usize,
-        dc: i32,
-        dr_minus_row: i64,
-        start_row: u32,
-        end_row: u32,
-    }
+    let mut finished: Vec<(u32, OpenRun)> = Vec::new();
     let mut open: HashMap<u32, OpenRun> = HashMap::new();
-    let mut finished: Vec<(u32, u32, u32)> = Vec::new();
     let mut bounds_cache: HashMap<usize, Option<(i64, i64, i64, i64)>> = HashMap::new();
-    let flush = |col: u32, run: OpenRun, finished: &mut Vec<(u32, u32, u32)>| {
-        if run.end_row.saturating_sub(run.start_row) + 1 >= 64 {
-            finished.push((col, run.start_row, run.end_row));
-        }
-    };
 
     for (pos, cell) in sheet.cells.iter() {
-        let eligible = if overrides.contains_key(&pos) || sheet.cell_pictures.contains_key(&pos) || dynamic.contains_key(&pos) {
+        let eligible = if overrides.contains_key(&pos) || sheet.cell_pictures.contains_key(&pos) || spills.contains_key(&pos) {
             None
-        } else if let Some(f) = cell.formula.as_ref()
+        } else if let Some(f) = cell.formula.as_deref()
             && f.is_shared()
             && f.array.is_none()
             && !f.dynamic
@@ -1006,8 +1088,8 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
                 && (min_dc..=max_dc).contains(&i64::from(dc))
             {
                 match crate::array_formula::export(workbook, *index, pos, f, out.functions, &mut out.names) {
-                    crate::array_formula::Export::Unchanged => Some((base_key, dr, dc, None)),
-                    crate::array_formula::Export::LegacyShared(b) => Some((Arc::as_ptr(&b) as usize, dr, dc, Some(b))),
+                    crate::array_formula::Export::Unchanged => Some((f, Cow::Borrowed(base), dr, dc)),
+                    crate::array_formula::Export::LegacyShared(b) => Some((f, Cow::Owned(b), dr, dc)),
                     crate::array_formula::Export::Dynamic | crate::array_formula::Export::Legacy(_) => None,
                 }
             } else {
@@ -1017,22 +1099,18 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
             None
         };
 
-        if let Some((base_ptr, dr, dc, legacy)) = eligible {
-            let dr_minus_row = i64::from(dr) - i64::from(pos.row);
+        if let Some((f, base, dr, dc)) = eligible {
+            let legacy = matches!(base, Cow::Owned(_));
             if let Some(cur) = open.get_mut(&pos.col)
-                && cur.base_ptr == base_ptr
-                && cur.dc == dc
-                && cur.dr_minus_row == dr_minus_row
-                && cur.end_row + 1 == pos.row
-                && cell
-                    .formula
-                    .as_ref()
-                    .is_none_or(|f| crate::fmla::saves_canonical_text(f, || legacy.map(|b| crate::fmla::to_file_shifted(&b, dr, dc))))
+                && cur.extends(base.as_ref(), dr, dc, pos.row)
+                && crate::fmla::saves_canonical_text(f, || legacy.then(|| crate::fmla::to_file_shifted(&base, dr, dc)))
             {
                 cur.end_row = pos.row;
                 continue;
             }
-            if let Some(prev) = open.insert(pos.col, OpenRun { base_ptr, dc, dr_minus_row, start_row: pos.row, end_row: pos.row }) {
+            let presentation = f.display_text().is_some().then_some((f, legacy));
+            if let Some(prev) = open.insert(pos.col, OpenRun { base: base.into_owned(), dr, dc, start_row: pos.row, end_row: pos.row, presentation })
+            {
                 flush(pos.col, prev, &mut finished);
             }
         } else if let Some(prev) = open.remove(&pos.col) {
@@ -1042,26 +1120,41 @@ fn collect_shared_runs(data: &SheetCellData<'_>, out: &mut Out) -> HashMap<u32, 
     for (col, run) in open {
         flush(col, run, &mut finished);
     }
-    finished.sort_unstable_by_key(|&(col, start_row, _)| (start_row, col));
+    finished.sort_unstable_by_key(|(col, run)| (run.start_row, *col));
     let mut runs_by_col: HashMap<u32, Vec<SharedRun>> = HashMap::new();
-    for (idx, (col, start_row, end_row)) in finished.into_iter().enumerate() {
-        runs_by_col.entry(col).or_default().push(SharedRun { start_row, end_row, si: idx as u32 });
+    let mut si = 0;
+    for (col, run) in finished {
+        let canonical = || crate::fmla::to_file_shifted(&run.base, run.dr, run.dc);
+        let text = match run.presentation {
+            Some((f, legacy)) => crate::fmla::cell_to_file(f, legacy.then(canonical)).into_owned(),
+            None => canonical(),
+        };
+        let Some(cost) = shared_master_extra_cost(&text, &run.base, run.dr, run.dc) else { continue };
+        let remaining = MAX_SHARED_FORMULA_BYTES - out.shared_formula_bytes;
+        let dependents = u64::from(run.end_row - run.start_row);
+        // A free formula fits every dependent even after another run has used the budget.
+        let admitted = remaining.checked_div(cost).map_or(dependents, |fits| fits.min(dependents)) as u32;
+        if admitted + 1 < MIN_SHARED_RUN {
+            continue;
+        }
+        out.shared_formula_bytes += cost * u64::from(admitted);
+        runs_by_col.entry(col).or_default().push(SharedRun { start_row: run.start_row, end_row: run.start_row + admitted, si, text });
+        si += 1;
     }
     runs_by_col
 }
 
-#[derive(Clone, Copy)]
 enum SharedEmit {
     None,
-    Master { si: u32, end_row: u32 },
+    Master { si: u32, end_row: u32, text: String },
     Dependent { si: u32 },
 }
 
 /// Streams `<sheetData>…</sheetData>` directly into a single `String` without intermediate
 /// `CraftRow`/`CraftCell` structs or per-cell `String` allocations, returning `(xml, used_bounds)`.
 fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::StyleId) -> u32, out: &mut Out) -> (String, Option<(CellRef, CellRef)>) {
-    let SheetCellData { workbook, index, sheet, overrides, extra, dynamic } = data;
-    let shared_runs = collect_shared_runs(&data, out);
+    let mut shared_runs = collect_shared_runs(&data, out);
+    let SheetCellData { workbook, index, sheet, overrides, extra, mut spills } = data;
     let mut run_cursors: HashMap<u32, usize> = HashMap::with_capacity(shared_runs.len());
     let metas = crate::passthrough::cell_meta_index(sheet, out);
 
@@ -1201,15 +1294,15 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
             max_row = max_row.max(cell_ref.row);
             max_col = max_col.max(cell_ref.col);
 
-            let shared_emit = if let Some(col_runs) = shared_runs.get(&cell_ref.col) {
+            let shared_emit = if let Some(col_runs) = shared_runs.get_mut(&cell_ref.col) {
                 let cursor = run_cursors.entry(cell_ref.col).or_insert(0);
                 while let Some(r) = col_runs.get(*cursor)
                     && r.end_row < cell_ref.row
                 {
                     *cursor += 1;
                 }
-                match col_runs.get(*cursor) {
-                    Some(r) if r.start_row == cell_ref.row => SharedEmit::Master { si: r.si, end_row: r.end_row },
+                match col_runs.get_mut(*cursor) {
+                    Some(r) if r.start_row == cell_ref.row => SharedEmit::Master { si: r.si, end_row: r.end_row, text: std::mem::take(&mut r.text) },
                     Some(r) if r.start_row < cell_ref.row && cell_ref.row <= r.end_row => SharedEmit::Dependent { si: r.si },
                     _ => SharedEmit::None,
                 }
@@ -1227,7 +1320,7 @@ fn stream_sheet_data(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Styl
                     picture: sheet.cell_pictures.get(&cell_ref),
                     header_override: overrides.get(&cell_ref),
                     spill_value: extra.get(&cell_ref),
-                    dynamic_range: dynamic.get(&cell_ref),
+                    spill: spills.remove(&cell_ref),
                     value_meta: metas.get(&cell_ref).filter(|m| crate::passthrough::cell_meta_holds(m, cell)).map(|m| m.vm),
                     reading: if sheet.phonetic_cells.is_empty() { None } else { named_reading(workbook, sheet, cell_ref, cell) },
                 },
@@ -1255,7 +1348,7 @@ fn write_streamed_cell(
     style: u32,
     out: &mut Out,
 ) {
-    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range, value_meta, reading } = input;
+    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, spill, value_meta, reading } = input;
 
     if let Some(picture) = picture {
         let vm = out.cell_pictures.index(picture);
@@ -1376,26 +1469,34 @@ fn write_streamed_cell(
         return;
     }
 
-    let mut legacy_override: Option<String> = None;
-    let array_range = dynamic_range.copied().or_else(|| {
-        let f = formula.filter(|f| f.array.is_none())?;
-        if f.dynamic {
-            return Some(RangeRef::cell(c));
-        }
-        match crate::array_formula::export(workbook, index, c, f, out.functions, &mut out.names) {
-            crate::array_formula::Export::Unchanged => None,
-            crate::array_formula::Export::Dynamic => Some(RangeRef::cell(c)),
-            crate::array_formula::Export::Legacy(e) => {
-                legacy_override = Some(crate::fmla::to_file_shifted(&e, 0, 0));
-                None
+    let (dynamic_range, mut legacy_override) = match spill {
+        Some(SpillExport::Dynamic(r)) => (Some(r), None),
+        Some(SpillExport::Legacy(text)) => (None, Some(text)),
+        None => (None, None),
+    };
+    let array_range = if legacy_override.is_some() || matches!(shared_emit, SharedEmit::Master { .. }) {
+        None
+    } else {
+        dynamic_range.or_else(|| {
+            let f = formula.filter(|f| f.array.is_none())?;
+            if f.dynamic {
+                return Some(RangeRef::cell(c));
             }
-            crate::array_formula::Export::LegacyShared(base) => {
-                let (_, dr, dc) = f.expr_shifted().unwrap_or((&base, 0, 0));
-                legacy_override = Some(crate::fmla::to_file_shifted(&base, dr, dc));
-                None
+            match crate::array_formula::export(workbook, index, c, f, out.functions, &mut out.names) {
+                crate::array_formula::Export::Unchanged => None,
+                crate::array_formula::Export::Dynamic => Some(RangeRef::cell(c)),
+                crate::array_formula::Export::Legacy(e) => {
+                    legacy_override = Some(crate::fmla::to_file_shifted(&e, 0, 0));
+                    None
+                }
+                crate::array_formula::Export::LegacyShared(base) => {
+                    let (_, dr, dc) = f.expr_shifted().unwrap_or((&base, 0, 0));
+                    legacy_override = Some(crate::fmla::to_file_shifted(&base, dr, dc));
+                    None
+                }
             }
-        }
-    });
+        })
+    };
 
     let own = formula.filter(|f| f.dynamic && f.array.is_none()).map(|_| RangeRef::cell(c));
     let dynamic_eff = array_range.as_ref().or(own.as_ref());
@@ -1406,9 +1507,15 @@ fn write_streamed_cell(
         None
     };
 
-    let text = match formula {
-        Some(f) => crate::fmla::cell_to_file(f, legacy_override),
-        None => std::borrow::Cow::Owned(py_text.unwrap_or_default()),
+    let ordinary_text;
+    let text = if let SharedEmit::Master { text, .. } = &shared_emit {
+        text.as_str()
+    } else {
+        ordinary_text = match formula {
+            Some(f) => crate::fmla::cell_to_file(f, legacy_override),
+            None => Cow::Owned(py_text.unwrap_or_default()),
+        };
+        ordinary_text.as_ref()
     };
 
     s.push_str("<c r=\"");
@@ -1431,14 +1538,14 @@ fn write_streamed_cell(
     }
     push_vm(s, value_meta);
     s.push_str("><f");
-    match (shared_emit, formula.and_then(|f| f.array), dynamic_eff) {
-        (SharedEmit::Master { si, end_row }, None, None) => {
+    match (&shared_emit, formula.and_then(|f| f.array), dynamic_eff) {
+        (SharedEmit::Master { si, end_row, .. }, None, None) => {
             s.push_str(" t=\"shared\" ref=\"");
             push_a1(s, c);
             s.push(':');
-            push_a1(s, CellRef::new(end_row, c.col));
+            push_a1(s, CellRef::new(*end_row, c.col));
             s.push_str("\" si=\"");
-            push_u64(s, u64::from(si));
+            push_u64(s, u64::from(*si));
             s.push('"');
         }
         (_, Some(r), _) => {
@@ -1457,7 +1564,7 @@ fn write_streamed_cell(
         s.push_str("/>");
     } else {
         s.push('>');
-        push_esc(s, &text);
+        push_esc(s, text);
         s.push_str("</f>");
     }
     write_formula_cached_v(s, &value, out);
@@ -1582,8 +1689,33 @@ const XM_NS: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 
 #[cfg(test)]
 mod tests {
-    use super::shared_run_bounds;
+    use super::*;
+    use crate::FunctionInfo;
+    use crate::array_formula::{Export, NameCache, export};
+    use gridcraft_model::Formula;
 
+    #[test]
+    fn open_run_retains_uncached_legacy_rewrite() {
+        let wb = Workbook::new();
+        let mut names = NameCache::with_full_shared_export_cache();
+        let rewrite = |text, row, names: &mut NameCache| {
+            let f = Formula::from_shared(Arc::new(gridcraft_formula::parse(text).unwrap()), row as i32, 0);
+            let Export::LegacyShared(base) = export(&wb, 0, CellRef::new(row, 1), &f, FunctionInfo::default(), names) else {
+                panic!("expected a legacy rewrite for {text}");
+            };
+            base
+        };
+        let first = rewrite("@A1:A2", 0, &mut names);
+        let weak = Arc::downgrade(&first);
+        let run = OpenRun { base: first, dr: 0, dc: 0, start_row: 0, end_row: 0, presentation: None };
+        let other = rewrite("@A1:A3", 1, &mut names);
+        assert!(!run.extends(&other, 1, 0, 1), "different emitted formulas must start different runs");
+        let first = weak.upgrade().expect("the open run owns the uncached rewrite");
+        assert!(run.extends(&first, 1, 0, 1), "the same live rewrite extends the run");
+        drop(first);
+        drop(run);
+        assert!(weak.upgrade().is_none(), "the rewrite was not retained by the full cache");
+    }
     #[test]
     fn qualified_lambda_is_not_eligible_for_shared_export() {
         // No invocation node or other unsupported token can mask the LAMBDA check.

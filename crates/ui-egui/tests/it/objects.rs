@@ -1,7 +1,9 @@
 //! Floating objects through real pointer and keyboard input: selecting every kind, resizing from
 //! each of the eight handles, deleting with Delete and Backspace, and double-click routing.
 
+use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+use egui_kittest::kittest::Queryable as _;
 use gridcraft_engine::Session;
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::{ObjKind, ObjRef};
@@ -182,25 +184,25 @@ fn a_control_over_a_slicer_tile_keeps_the_generic_path_on_a_selecting_click() {
     let button = ObjRef::new(ObjKind::Control, id(&h.state_mut().run("insert.button", params).unwrap(), "control"));
     h.run_steps(2);
     assert!(rect(&h, button).contains(tile.center()), "the button covers the tile: {:?} vs {tile:?}", rect(&h, button));
-    let filter =
-        |h: &Harness| match &h.state().session.doc().unwrap().wb.active().unwrap().slicers.iter().find(|s| s.id == o.slicer.id).unwrap().source {
-            gridcraft_engine::model::SlicerSource::Table { selected, .. } => selected.clone(),
-            gridcraft_engine::model::SlicerSource::Pivot { .. } => None,
-        };
-    assert_eq!(filter(&h), None);
+    let filter = |h: &Harness| {
+        let d = h.state().session.doc().unwrap();
+        let sl = d.wb.active().unwrap().slicers.iter().find(|s| s.id == o.slicer.id).unwrap();
+        gridcraft_engine::cmd::slicer::slicer_is_filtered(&d.wb, sl)
+    };
+    assert!(!filter(&h));
     // Cmd+click selects the control without working it, and the tile beneath stays as it was.
     click_with(&mut h, tile.center(), Modifiers::COMMAND);
     assert_eq!(h.state().selected_object, Some(button), "the control is selected");
-    assert_eq!(filter(&h), None, "the tile under the control was not toggled");
+    assert!(!filter(&h), "the tile under the control was not toggled");
     // A click on the selected control is for moving it, not for the tile beneath either.
     click(&mut h, tile.center());
     assert_eq!(h.state().selected_object, Some(button));
-    assert_eq!(filter(&h), None, "still no toggle");
+    assert!(!filter(&h), "still no toggle");
     // The tile itself, clear of the control, still toggles.
     let free = layout.tiles[1].center();
     h.state_mut().selected_object = None;
     click(&mut h, free);
-    assert!(filter(&h).is_some(), "a click on an uncovered tile toggles it");
+    assert!(filter(&h), "a click on an uncovered tile toggles it");
 }
 
 #[test]
@@ -497,4 +499,61 @@ fn a_handle_drag_on_an_oversized_imported_object_resizes_by_the_drag_only() {
     assert!((after.left() - before.left() - 10.0).abs() < 1.0 && (after.top() - before.top()).abs() < 0.5, "{before:?} {after:?}");
     let a = anchor(&h, pic);
     assert!(a.width > 11_900.0 && a.width < 12_000.0 && a.height.round() == 60.0, "no jump to the 10,000 limit: {a:?}");
+}
+
+#[test]
+fn insert_ribbon_picks_a_pivot_field_and_the_slicer_filters_and_clears_totals() {
+    let mut s = crate::support::blank_session();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 5]]})).unwrap();
+    s.execute("insert.pivotTable", json!({"source": "Sheet1!A1:B3", "destination": "Sheet1!D4", "rows": ["Region"], "values": ["Amount"]})).unwrap();
+    s.execute("selection.set", json!({"cell": "D4"})).unwrap();
+    let mut app = crate::common::app(s);
+    app.ui.ribbon_tab = "Insert".into();
+    let mut h = crate::support::app_harness(app, 4);
+
+    h.get_by_role_and_label(Role::Button, "Slicer").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Region").click();
+    h.run_steps(4);
+
+    let total = |h: &Harness| {
+        let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+        sh.value(sh.pivots[0].last_range.unwrap().end)
+    };
+    assert_eq!(total(&h), Value::Number(15.0));
+    let full_report_end = h.state().session.doc().unwrap().wb.active().unwrap().pivots[0].last_range.unwrap().end;
+    let (east_tile, clear) = {
+        let app = h.state();
+        let wb = &app.session.doc().unwrap().wb;
+        let sh = wb.active().unwrap();
+        let sl = &sh.slicers[0];
+        let obj = ObjRef::new(ObjKind::Slicer, sl.id);
+        let geo = Geo::new(sh, app.grid.rect.unwrap(), app.view().scroll);
+        let tiles = gridcraft_engine::cmd::slicer::slicer_items(wb, wb.active_sheet(), sl);
+        let east = tiles.iter().position(|tile| tile.label == "East").unwrap();
+        let layout = chartview::slicer_layout(rect(&h, obj), geo.z, tiles.len(), sl.columns, sl.row_height);
+        (layout.tiles[east].center(), layout.clear.center())
+    };
+    click(&mut h, east_tile);
+    assert_eq!(total(&h), Value::Number(10.0));
+    click(&mut h, clear);
+    assert_eq!(total(&h), Value::Number(15.0));
+
+    click(&mut h, east_tile);
+    h.state_mut().run("cell.set", json!({"cell": full_report_end.a1(), "input":"Notes"})).unwrap();
+    click(&mut h, clear);
+    assert!(h.state().message.as_ref().is_some_and(|(_, text)| text.contains(&full_report_end.a1())));
+    let sh = h.state().session.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(full_report_end), Value::text("Notes"));
+    assert_eq!(total(&h), Value::Number(10.0));
+}
+
+#[test]
+fn insert_ribbon_shows_selection_help_outside_a_table_or_pivot() {
+    let mut app = crate::common::app(crate::support::blank_session());
+    app.ui.ribbon_tab = "Insert".into();
+    let mut h = crate::support::app_harness(app, 4);
+    h.get_by_role_and_label(Role::Button, "Slicer").click();
+    h.run_steps(4);
+    assert_eq!(h.state().message.as_ref().map(|(_, text)| text.as_str()), Some("Select a cell inside a Table or PivotTable to insert a slicer."));
 }

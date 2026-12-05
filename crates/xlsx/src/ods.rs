@@ -153,7 +153,7 @@ pub fn read_ods_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Resu
 }
 
 fn is_ns(ns: ResolveResult<'_>, expected: &[u8]) -> bool {
-    matches!(ns, ResolveResult::Bound(n) if n.as_ref() == expected)
+    matches!(ns, ResolveResult::Bound(n) if n.as_ref().as_bytes() == expected)
 }
 
 fn attr(reader: &mut NsReader<&[u8]>, e: &BytesStart<'_>, ns: &[u8], name: &[u8]) -> Result<Option<String>, IoError> {
@@ -161,7 +161,7 @@ fn attr(reader: &mut NsReader<&[u8]>, e: &BytesStart<'_>, ns: &[u8], name: &[u8]
     for a in e.attributes() {
         let a = a.map_err(|e| IoError::Xml(e.to_string()))?;
         let (resolved, local) = reader.resolver_mut().resolve_attribute(a.key);
-        if is_ns(resolved, ns) && local.as_ref() == name {
+        if is_ns(resolved, ns) && local.as_ref().as_bytes() == name {
             let value = a.normalized_value(XmlVersion::Explicit1_0).map_err(|e| IoError::Xml(e.to_string()))?;
             if value.len() > MAX_CELL_TEXT {
                 return Err(IoError::TooLarge("ODS attribute exceeds 1 MiB".into()));
@@ -196,11 +196,11 @@ fn check_manifest(bytes: &[u8]) -> Result<(), IoError> {
         match &event {
             Event::Start(e) | Event::Empty(e) => {
                 let (ns, name) = reader.resolver_mut().resolve_element(e.name());
-                if is_ns(ns.clone(), MANIFEST) && name.as_ref() == b"encryption-data" {
+                if is_ns(ns.clone(), MANIFEST) && name.as_ref() == "encryption-data" {
                     return Err(IoError::Format("encrypted ODS files are not supported".into()));
                 }
                 if depth == 0 {
-                    if root_seen || !is_ns(ns, MANIFEST) || name.as_ref() != b"manifest" {
+                    if root_seen || !is_ns(ns, MANIFEST) || name.as_ref() != "manifest" {
                         return Err(xml_error("expected one manifest:manifest root"));
                     }
                     root_seen = true;
@@ -263,7 +263,7 @@ enum Tag {
 
 fn tag(reader: &mut NsReader<&[u8]>, e: &BytesStart<'_>) -> Tag {
     let (ns, name) = reader.resolver_mut().resolve_element(e.name());
-    let local = name.as_ref();
+    let local = name.as_ref().as_bytes();
     if is_ns(ns.clone(), OFFICE) {
         return match local {
             b"document-content" => Tag::Document,
@@ -574,22 +574,22 @@ impl Import {
                 }
                 Event::End(_) => self.end()?,
                 Event::Text(t) => {
-                    let text = t.xml_content(XmlVersion::Explicit1_0).map_err(xml_error)?;
+                    let text = t.xml_content(XmlVersion::Explicit1_0);
                     if self.stack.is_empty() && !text.trim().is_empty() {
                         return Err(xml_error("text outside the document"));
                     }
                     self.append(&text)?;
                 }
-                Event::CData(t) => self.append(&t.decode().map_err(xml_error)?)?,
+                Event::CData(t) => self.append(&t)?,
                 Event::GeneralRef(r) => {
                     let ch = match r.resolve_char_ref().map_err(xml_error)? {
                         Some(c) => c,
                         None => match &*r {
-                            b"amp" => '&',
-                            b"lt" => '<',
-                            b"gt" => '>',
-                            b"apos" => '\'',
-                            b"quot" => '"',
+                            "amp" => '&',
+                            "lt" => '<',
+                            "gt" => '>',
+                            "apos" => '\'',
+                            "quot" => '"',
                             _ => return Err(xml_error("unsupported XML entity")),
                         },
                     };

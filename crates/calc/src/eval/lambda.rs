@@ -1,7 +1,7 @@
 use super::MAX_LAMBDA_CALLS;
 use super::array::{broadcast_len, single};
-use super::special::is_special;
-use super::{Array, CellError, Ev, Evaluator, Expr, Lambda, MAX_CELLS, MAX_TAIL_CALLS, Tail, Value, err};
+use super::call::bound_future_lambda;
+use super::{Array, BinOp, CellError, Ev, Evaluator, Expr, Lambda, MAX_CELLS, MAX_TAIL_CALLS, Tail, Value, err};
 use std::sync::Arc;
 
 impl<'h> Evaluator<'h> {
@@ -55,13 +55,18 @@ impl<'h> Evaluator<'h> {
                     Err(x) => Tail::Done(err(x)),
                 }
             }
-            Expr::Call(name, args)
-                if gridcraft_functions::lookup(name).is_none() && !is_special(name) && gridcraft_formula::qualified_builtin(name).is_none() =>
-            {
-                match self.name(name) {
-                    Ev::L(l) => self.tail_call(l, args),
-                    Ev::V(Value::Error(x)) => Tail::Done(err(x)),
-                    _ => Tail::Done(err(CellError::Name)),
+            Expr::Call(name, args) => {
+                if let Some(l) = bound_future_lambda(&self.env, name) {
+                    let l = Arc::clone(l);
+                    self.tail_call(l, args)
+                } else if !gridcraft_functions::is_known_function(name) && gridcraft_formula::qualified_builtin(name).is_none() {
+                    match self.non_builtin_callee(name) {
+                        Ev::L(l) => self.tail_call(l, args),
+                        Ev::V(Value::Error(x)) => Tail::Done(err(x)),
+                        _ => Tail::Done(err(CellError::Name)),
+                    }
+                } else {
+                    Tail::Done(self.eval(e))
                 }
             }
             Expr::Invoke(callee, args) => match self.eval(callee) {
@@ -103,10 +108,14 @@ impl<'h> Evaluator<'h> {
         let saved = std::mem::replace(&mut self.env, l.env.clone());
         let saved_shift = std::mem::replace(&mut self.shift, l.shift);
         self.env.extend(bound);
+        // A LAMBDA body is a formula of its own, so Excel snaps it by the root rule in every context
+        // (named, inline, LET-bound, MAP, REDUCE, SCAN, MAKEARRAY, BYROW, BYCOL; LAMBDA probe, observed
+        // on Windows Excel 16.0.20430). A LET, IF, parenthesis or unary sign at the root of the body does not.
         // A call in tail position replaces this one instead of nesting under it, so a tail recursion
         // uses no more native stack at 5,000 deep than at 5. Each link still spends fuel.
+        let snap_root = |body: &Expr| matches!(body, Expr::Binary(BinOp::Add | BinOp::Sub, ..));
         let mut tails = 0;
-        let mut step = self.tail_step(&l.body);
+        let mut step = if snap_root(&l.body) { Tail::Done(Ev::V(self.value_root(&l.body))) } else { self.tail_step(&l.body) };
         let r = loop {
             match step {
                 Tail::Done(v) => break v,
@@ -122,7 +131,8 @@ impl<'h> Evaluator<'h> {
                     self.env.clear();
                     self.env.extend(next.env.iter().cloned());
                     self.env.extend(bound);
-                    step = self.tail_step(&next.body);
+                    self.shift = next.shift;
+                    step = if snap_root(&next.body) { Tail::Done(Ev::V(self.value_root(&next.body))) } else { self.tail_step(&next.body) };
                 }
             }
         };
