@@ -161,6 +161,71 @@ fn an_explicit_no_warp_on_a_filled_ellipse_stays_an_ellipse() {
     assert_eq!(read_drawing(&bare).sheet(0).unwrap().shapes[0].kind, ShapeKind::WordArt);
 }
 
+#[test]
+fn x101_shapes_keep_live_theme_colors() {
+    let mut wb = text_box(
+        "text",
+        ShapeFormat {
+            text_color: Some(Color::Theme(4, 600)),
+            text_outline: Some((Color::Theme(9, -250), 1.5)),
+            text_shadow: Some(Color::Theme(3, 0)),
+            ..Default::default()
+        },
+    );
+    let shape = &mut wb.sheet_mut(0).unwrap().shapes[0];
+    shape.fill = Color::Theme(0, 0);
+    shape.line = Color::Theme(5, 400);
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let original = &wb.sheet(0).unwrap().shapes[0];
+    let saved = &back.sheet(0).unwrap().shapes[0];
+    assert_eq!((saved.fill, saved.line, &saved.format), (original.fill, original.line, &original.format));
+}
+
+#[test]
+fn x101_empty_text_keeps_body_and_paragraph_formatting() {
+    use gridcraft_model::ShapeTextAnchor;
+    let format = ShapeFormat { anchor: Some(ShapeTextAnchor::Bottom), align: Some(ShapeTextAlign::Right), rtl: true, ..Default::default() };
+    let wb = text_box("", format.clone());
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let saved = &back.sheet(0).unwrap().shapes[0];
+    assert!(saved.text.is_empty());
+    assert_eq!(saved.format, format);
+}
+
+#[test]
+fn x101_paragraph_end_format_does_not_format_existing_runs() {
+    let plain_run = ARABIC_TEXT_BOX
+        .replace(r#"<a:rPr lang="ar-SA" sz="1100"/>"#, "")
+        .replace("</a:t></a:r></a:p>", r#"</a:t></a:r><a:endParaRPr lang="en-US" sz="2400" b="1"/></a:p>"#);
+    let format = read_drawing(&plain_run).sheet(0).unwrap().shapes[0].format.clone();
+    assert_eq!((format.font_size, format.bold), (None, false));
+    let empty = ARABIC_TEXT_BOX
+        .replace(r#"<a:r><a:rPr lang="ar-SA" sz="1100"/><a:t>مرحبا بالعالم</a:t></a:r>"#, r#"<a:endParaRPr lang="en-US" sz="2400" b="1"/>"#);
+    let format = read_drawing(&empty).sheet(0).unwrap().shapes[0].format.clone();
+    assert_eq!((format.font_size, format.bold), (Some(24.0), true));
+}
+
+#[test]
+fn x101_unspecified_text_box_anchor_stays_unspecified() {
+    let wb = text_box("text", ShapeFormat::default());
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheet(0).unwrap().shapes[0].format.anchor, None);
+}
+
+#[test]
+fn x101_automatic_arrow_outline_stays_explicit_black() {
+    let mut wb = text_box("", ShapeFormat::default());
+    wb.sheet_mut(0).unwrap().shapes[0].kind = ShapeKind::Arrow;
+    let xml = written_drawing(&wb);
+    assert!(
+        xml.contains(r#"<a:ln w="9525"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:tailEnd type="triangle"/></a:ln>"#),
+        "an automatic arrow outline is written as visible black: {xml}"
+    );
+    // Lines keep writing an automatic outline with no `a:ln` at all.
+    wb.sheet_mut(0).unwrap().shapes[0].kind = ShapeKind::Line;
+    assert!(!written_drawing(&wb).contains("<a:ln"));
+}
+
 /// #2170: a shape font typeface holding `"`, `<` or `&` is escaped as an attribute, so it can't
 /// close the `typeface` attribute early and inject others; it survives a save and reopen.
 #[test]

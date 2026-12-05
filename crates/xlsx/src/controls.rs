@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 use gridcraft_core::CellRef;
 use gridcraft_model::{
     Anchor, AnchorMode, CONTROL_MAX, CaptionMarkup, CheckSheetAutoFlags, CheckState, CheckVmlLook, ControlAction, ControlKind, DROP_LINES_DEFAULT,
-    DropDisplay, DropStyle, FormControl, MacroInput, Sheet,
+    DrawingFile, DrawingMarker, DrawingPlacement, DropDisplay, DropStyle, FormControl, MacroInput, Sheet,
 };
 
 use crate::package::Rel;
@@ -150,6 +150,15 @@ fn corners(sheet: &Sheet, a: &Anchor) -> ((CellRef, f64, f64), (CellRef, f64, f6
     (from, cell_at(sheet, x1 + a.width.max(0.0) as f64, y1 + a.height.max(0.0) as f64))
 }
 
+fn control_markers(sheet: &Sheet, c: &FormControl) -> [DrawingMarker; 2] {
+    if let Some(DrawingPlacement::TwoCell { from, to, .. }) = sheet.control_placement(c.id, c.anchor) {
+        return [*from, *to];
+    }
+    let (from, to) = corners(sheet, &c.anchor);
+    let emu = |v: f64| (v.max(0.0) * EMU_PER_PX).round() as i64;
+    [from, to].map(|(cell, dx, dy)| DrawingMarker { col: cell.col, row: cell.row, col_off: emu(dx), row_off: emu(dy) })
+}
+
 /// The sheet's controls written out: the `<control>` entries of the worksheet's `<controls>`
 /// element (each in its own `mc:AlternateContent`, with the namespaces it needs, so it can also
 /// join a kept `<controls>` element) and the VML shapes for its drawing.
@@ -182,15 +191,11 @@ pub fn write(out: &mut Out, rels: &mut Rels, sheet: &Sheet, shape_id: impl Fn(us
         out.part(&part, Some(CT_CTRL_PROP), ctrl_prop(c).into_bytes());
         let rid = rels.add_uri(REL_CTRL_PROP, &format!("../ctrlProps/ctrlProp{n}.xml"));
         let id = shape_id(i);
-        let ((from, fdx, fdy), (to, tdx, tdy)) = corners(sheet, &c.anchor);
-        let emu = |v: f64| (v.max(0.0) * EMU_PER_PX).round() as i64;
-        let marker = |tag: &str, cell: CellRef, dx: f64, dy: f64| {
+        let [from, to] = control_markers(sheet, c);
+        let marker = |tag: &str, m: DrawingMarker| {
             format!(
                 "<{tag}><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></{tag}>",
-                cell.col,
-                emu(dx),
-                cell.row,
-                emu(dy)
+                m.col, m.col_off, m.row, m.row_off
             )
         };
         // A drop-down uses explicit line properties. A check box keeps its worksheet flags;
@@ -228,14 +233,14 @@ pub fn write(out: &mut Out, rels: &mut Rels, sheet: &Sheet, shape_id: impl Fn(us
             AnchorMode::MoveOnly => (true, false),
             AnchorMode::Absolute => (false, false),
         };
-        let name = esc_attr(&c.display_name());
+        let name = if c.name.is_empty() { String::new() } else { format!(" name=\"{}\"", esc_attr(&c.name)) };
         let _ = write!(
             xml,
-            "<mc:AlternateContent xmlns:mc=\"{NS_MC}\"><mc:Choice xmlns:x14=\"{NS_X14}\" Requires=\"x14\"><control shapeId=\"{id}\" r:id=\"{rid}\" name=\"{name}\"><controlPr{pr}><anchor{}{} xmlns:xdr=\"{NS_XDR}\">{}{}</anchor></controlPr></control></mc:Choice><mc:Fallback><control shapeId=\"{id}\" r:id=\"{rid}\" name=\"{name}\"/></mc:Fallback></mc:AlternateContent>",
+            "<mc:AlternateContent xmlns:mc=\"{NS_MC}\"><mc:Choice xmlns:x14=\"{NS_X14}\" Requires=\"x14\"><control shapeId=\"{id}\" r:id=\"{rid}\"{name}><controlPr{pr}><anchor{}{} xmlns:xdr=\"{NS_XDR}\">{}{}</anchor></controlPr></control></mc:Choice><mc:Fallback><control shapeId=\"{id}\" r:id=\"{rid}\"{name}/></mc:Fallback></mc:AlternateContent>",
             if move_cells { " moveWithCells=\"1\"" } else { "" },
             if size_cells { " sizeWithCells=\"1\"" } else { "" },
-            marker("from", from, fdx, fdy),
-            marker("to", to, tdx, tdy),
+            marker("from", from),
+            marker("to", to),
         );
         vml.push_str(&vml_shape(sheet, c, id, i));
     }
@@ -308,10 +313,11 @@ fn ctrl_prop(c: &FormControl) -> String {
 
 /// A control's legacy VML shape.
 fn vml_shape(sheet: &Sheet, c: &FormControl, id: u64, z: usize) -> String {
-    let ((from, fdx, fdy), (to, tdx, tdy)) = corners(sheet, &c.anchor);
+    let [from, to] = control_markers(sheet, c);
+    let px = |v: i64| v as f64 / EMU_PER_PX;
     let pt = |px: f64| px * 0.75;
-    let x = sheet.col_left(from.col) + fdx;
-    let y = sheet.row_top(from.row) + fdy;
+    let x = sheet.col_left(from.col) + px(from.col_off);
+    let y = sheet.row_top(from.row) + px(from.row_off);
     let mut data = format!(
         "<x:ClientData ObjectType=\"{}\">{}{}<x:Anchor>{}, {}, {}, {}, {}, {}, {}, {}</x:Anchor>",
         vml_object_type(c.kind),
@@ -319,13 +325,13 @@ fn vml_shape(sheet: &Sheet, c: &FormControl, id: u64, z: usize) -> String {
         if c.anchor.mode == AnchorMode::Absolute { "<x:MoveWithCells/>" } else { "" },
         if c.anchor.mode == AnchorMode::MoveAndSize { "" } else { "<x:SizeWithCells/>" },
         from.col,
-        fdx.round() as i64,
+        px(from.col_off).round() as i64,
         from.row,
-        fdy.round() as i64,
+        px(from.row_off).round() as i64,
         to.col,
-        tdx.round() as i64,
+        px(to.col_off).round() as i64,
         to.row,
-        tdy.round() as i64
+        px(to.row_off).round() as i64
     );
     if !c.print {
         data.push_str("<x:PrintObject>False</x:PrintObject>");
@@ -681,7 +687,7 @@ fn props_from_vml(shape: &El) -> Option<Props> {
         check_vml_lock_text: if kind == ControlKind::Check { data.child("LockText").and_then(vml_drop_bool) } else { None },
         check_vml_wrap_tight: kind == ControlKind::Check
             && shape.attr("style").is_some_and(|s| s.split(';').filter_map(vml_style_entry).any(|p| p == ("mso-wrap-style", "tight"))),
-        check_vml_look: (kind == ControlKind::Check).then(|| check_vml_look_of(shape, data)),
+        check_vml_look: if kind == ControlKind::Check { check_vml_look_of(shape, data) } else { None },
         opaque,
         ..Props::default()
     })
@@ -689,18 +695,27 @@ fn props_from_vml(shape: &El) -> Option<Props> {
 
 /// A check box shape's look ([`CheckVmlLook`]): what [`check_vml_payload`] lets an editable check
 /// box hold, kept so it is written back as read.
-fn check_vml_look_of(shape: &El, data: &El) -> CheckVmlLook {
+fn check_vml_look_of(shape: &El, data: &El) -> Option<CheckVmlLook> {
     let attrs = |name: &str| shape.child(name).map(|e| e.attrs.clone());
     let says = |name: &str, v: &str| data.child(name).is_some_and(|c| c.text.trim().eq_ignore_ascii_case(v));
-    CheckVmlLook {
-        paint: shape.attrs.iter().filter(|(k, _)| VML_PAINT.iter().any(|(n, _)| n == k)).cloned().collect(),
+    let look = CheckVmlLook {
+        paint: VML_PAINT.iter().filter_map(|&(k, _)| shape.attr(k).map(|v| (k.into(), v.into()))).collect(),
         fill: attrs("fill"),
         lock: attrs("lock"),
         path: attrs("path"),
         auto_fill_off: says("AutoFill", "false"),
         auto_line_off: says("AutoLine", "false"),
         text_v_center: says("TextVAlign", "center"),
-    }
+    };
+    // Use the same model value for the generated VML appearance and implicit new-control look.
+    let generated = look.paint.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq([("filled", "f"), ("stroked", "f")])
+        && look.lock.as_ref().is_some_and(|a| a.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq([("ext", "edit"), ("rotation", "t")]))
+        && look.fill.is_none()
+        && look.path.is_none()
+        && look.auto_fill_off
+        && look.auto_line_off
+        && look.text_v_center;
+    (!generated).then_some(look)
 }
 
 /// The attributes a kept [`CheckVmlLook`] writes, by element: (name as read, name as written).
@@ -907,17 +922,19 @@ fn build(p: Props, kind: ControlKind, anchor: Anchor, name: Option<&str>, id: u3
     let clamp = |v: Option<i64>, d: u32| v.map_or(d, |v| v.clamp(0, CONTROL_MAX as i64) as u32);
     let button_macro = if kind == ControlKind::Button { p.macro_.as_deref().and_then(macro_name) } else { None };
     let mut c = FormControl { id, kind, anchor, ..FormControl::default() };
-    c.min = clamp(p.min, 0);
-    c.max = clamp(p.max, 100);
-    if c.min >= c.max {
-        if c.min >= CONTROL_MAX {
-            c.min = CONTROL_MAX - 1;
+    if matches!(kind, ControlKind::Slider | ControlKind::Spin) {
+        c.min = clamp(p.min, 0);
+        c.max = clamp(p.max, 100);
+        if c.min >= c.max {
+            if c.min >= CONTROL_MAX {
+                c.min = CONTROL_MAX - 1;
+            }
+            c.max = c.min + 1;
         }
-        c.max = c.min + 1;
+        c.step = clamp(p.inc, 1).clamp(1, c.max - c.min);
+        c.page = clamp(p.page, 10).max(c.step);
+        c.value = c.snap(clamp(p.val, c.min) as f64);
     }
-    c.step = clamp(p.inc, 1).clamp(1, c.max - c.min);
-    c.page = clamp(p.page, 10).max(c.step);
-    c.value = c.snap(clamp(p.val, c.min) as f64);
     // Only sliders have an orientation; `horiz` is left out for a vertical one.
     c.horizontal = kind != ControlKind::Slider || p.horiz.unwrap_or(false);
     let reference = |r: Option<String>| r.map(|l| l.trim().trim_start_matches('=').to_string()).filter(|l| !l.is_empty() && l.chars().count() <= 300);
@@ -933,11 +950,14 @@ fn build(p: Props, kind: ControlKind, anchor: Anchor, name: Option<&str>, id: u3
     if kind == ControlKind::Check {
         c.checked = p.checked.unwrap_or_default();
         c.no_three_d = p.display.no_three_d.or(p.vml_display.no_three_d);
-        c.check_lock_text = p.check_lock_text;
+        c.check_lock_text = Some(p.check_lock_text.or(p.check_vml_lock_text).unwrap_or(true));
         c.check_vml_lock_text = p.check_vml_lock_text;
         c.check_vml_wrap_tight = p.check_vml_wrap_tight;
         c.check_vml_look = p.check_vml_look;
-        c.check_sheet_auto_flags = p.check_sheet_auto_flags;
+        c.check_sheet_auto_flags = Some(p.check_sheet_auto_flags.unwrap_or_else(|| {
+            let look = c.check_vml_look.as_ref();
+            CheckSheetAutoFlags { fill_off: look.is_none_or(|l| l.auto_fill_off), line_off: look.is_none_or(|l| l.auto_line_off) }
+        }));
         c.kept_macro = p.macro_;
         c.caption_markup = p.markup;
     }
@@ -1156,10 +1176,11 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         // Other kinds (a list box, an option button), and drop-downs and check boxes the model
         // can't hold, stay with pass-through.
         let Some(kind) = p.kind.filter(|&k| !beyond_model(&p, k)) else { continue };
-        let anchor =
-            pr.and_then(|pr| pr.child("anchor")).and_then(|a| anchor_from_markers(a, sheet)).or_else(|| shape.and_then(|s| vml_anchor(s, sheet)));
-        let Some(anchor) = anchor else { continue };
+        let placement = pr.and_then(|pr| pr.child("anchor")).and_then(placement_from_markers).or_else(|| shape.and_then(vml_placement));
+        let Some(placement) = placement else { continue };
         let id = cx.next_object_id();
+        let anchor = Sheet::control_anchor(&placement, sheet);
+        sheet.control_files.insert(id, DrawingFile { anchor, placement });
         let name = ctl.attr("name").or_else(|| if kind == ControlKind::Check { shape.and_then(vml_name) } else { None });
         sheet.controls.push(build(p, kind, anchor, name, id));
         read.insert(n);
@@ -1186,8 +1207,10 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
         let _ = n.filter(|_| sheet.controls.len() < MAX_CONTROLS).and_then(|n| {
             let p = props_from_vml(s)?;
             let kind = p.kind.filter(|&k| !beyond_model(&p, k))?;
-            let anchor = vml_anchor(s, sheet)?;
+            let placement = vml_placement(s)?;
+            let anchor = Sheet::control_anchor(&placement, sheet);
             let id = cx.next_object_id();
+            sheet.control_files.insert(id, DrawingFile { anchor, placement });
             let name = vml_name(s);
             sheet.controls.push(build(p, kind, anchor, name, id));
             known.insert(n, name.map(str::to_string));
@@ -1207,50 +1230,49 @@ fn has_unmodelled_vml(e: &El, modelled: &HashSet<u64>) -> bool {
     e.children.iter().any(|c| has_unmodelled_vml(c, modelled))
 }
 
-fn anchor_from_markers(a: &El, sheet: &Sheet) -> Option<Anchor> {
-    let (cell, dx, dy) = crate::drawing::marker(a.child("from")?);
-    let (to, tdx, tdy) = a.child("to").map(crate::drawing::marker).unwrap_or((cell, dx + 64.0, dy + 20.0));
-    let x1 = sheet.col_left(cell.col) + dx as f64;
-    let y1 = sheet.row_top(cell.row) + dy as f64;
-    let x2 = sheet.col_left(to.col) + tdx as f64;
-    let y2 = sheet.row_top(to.row) + tdy as f64;
-    let mode = match (a.flag("moveWithCells", false), a.flag("sizeWithCells", false)) {
-        (_, true) => AnchorMode::MoveAndSize,
-        (true, false) => AnchorMode::MoveOnly,
-        _ => AnchorMode::Absolute,
+fn placement_from_markers(a: &El) -> Option<DrawingPlacement> {
+    let marker = |m: &El| {
+        let number = |name| m.child(name).and_then(|e| e.text.trim().parse::<i64>().ok()).unwrap_or(0);
+        DrawingMarker {
+            col: number("col").clamp(0, i64::from(gridcraft_core::MAX_COLS - 1)) as u32,
+            row: number("row").clamp(0, i64::from(gridcraft_core::MAX_ROWS - 1)) as u32,
+            col_off: number("colOff"),
+            row_off: number("rowOff"),
+        }
     };
-    Some(Anchor { cell, dx, dy, width: (x2 - x1).clamp(1.0, 10_000.0) as f32, height: (y2 - y1).clamp(1.0, 10_000.0) as f32, mode })
+    let from = marker(a.child("from")?);
+    let to = a.child("to").map(marker).unwrap_or_else(|| DrawingMarker {
+        col_off: from.col_off.saturating_add(64 * 9525),
+        row_off: from.row_off.saturating_add(20 * 9525),
+        ..from
+    });
+    Some(two_cell(from, to, a.flag("moveWithCells", false), a.flag("sizeWithCells", false)))
+}
+
+fn two_cell(from: DrawingMarker, to: DrawingMarker, moves: bool, sizes: bool) -> DrawingPlacement {
+    let edit_as = match (moves, sizes) {
+        (_, true) => None,
+        (true, false) => Some("oneCell".into()),
+        (false, false) => Some("absolute".into()),
+    };
+    DrawingPlacement::TwoCell { from, to, edit_as }
 }
 
 /// A VML `x:Anchor` (`LeftColumn, LeftOffset, TopRow, TopOffset, RightColumn, RightOffset,
 /// BottomRow, BottomOffset`, offsets in pixels).
-fn vml_anchor(shape: &El, sheet: &Sheet) -> Option<Anchor> {
+fn vml_placement(shape: &El) -> Option<DrawingPlacement> {
     let data = shape.child("ClientData")?;
     let is_check = data.attr("ObjectType").and_then(kind_of) == Some(ControlKind::Check);
     let [c1, dx1, r1, dy1, c2, dx2, r2, dy2] = vml_anchor_numbers(&data.child("Anchor")?.text)?;
-    let col = |c: i64| c.clamp(0, gridcraft_core::MAX_COLS as i64 - 1) as u32;
-    let row = |r: i64| r.clamp(0, gridcraft_core::MAX_ROWS as i64 - 1) as u32;
-    let off = |v: i64| v.clamp(0, 10_000) as f64;
-    let cell = CellRef::new(row(r1), col(c1));
-    let x1 = sheet.col_left(cell.col) + off(dx1);
-    let y1 = sheet.row_top(cell.row) + off(dy1);
-    let x2 = sheet.col_left(col(c2)) + off(dx2);
-    let y2 = sheet.row_top(row(r2)) + off(dy2);
+    let marker = |col: i64, dx: i64, row: i64, dy: i64| DrawingMarker {
+        col: col.clamp(0, i64::from(gridcraft_core::MAX_COLS - 1)) as u32,
+        row: row.clamp(0, i64::from(gridcraft_core::MAX_ROWS - 1)) as u32,
+        col_off: dx.clamp(0, 10_000) * 9525,
+        row_off: dy.clamp(0, 10_000) * 9525,
+    };
     // Excel reverses the VML flag values (MS-OI29500 §19.4.2.42 and §19.4.2.59).
     let moves = |name| data.child(name).is_none_or(|c| is_check && vml_drop_bool(c) == Some(false));
-    let mode = match (moves("MoveWithCells"), moves("SizeWithCells")) {
-        (_, true) => AnchorMode::MoveAndSize,
-        (true, false) => AnchorMode::MoveOnly,
-        _ => AnchorMode::Absolute,
-    };
-    Some(Anchor {
-        cell,
-        dx: off(dx1) as f32,
-        dy: off(dy1) as f32,
-        width: (x2 - x1).clamp(1.0, 10_000.0) as f32,
-        height: (y2 - y1).clamp(1.0, 10_000.0) as f32,
-        mode,
-    })
+    Some(two_cell(marker(c1, dx1, r1, dy1), marker(c2, dx2, r2, dy2), moves("MoveWithCells"), moves("SizeWithCells")))
 }
 
 fn vml_anchor_numbers(text: &str) -> Option<[i64; 8]> {

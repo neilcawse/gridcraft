@@ -98,13 +98,6 @@ fn emu_px(v: Option<i64>) -> f32 {
     v.map(|e| (e as f64 / EMU_PER_PX).clamp(-1e7, 1e7) as f32).unwrap_or(0.0)
 }
 
-pub(crate) fn marker(e: &El) -> (CellRef, f32, f32) {
-    let num = |n: &str| e.child(n).and_then(|c| c.text.trim().parse::<i64>().ok());
-    let col = num("col").unwrap_or(0).clamp(0, MAX_COLS as i64 - 1) as u32;
-    let row = num("row").unwrap_or(0).clamp(0, MAX_ROWS as i64 - 1) as u32;
-    (CellRef::new(row, col), emu_px(num("colOff")).max(0.0), emu_px(num("rowOff")).max(0.0))
-}
-
 fn ext_px(e: Option<&El>) -> (f32, f32) {
     match e {
         Some(x) => (emu_px(x.attr_i64("cx")).max(0.0), emu_px(x.attr_i64("cy")).max(0.0)),
@@ -163,6 +156,42 @@ fn mime_for(name: &str) -> &'static str {
         "webp" => "image/webp",
         _ => "application/octet-stream",
     }
+}
+
+/// OPC content types (ECMA-376 Part 2 §9.1.2) take priority over the part's suffix. A generic
+/// declaration can still carry an ordinary raster image, identified by the bytes it contains.
+fn picture_mime(kept: &crate::passthrough::KeptReader, target: &str, data: &[u8]) -> String {
+    if let Some(declared) = kept.content_type(target) {
+        let canonical = match declared.to_ascii_lowercase().as_str() {
+            "image/emf" | "image/x-emf" => "image/x-emf",
+            "image/wmf" | "image/x-wmf" => "image/x-wmf",
+            "image/jpg" | "image/jpeg" => "image/jpeg",
+            "image/png" => "image/png",
+            "image/gif" => "image/gif",
+            "image/bmp" => "image/bmp",
+            "image/tiff" => "image/tiff",
+            "image/svg+xml" => "image/svg+xml",
+            "image/webp" => "image/webp",
+            _ => "",
+        };
+        if !canonical.is_empty() {
+            return canonical.into();
+        }
+    }
+    let suffix = mime_for(target);
+    if suffix != "application/octet-stream" {
+        return suffix.into();
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        suffix
+    }
+    .into()
 }
 /// Relationship id of an embedded Office 2016+ SVG companion (`<asvg:svgBlip r:embed="…"/>`)
 /// inside a picture's `<a:blip><a:extLst>`.
@@ -478,7 +507,8 @@ fn read_object_inner(
                     Err(e) => cx.warn(format!("skipped SVG picture {svg_target}: {e}")),
                 }
             }
-            sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
+            let mime = picture_mime(kept.kept, &target, &data);
+            sheet.images.push(Image { id, anchor, data: data.into(), mime, alt });
             note_link(cx, part, obj, DrawingRef::Image(id));
             Ok(Some(DrawingRef::Image(id)))
         }
@@ -515,7 +545,7 @@ fn read_object_inner(
                             }
                             sheet.charts.push(ch);
                             note_link(cx, part, obj, DrawingRef::Chart(id));
-                            read_user_shapes(cx, (!chartex).then_some(id), &target, &cx_xml, anchor, sheet)?;
+                            read_user_shapes(cx, kept.kept, (!chartex).then_some(id), &target, &cx_xml, anchor, sheet)?;
                             return Ok(Some(DrawingRef::Chart(id)));
                         }
                         None => cx.warn(format!("chart {target} has no supported plot and was skipped")),
@@ -698,6 +728,7 @@ fn optional_annotation_xml(cx: &mut Ctx<'_>, part: &str) -> Result<Option<El>, I
 }
 fn read_user_shapes(
     cx: &mut Ctx<'_>,
+    kept: &crate::passthrough::KeptReader,
     chart_id: Option<u32>,
     chart_part: &str,
     chart_xml: &El,
@@ -756,7 +787,8 @@ fn read_user_shapes(
                     };
                     let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
                     let id = cx.next_object_id();
-                    let img = Image { id, anchor: sub_anchor, data: data.into(), mime: mime_for(&target).to_string(), alt };
+                    let mime = picture_mime(kept, &target, &data);
+                    let img = Image { id, anchor: sub_anchor, data: data.into(), mime, alt };
                     mirrored_images.push((id, crate::passthrough::fingerprint_image(&img)));
                     sheet.images.push(img);
                 }
@@ -900,7 +932,10 @@ fn read_text_format(body: Option<&El>) -> ShapeFormat {
             f.left_indent = (lvl.min(9) as f32) * 27.0;
         }
     }
-    let rpr = body.kids("p").flat_map(|p| p.children.iter().filter(|c| c.name == "r" || c.name == "fld")).find_map(|r| r.child("rPr"));
+    // Paragraph-end properties describe only text added at the end of a paragraph (ECMA-376
+    // Part 1 §21.1.2.2.3), so they stand in for the run format only when there is no run at all.
+    let mut runs = body.kids("p").flat_map(|p| p.children.iter().filter(|c| c.name == "r" || c.name == "fld")).peekable();
+    let rpr = if runs.peek().is_some() { runs.find_map(|r| r.child("rPr")) } else { first_p.and_then(|p| p.child("endParaRPr")) };
     if let Some(r) = rpr {
         // `sz` is in hundredths of a point (100..=400000 in the schema).
         f.font_size = r.attr_f64("sz").filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(1.0, 4000.0) as f32);
@@ -1025,7 +1060,7 @@ fn write_equation(s: &mut String, sh: &Shape, (id, name): (usize, &str), theme: 
         .filter(|v| v.is_finite() && *v >= 1.0)
         .unwrap_or(11.0)
         .min(409.0);
-    let fill = srgb(&sh.line, theme).map(|c| format!("<a:solidFill>{c}</a:solidFill>")).unwrap_or_default();
+    let fill = shape_color(sh.line).map(|c| format!("<a:solidFill>{c}</a:solidFill>")).unwrap_or_default();
     let sz = (size_pt * 100.0).round() as u32;
     // Each box carries the marker of its own body beside the source in its description, the
     // Office Math box and the plain-text fallback alike; the reader takes the source only while
@@ -1271,6 +1306,37 @@ fn xfrm(tag: &str, ChildTransform { off, ext, rotation, flip }: ChildTransform) 
 pub fn srgb(c: &Color, theme: &Theme) -> Option<String> {
     let [r, g, b] = c.resolve(theme)?;
     Some(format!("<a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/>"))
+}
+
+/// Keep theme bindings live. In the model's transform a tint moves luminance toward white,
+/// and a shade moves it toward black (ECMA-376 Part 1 §20.1.2.3, lumMod and lumOff).
+fn shape_color(c: Color) -> Option<String> {
+    shape_color_with_alpha(c, false)
+}
+
+fn shape_color_with_alpha(c: Color, translucent_ink: bool) -> Option<String> {
+    let alpha = if translucent_ink { "<a:alpha val=\"45000\"/>" } else { "" };
+    const SLOTS: [&str; 12] = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
+    let (slot, tint) = match c {
+        Color::Auto => return None,
+        Color::Rgb(v) if translucent_ink => return Some(format!("<a:srgbClr val=\"{:06X}\">{alpha}</a:srgbClr>", v & 0xFFFFFF)),
+        Color::Rgb(v) => return Some(format!("<a:srgbClr val=\"{:06X}\"/>", v & 0xFFFFFF)),
+        Color::Theme(i, tint) => (SLOTS.get(usize::from(i))?, i32::from(tint).clamp(-1000, 1000) * 100),
+    };
+    if tint == 0 {
+        return Some(if translucent_ink {
+            format!("<a:schemeClr val=\"{slot}\">{alpha}</a:schemeClr>")
+        } else {
+            format!("<a:schemeClr val=\"{slot}\"/>")
+        });
+    }
+    let mut xml = format!("<a:schemeClr val=\"{slot}\"><a:lumMod val=\"{}\"/>", 100_000 - tint.abs());
+    if tint > 0 {
+        let _ = write!(xml, "<a:lumOff val=\"{tint}\"/>");
+    }
+    xml.push_str(alpha);
+    xml.push_str("</a:schemeClr>");
+    Some(xml)
 }
 
 /// One drawing object to write.
@@ -1653,7 +1719,7 @@ fn link_into(s: &mut String, start: usize, o: &Obj<'_>, links: &HashMap<u32, Str
 /// control's anchor. The VML shape number `n` is normally also the DrawingML id, unless a kept
 /// anchor already owns that id. `compatExt` always links the two, regardless of the drawing id.
 fn write_stand_in(s: &mut String, sheet: &Sheet, c: &FormControl, id: u64, n: u64) {
-    let (open, close) = anchor_open(sheet, &c.anchor);
+    let (open, close) = sheet.control_placement(c.id, c.anchor).map_or_else(|| anchor_open(sheet, &c.anchor), source_anchor_open);
     let _ = write!(
         s,
         "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\">{open}<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"{}\" hidden=\"1\"><a:extLst><a:ext uri=\"{{63B3BB69-23CF-44E3-9099-C40C66FF867C}}\"><a14:compatExt spid=\"_x0000_s{n}\"/></a:ext></a:extLst></xdr:cNvPr><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr bwMode=\"auto\"><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></xdr:spPr></xdr:sp><xdr:clientData fPrintsWithSheet=\"{}\"/>{close}</mc:Choice><mc:Fallback/></mc:AlternateContent>",
@@ -1715,7 +1781,7 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
             write_equation(s, sh, (id, &object_name("Equation")), theme, transform);
         }
         Obj::Shape(sh) => {
-            if let Some(xml) = ink::write(sh, theme, (id, name), transform) {
+            if let Some(xml) = ink::write(sh, (id, name), transform) {
                 s.push_str(&xml);
                 return;
             }
@@ -1736,34 +1802,47 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
                 if tx { " txBox=\"1\"" } else { "" },
                 xfrm("a:xfrm", transform)
             );
-            if let Some(c) = srgb(&sh.fill, theme) {
+            if let Some(c) = shape_color(sh.fill) {
                 let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
             }
-            let line_c = srgb(&sh.line, theme);
-            if sh.format.no_line {
-                s.push_str("<a:ln><a:noFill/></a:ln>");
-            } else if line_c.is_some() || sh.kind == ShapeKind::Arrow {
-                s.push_str("<a:ln w=\"9525\">");
-                match line_c {
-                    Some(c) => {
-                        let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
+            let line_c = shape_color(sh.line);
+            if sh.format.no_line || line_c.is_some() || sh.kind == ShapeKind::Arrow {
+                if sh.format.no_line {
+                    s.push_str("<a:ln><a:noFill/>");
+                } else {
+                    s.push_str("<a:ln w=\"9525\">");
+                    // An automatic arrow outline stays explicit black, as before X101: without the
+                    // source's style reference (`lnRef`), an outline with no fill may not be drawn.
+                    match line_c {
+                        Some(c) => {
+                            let _ = write!(s, "<a:solidFill>{c}</a:solidFill>");
+                        }
+                        None => s.push_str("<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"),
                     }
-                    None => s.push_str("<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"),
                 }
-                if sh.kind == ShapeKind::Arrow {
+                if sh.kind == ShapeKind::Arrow && !sh.format.no_line {
                     s.push_str("<a:tailEnd type=\"triangle\"/>");
                 }
                 s.push_str("</a:ln>");
             }
             s.push_str("</xdr:spPr>");
-            // A WordArt with no text still writes its body, which carries the WordArt marker.
-            if !sh.text.is_empty() || sh.kind == ShapeKind::WordArt {
-                let f = &sh.format;
+            // An empty paragraph can still carry body and paragraph formatting (and WordArt
+            // needs its text warp even with no text).
+            let f = &sh.format;
+            let (rpr_attrs, rpr_body) = run_props(f);
+            if !sh.text.is_empty()
+                || sh.kind == ShapeKind::WordArt
+                || f.anchor.is_some()
+                || f.align.is_some()
+                || f.rtl
+                || f.left_indent != 0.0
+                || !rpr_attrs.is_empty()
+                || !rpr_body.is_empty()
+            {
                 let anchor = match f.anchor {
                     Some(ShapeTextAnchor::Top) => " anchor=\"t\"",
                     Some(ShapeTextAnchor::Middle) => " anchor=\"ctr\"",
                     Some(ShapeTextAnchor::Bottom) => " anchor=\"b\"",
-                    None if sh.kind == ShapeKind::TextBox => " anchor=\"t\"",
                     None => "",
                 };
                 if sh.kind == ShapeKind::WordArt {
@@ -1788,10 +1867,14 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
                     String::new()
                 };
                 let ppr = if algn.is_empty() && rtl.is_empty() && mar_l.is_empty() { String::new() } else { format!("<a:pPr{algn}{rtl}{mar_l}/>") };
-                let (rpr_attrs, rpr_body) = run_props(f, theme);
-                for line in sh.text.split('\n') {
+                let only_empty = sh.text.bytes().all(|b| b == b'\n');
+                for (i, line) in sh.text.split('\n').enumerate() {
                     if line.is_empty() {
-                        let _ = write!(s, "<a:p>{ppr}<a:endParaRPr lang=\"en-US\"{rpr_attrs}/></a:p>");
+                        if only_empty && i == 0 && !rpr_body.is_empty() {
+                            let _ = write!(s, "<a:p>{ppr}<a:endParaRPr lang=\"en-US\"{rpr_attrs}>{rpr_body}</a:endParaRPr></a:p>");
+                        } else {
+                            let _ = write!(s, "<a:p>{ppr}<a:endParaRPr lang=\"en-US\"{rpr_attrs}/></a:p>");
+                        }
                     } else if rpr_body.is_empty() {
                         let _ = write!(s, "<a:p>{ppr}<a:r><a:rPr lang=\"en-US\"{rpr_attrs}/><a:t>{}</a:t></a:r></a:p>", esc(line));
                     } else {
@@ -1807,7 +1890,7 @@ fn write_obj(s: &mut String, theme: &Theme, o: &Obj<'_>, id: usize, name: Option
 
 /// A text run's `a:rPr` attributes (size, bold, italic) and children in schema order (outline,
 /// fill, typeface).
-fn run_props(f: &ShapeFormat, theme: &Theme) -> (String, String) {
+fn run_props(f: &ShapeFormat) -> (String, String) {
     let mut attrs = String::new();
     if let Some(sz) = f.font_size.filter(|v| v.is_finite()) {
         let _ = write!(attrs, " sz=\"{}\"", (sz.clamp(1.0, 4000.0) * 100.0).round() as u32);
@@ -1820,15 +1903,15 @@ fn run_props(f: &ShapeFormat, theme: &Theme) -> (String, String) {
     }
     let mut body = String::new();
     if let Some((c, w)) = &f.text_outline
-        && let Some(c) = srgb(c, theme)
+        && let Some(c) = shape_color(*c)
     {
         let emu = (w.clamp(0.0, 100.0) * 12700.0).round() as u32;
         let _ = write!(body, "<a:ln w=\"{emu}\"><a:solidFill>{c}</a:solidFill></a:ln>");
     }
-    if let Some(c) = f.text_color.as_ref().and_then(|c| srgb(c, theme)) {
+    if let Some(c) = f.text_color.and_then(shape_color) {
         let _ = write!(body, "<a:solidFill>{c}</a:solidFill>");
     }
-    if let Some(c) = f.text_shadow.as_ref().and_then(|c| srgb(c, theme)) {
+    if let Some(c) = f.text_shadow.and_then(shape_color) {
         let _ = write!(
             body,
             "<a:effectLst><a:outerShdw blurRad=\"38100\" dist=\"38100\" dir=\"2700000\" algn=\"tl\" rotWithShape=\"0\">{c}</a:outerShdw></a:effectLst>"

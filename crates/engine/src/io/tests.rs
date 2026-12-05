@@ -291,6 +291,59 @@ fn open_places_drawings_over_the_rows_it_fits_on_both_profiles() {
     }
 }
 
+#[test]
+fn x101_control_uses_saved_markers_after_open_fit_and_projected_markers_after_grid_edits() {
+    use crate::{DocState, Session, Trust};
+    use gridcraft_model::{AnchorMode, ControlKind, FormControl};
+    use serde_json::json;
+
+    // An insert re-anchors the sheet's objects as it shifts the rows, with or without an ordinary
+    // drawing beside the control; a row height edit inside the control drops the markers once
+    // the lines are compared.
+    for (with_shape, insert) in [(false, true), (true, true), (false, false)] {
+        let mut wb = book_with_unfitted_rows(gridcraft_model::Geometry::Legacy);
+        let sh = wb.sheet_mut(0).unwrap();
+        let anchor = gridcraft_model::Anchor { cell: CellRef::new(1, 1), dx: 3.0, dy: 4.0, width: 100.0, height: 80.0, mode: AnchorMode::MoveOnly };
+        sh.controls.push(FormControl { id: 1, kind: ControlKind::Button, anchor, ..Default::default() });
+        if with_shape {
+            sh.shapes.push(gridcraft_model::Shape {
+                id: 2,
+                kind: gridcraft_model::ShapeKind::Rectangle,
+                anchor: gridcraft_model::Anchor { cell: CellRef::new(30, 1), width: 40.0, height: 20.0, ..Default::default() },
+                fill: gridcraft_model::Color::Auto,
+                line: gridcraft_model::Color::Auto,
+                text: String::new(),
+                format: Default::default(),
+                rotation: 0.0,
+                math: Default::default(),
+            });
+        }
+        let save = |wb: &Workbook| super::save_bytes(wb, "controls.xlsx").unwrap();
+        let (opened, _) = open_bytes("controls.xlsx", &save(&wb)).unwrap();
+        let sh = opened.sheet(0).unwrap();
+        let original = &sh.controls[0];
+        assert!(original.anchor.height > anchor.height + 1.0, "the far marker follows the rows fitted on open");
+        let (back, _) = open_bytes("controls.xlsx", &save(&opened)).unwrap();
+        assert_eq!(back.sheet(0).unwrap().controls[0].anchor, original.anchor);
+
+        let mut session = Session::new();
+        session.add_document(DocState::from_saved(opened, None, "Control".into(), Trust::FromFile));
+        let held = session.doc().unwrap().wb.sheet(0).unwrap();
+        assert_eq!(held.control_files.len(), 1, "the opened document holds the control's file markers");
+        assert_eq!(held.drawing_files.is_empty(), !with_shape);
+        let edit = if insert { ("home.insertRows", json!({"rows": "1:1"})) } else { ("home.rowHeight", json!({"rows": "3:3", "height": 60})) };
+        session.execute(edit.0, edit.1).unwrap();
+        let edited = &session.doc().unwrap().wb;
+        let sh = edited.sheet(0).unwrap();
+        let moved = &sh.controls[0];
+        assert_eq!(moved.anchor.cell.row, anchor.cell.row + u32::from(insert));
+        assert!(!sh.control_files.contains_key(&moved.id), "with_shape {with_shape}, insert {insert}");
+        let (reopened, _) = open_bytes("controls.xlsx", &save(edited)).unwrap();
+        let reopened = reopened.sheet(0).unwrap().controls[0].anchor;
+        assert_eq!((reopened.cell, reopened.height.round()), (moved.anchor.cell, moved.anchor.height.round()));
+    }
+}
+
 /// A group read with its placement moves and sizes with it on open, members included, and its
 /// file transform still describes it.
 #[test]

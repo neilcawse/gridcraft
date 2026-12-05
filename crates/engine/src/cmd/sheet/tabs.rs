@@ -317,7 +317,14 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                 t.xlsx_name = None;
                 retargets.push((std::mem::replace(&mut t.name, name), t.name.clone()));
             }
-            sh.controls.iter_mut().for_each(|o| o.id = fresh());
+            let mut control_files = std::mem::take(&mut sh.control_files);
+            for c in &mut sh.controls {
+                let old = c.id;
+                c.id = fresh();
+                if let Some(file) = control_files.remove(&old) {
+                    sh.control_files.insert(c.id, file);
+                }
+            }
             let at = to.min(n);
             // The copy gets its own copies of the sheet's names, referring to the copy, and of
             // the workbook's names that refer to the sheet (`Data (2)!Global` beside workbook

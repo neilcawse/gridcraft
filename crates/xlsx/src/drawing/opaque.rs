@@ -54,7 +54,7 @@ fn kind<'a>(e: &'a El, external_images: &HashSet<&str>) -> Option<Kind<'a>> {
 }
 
 pub(super) struct Reader<'a> {
-    kept: &'a mut KeptReader,
+    pub(super) kept: &'a mut KeptReader,
     pub(super) owner: &'a str,
     pub(super) model_rels: &'a [Rel],
     external_images: HashSet<&'a str>,

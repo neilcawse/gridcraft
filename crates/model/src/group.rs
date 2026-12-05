@@ -302,6 +302,7 @@ impl Sheet {
         let mut files = std::mem::take(&mut self.drawing_files);
         files.retain(|&r, f| self.raw_drawing_anchor(r) == Some(f.anchor));
         self.drawing_files = files;
+        self.discard_stale_control_files();
         let changed: Vec<_> =
             self.groups.iter().filter(|g| g.file.as_ref().is_some_and(|f| !f.edited) && !self.source_layout_group(g)).map(|g| g.id).collect();
         for id in changed {

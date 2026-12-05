@@ -348,6 +348,30 @@ impl Sheet {
         self.drawing_files.get(&r).filter(|file| file.anchor == anchor).map(|file| &file.placement)
     }
 
+    /// Control anchors impose the same nonnegative marker bounds as ordinary drawings, and
+    /// keep the editable control size within the range the control UI can handle.
+    pub fn control_anchor(placement: &DrawingPlacement, sheet: &Self) -> Anchor {
+        let mut a = placement.anchor(sheet);
+        a.width = a.width.clamp(1.0, 10_000.0);
+        a.height = a.height.clamp(1.0, 10_000.0);
+        a
+    }
+
+    pub fn control_placement(&self, id: u32, anchor: Anchor) -> Option<&DrawingPlacement> {
+        let file = self.control_files.get(&id)?;
+        (file.anchor == anchor && Self::control_anchor(&file.placement, self) == anchor).then_some(&file.placement)
+    }
+
+    pub fn discard_stale_control_files(&mut self) {
+        if self.control_files.is_empty() {
+            return;
+        }
+        let mut files = std::mem::take(&mut self.control_files);
+        let anchors: HashMap<_, _> = self.controls.iter().map(|c| (c.id, c.anchor)).collect();
+        files.retain(|id, file| anchors.get(id) == Some(&file.anchor) && Self::control_anchor(&file.placement, self) == file.anchor);
+        self.control_files = files;
+    }
+
     /// Re-places floating objects after row heights or column widths changed from `before`'s
     /// (any sheet holding the old lines), each by its anchor mode: "move and size with cells"
     /// keeps both corners on their cells, "move but don't size" keeps its size, "don't move or
@@ -438,7 +462,25 @@ impl Sheet {
                 file.anchor = next;
             }
         }
-        self.follow_line_sizes(before, &|o| matches!(o, FloatingRef::Drawing(r) if files.contains(&r)));
+        let mut placed_controls = HashSet::new();
+        if !self.control_files.is_empty() {
+            for i in 0..self.controls.len() {
+                let c = &self.controls[i];
+                let id = c.id;
+                if let Some(file) = self.control_files.get(&id).filter(|f| f.anchor == c.anchor) {
+                    let anchor = Self::control_anchor(&file.placement, self);
+                    self.controls[i].anchor = anchor;
+                    if let Some(file) = self.control_files.get_mut(&id) {
+                        file.anchor = anchor;
+                    }
+                    placed_controls.insert(id);
+                }
+            }
+        }
+        self.follow_line_sizes(before, &|o| match o {
+            FloatingRef::Drawing(r) => files.contains(&r),
+            FloatingRef::Control(id) => placed_controls.contains(&id),
+        });
     }
 
     /// Records group `id`'s current anchors, and those of the groups inside it, as their file
