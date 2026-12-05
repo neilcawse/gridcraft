@@ -21,12 +21,15 @@ use crate::pivot_calc::CalcSet;
 
 #[cfg(test)]
 mod binding_tests;
+mod cached;
 mod charts;
 mod compute;
 mod items;
 mod output;
 mod style;
 
+#[cfg(test)]
+pub use cached::SCENARIO_REFRESH;
 pub use charts::{chart_link, chart_series, clear_output, links_to, parse_chart_link};
 use compute::compute_from;
 pub use compute::{NOT_A_VALUE_CELL, detail_cells, detail_records};
@@ -52,11 +55,21 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 
 // ---------------------------------------------------------------- source
 
+/// Where a source list's records come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceAt {
+    /// The `range` (header row included) of the `sheet`th sheet.
+    Sheet { sheet: usize, range: RangeRef },
+    /// A consolidation's ranges, read now.
+    Ranges,
+    /// The PivotTable's cached records (consolidation ranges or scenarios).
+    Cache,
+}
+
 /// The source list: header names, per-column number formats and the records.
 #[derive(Clone, Debug)]
 pub struct Source {
-    pub sheet: usize,
-    pub range: RangeRef,
+    pub at: SourceAt,
     pub headers: Vec<String>,
     pub formats: Vec<NumFmt>,
     /// Every non-blank value in the column is a number.
@@ -64,7 +77,7 @@ pub struct Source {
     /// Numeric with a date number format.
     pub dates: Vec<bool>,
     pub rows: Vec<Vec<Value>>,
-    /// The sheet row of each record (blank rows are skipped).
+    /// The sheet row of each record (blank rows are skipped); empty for records not on a sheet.
     pub record_rows: Vec<u32>,
 }
 
@@ -79,12 +92,14 @@ impl Source {
     /// Per record: the column's cell is a number whose own format is a date (Excel caches such
     /// a number as `<d>` and sorts it after errors), and no cell of the column holds that number
     /// with a non-date format: a number in any General cell is a number item, whatever the row
-    /// order or report filter. Looks up each distinct style once.
+    /// order or report filter. Looks up each distinct style once. All false for records that
+    /// aren't on a sheet.
     pub fn date_cells(&self, wb: &Workbook, col: usize) -> Vec<bool> {
-        let (Some(sh), Ok(off)) = (wb.sheet(self.sheet), u32::try_from(col)) else {
+        let SourceAt::Sheet { sheet, range } = self.at else { return vec![false; self.rows.len()] };
+        let (Some(sh), Ok(off)) = (wb.sheet(sheet), u32::try_from(col)) else {
             return vec![false; self.rows.len()];
         };
-        let c = self.range.start.col + off;
+        let c = range.start.col + off;
         let mut memo: HashMap<StyleId, bool> = HashMap::new();
         let mut dates: Vec<bool> = self
             .rows
@@ -206,8 +221,16 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
     read_range(wb, resolve_source(wb, text, default_sheet)?)
 }
 
-/// Reads the source list of `pt`, a PivotTable on the `host`th sheet ([`resolve_pivot`]).
+/// Reads the source list of `pt`, a PivotTable on the `host`th sheet ([`resolve_pivot`]), or, for
+/// one made from consolidation ranges or scenarios, its records ([`cached`]).
 pub fn read_pivot_source(wb: &Workbook, pt: &PivotTable, host: usize) -> Result<Source, String> {
+    pivot_source(wb, pt, host, false)
+}
+
+fn pivot_source(wb: &Workbook, pt: &PivotTable, host: usize, reload: bool) -> Result<Source, String> {
+    if let Some(c) = &pt.cached {
+        return cached::cached_source(wb, host, c, reload);
+    }
     read_range(wb, resolve_pivot(wb, pt, host)?)
 }
 
@@ -274,7 +297,7 @@ fn read_range(wb: &Workbook, (si, r): (usize, RangeRef)) -> Result<Source, Strin
         *n = *n && *a;
     }
     let dates = numeric.iter().zip(formats.iter()).map(|(n, f)| *n && crate::display::parsed(f.as_str()).is_date()).collect();
-    Ok(Source { sheet: si, range: r, headers, formats, numeric, dates, rows, record_rows })
+    Ok(Source { at: SourceAt::Sheet { sheet: si, range: r }, headers, formats, numeric, dates, rows, record_rows })
 }
 
 /// Computes a PivotTable report from the workbook.
@@ -286,8 +309,23 @@ pub fn compute(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize) -> Result<Out
 /// Recomputes a pivot and writes its report. With `replace` false, refuses when the target area
 /// holds other data. Returns the written area.
 pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<RangeRef, String> {
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
+    let src = read_pivot_source(wb, pt, sheet)?;
+    render_report(wb, sheet, idx, replace, src)
+}
+
+/// Explicit Refresh (as opposed to re-rendering after a layout edit).
+pub(crate) fn reload(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Result<usize, String> {
+    let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).ok_or("There's no such PivotTable.")?;
+    let src = pivot_source(wb, pt, sheet, true)?;
+    let count = src.rows.len();
+    render_report(wb, sheet, idx, replace, src)?;
+    Ok(count)
+}
+
+pub(crate) fn render_report(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool, src: Source) -> Result<RangeRef, String> {
     let pt = wb.sheet(sheet).and_then(|s| s.pivots.get(idx)).cloned().ok_or("There's no such PivotTable.")?;
-    let out = compute(wb, &pt, sheet)?;
+    let out = compute_from(wb, &pt, &src, None)?;
     let h = out.height().max(1);
     let w = out.width.max(1);
     let k = out.body_offset;
@@ -308,10 +346,12 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     if sh.is_protected() {
         return Err("The cell or chart you're trying to change is on a protected sheet.".into());
     }
-    if let Ok((ssi, sr)) = resolve_pivot(wb, &pt, sheet)
-        && ssi == sheet
-        && sr.intersects(&area)
-    {
+    // The source (a consolidation's ranges) may not be under the report.
+    let overlaps = |(ssi, sr): (usize, RangeRef)| ssi == sheet && sr.intersects(&area);
+    if match &pt.cached {
+        None => resolve_pivot(wb, &pt, sheet).is_ok_and(overlaps),
+        Some(_) => pt.consolidation_ranges().iter().any(|r| resolve_source(wb, &r.source, sheet).is_ok_and(overlaps)),
+    } {
         return Err("The PivotTable report can't overlap its source data. Choose a different location.".into());
     }
     if sh.tables.iter().any(|t| t.range.intersects(&area)) {
@@ -402,6 +442,11 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     if let Some(p) = shm.pivots.get_mut(idx) {
         p.last_range = Some(area);
         p.style_grid = PivotStyleGrid(Some(std::sync::Arc::new(style_layout)));
+        if src.at == SourceAt::Ranges
+            && let Some(c) = p.cached.as_mut()
+        {
+            c.set_records(src.rows);
+        }
     }
     charts::rebind_charts(wb, &pt, &sheet_name, sheet, origin, &out, label_formats);
     // The index of the new report; its lookup hash is built on the first GETPIVOTDATA.

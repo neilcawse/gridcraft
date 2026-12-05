@@ -24,6 +24,11 @@ pub fn pivot_cell_style(wb: &Workbook, sh: &Sheet, pt: &PivotTable, c: CellRef) 
 /// or when `c` lies outside the PivotTable's styled areas (such as the blank row between page
 /// filters and the body).
 pub(crate) fn resolve_pivot_layer(pt: &PivotTable, c: CellRef) -> Option<Style> {
+    // Opening a cached scenario or consolidation report keeps the sheet's stored appearance.
+    // A successful render installs a fresh layout and enables the regular PivotTable style layer.
+    if pt.cached.is_some() && pt.style_grid.0.is_none() {
+        return None;
+    }
     if pt.style.is_empty() && pt.custom_style.0.is_none() {
         return None;
     }

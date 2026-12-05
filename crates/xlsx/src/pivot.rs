@@ -9,6 +9,13 @@
 //! A PivotTable whose cache can't be rebuilt from the model (a source in another workbook, or a
 //! defined name) goes back as the file had it while it is unchanged (`passthrough::pivots`).
 //!
+//! Consolidation ranges and scenarios (`cacheSource type="consolidation"` / `"scenario"`): the
+//! model holds the cache ([`gridcraft_model::PivotCachedSource`]), and it is written back as is:
+//! the source (each range's `ref`/`sheet` or `name` after any structural edit), the fields with
+//! their shared items in the model's order, and any saved records. `refreshOnLoad` follows the
+//! file, as do the cache options and field formats. GridCraft leaves the stored report cells and
+//! their styles alone when it opens the file, regardless of the flag.
+//!
 //! Distinct Count: SpreadsheetML's subtotal list has no distinct count (Excel has one only for
 //! PivotTables on its Data Model, whose binary model part we don't write). Such a value field is
 //! written as `subtotal="count"` with a GridCraft `extLst` marker ([`EXT_GC_DATA_FIELD`]) that
@@ -69,7 +76,7 @@ pub struct PivotPartsIn {
 /// Largest source block scanned for a cache (cells); bigger sources are not written.
 const MAX_SOURCE_CELLS: u64 = 10_000_000;
 /// Largest records snapshot written (cells); bigger caches are written without records.
-const MAX_RECORD_CELLS: u64 = 2_000_000;
+const MAX_RECORD_CELLS: u64 = gridcraft_model::MAX_PIVOT_CACHE_RECORD_CELLS;
 /// Most shared items kept per field (Excel's limit is 1,048,576 unique items).
 const MAX_ITEMS: usize = 1_048_576;
 /// Most cache fields read.

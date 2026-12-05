@@ -231,8 +231,11 @@ impl Walk<'_> {
             unanchored(&spark.source);
         }
         for pivot in &sh.pivots {
-            if wb.table(pivot.source.trim().trim_start_matches('=')).is_none() {
-                unanchored(&pivot.source);
+            let ranges = pivot.consolidation_ranges().iter().map(|r| &r.source);
+            for source in std::iter::once(&pivot.source).chain(ranges) {
+                if wb.table(source.trim().trim_start_matches('=')).is_none() {
+                    unanchored(source);
+                }
             }
         }
     }

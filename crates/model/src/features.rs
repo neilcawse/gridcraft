@@ -10,10 +10,11 @@ mod pivot;
 mod print;
 
 pub use pivot::{
-    Binding, BindingKind, PIVOT_INDEXER, PivotCacheId, PivotCalcField, PivotColRole, PivotCustomStyle, PivotDataCell, PivotDateGroup, PivotField,
-    PivotFilter, PivotFunc, PivotIndexError, PivotIndexer, PivotItemRef, PivotLayout, PivotLookup, PivotRowRole, PivotScopeItem, PivotShowAs,
-    PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, SourceBinding, WorksheetSourceAttrs,
-    X14CacheId, pivot_key,
+    Binding, BindingKind, MAX_PIVOT_CACHE_RECORD_CELLS, PIVOT_INDEXER, PivotCacheField, PivotCacheId, PivotCacheKind, PivotCacheOptions,
+    PivotCachedSource, PivotCalcField, PivotColRole, PivotConsolidation, PivotCustomStyle, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
+    PivotFunc, PivotIndexError, PivotIndexer, PivotItemRef, PivotLayout, PivotLookup, PivotRangeSet, PivotRowRole, PivotScopeItem, PivotSharedItems,
+    PivotShowAs, PivotSort, PivotStyleElement, PivotStyleGrid, PivotStyleLayout, PivotStyleOptions, PivotTable, PivotValue, SourceBinding,
+    WorksheetSourceAttrs, X14CacheId, pivot_key,
 };
 pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 
