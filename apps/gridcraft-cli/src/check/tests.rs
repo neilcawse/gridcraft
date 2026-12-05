@@ -94,6 +94,25 @@ fn book(cells: &[(&str, &str, Value)]) -> Workbook {
     wb
 }
 
+#[test]
+fn round_trip_diff_does_not_equate_distinct_absolute_shifts() {
+    let shared_book = |text| {
+        let base = Arc::new(gridcraft_engine::formula::parse(text).unwrap());
+        let mut wb = Workbook::new();
+        let sheet = wb.sheet_mut(0).unwrap();
+        for (cell, dr) in [("B1", -2), ("B2", -1)] {
+            sheet.set_cell(at(cell), Cell::formula(Formula::from_shared(Arc::clone(&base), dr, 0)));
+        }
+        wb
+    };
+    let a = shared_book("A1");
+    let b = shared_book("A2");
+    let categories = fidelity::diff_workbooks(&a, &b, &Options::default());
+    let formulas = categories.iter().find(|c| c.name == "formulas").unwrap();
+    assert_eq!(formulas.diffs, 1);
+    assert!(formulas.examples[0].ends_with("!B2: =#REF! → =A1"), "{formulas:?}");
+}
+
 fn check(wb: &Workbook, opts: &Options) -> FileReport {
     let bytes = gridcraft_engine::io::save_bytes(wb, "t.xlsx").unwrap();
     check_bytes("t.xlsx", &bytes, opts)
@@ -1333,7 +1352,7 @@ fn slicers_compare_binding_and_selection_by_name() {
     sh.slicers.push(slicer(
         "Region",
         SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into(), id: None }],
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: Default::default(),
@@ -1437,7 +1456,7 @@ fn pivot_slicer_compares_each_targets_cache_field_selection() {
     sh.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: ["First", "Second"].map(|name| SlicerPivot { sheet: "Sheet1".into(), name: name.into() }).into(),
+            pivots: ["First", "Second"].map(|name| SlicerPivot { sheet: "Sheet1".into(), name: name.into(), id: None }).into(),
             field: "Region".into(),
             sort: Default::default(),
             cross_filter: Default::default(),
@@ -1502,7 +1521,7 @@ fn pivot_slicer_reports_numeric_selection_changed_by_cache_rebuild() {
     sh.slicers.push(Slicer {
         id: 1,
         source: SlicerSource::Pivot {
-            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+            pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into(), id: None }],
             field: "Amount".into(),
             sort: Default::default(),
             cross_filter: Default::default(),
@@ -1566,7 +1585,7 @@ fn pivot_slicer_selection_differs_exactly_when_the_tiles_do() {
         sh.slicers.push(Slicer {
             id: 1,
             source: SlicerSource::Pivot {
-                pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into() }],
+                pivots: vec![SlicerPivot { sheet: "Sheet1".into(), name: "PT".into(), id: None }],
                 field: "Amount".into(),
                 sort: Default::default(),
                 cross_filter: Default::default(),
@@ -2617,7 +2636,15 @@ fn with_table(cells: &[(&str, &str, Value)], columns: &[&str]) -> Workbook {
         totals_row: false,
         columns: columns
             .iter()
-            .map(|n| TableColumn { name: (*n).into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None })
+            .map(|n| TableColumn {
+                name: (*n).into(),
+                totals: TotalsFn::None,
+                totals_label: None,
+                formula: None,
+                unique_name: None,
+                query_field_id: None,
+                xml: None,
+            })
             .collect(),
         style: String::new(),
         banded_rows: false,
@@ -2628,6 +2655,7 @@ fn with_table(cells: &[(&str, &str, Value)], columns: &[&str]) -> Workbook {
         filter: Vec::new(),
         table_type: None,
         connection_id: None,
+        query_table: None,
         uid: Default::default(),
     });
     wb

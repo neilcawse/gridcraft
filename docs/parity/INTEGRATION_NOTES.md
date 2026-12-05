@@ -1536,3 +1536,20 @@ Extra BIFF streams in the outer container do not contribute producer or calculat
 - **Sheet lifecycle (`engine`).** Sheet copy remaps object IDs, group and order keys, with new package part names on save. Sheet deletion removes the objects and their package closure. Sharing immutable bytes in memory does not share destination part names.
 - **GridCraft JSON.** Opaque drawings and their package data are not read or written, like other kept XLSX content. Groups still work with their surviving members; writing XLSX skips references to the drawings JSON dropped.
 - **Regression checks.** Exercise a grouped diagram among editable objects, relationship ID pressure, the diagram backlink, anchor edits, a group laid out again around a diagram member, repeated save/reopen, and sheet copy/delete. Follow relationships rather than assuming writer-generated part names. Exercise a link-only picture separately, including the preserved external target and the absence of an embedded copy, a Strict diagram, and a dropped diagram's read allowance.
+
+## GeoSheet: IT-38579 on `parity-0.20.0-r1`
+
+- PivotTable slicers keep regional display labels and stable stored keys. They fold Unicode case without trimming significant spaces. Off-axis slicers use hidden filters; filtering does not add a visible report-filter row. Expanding a filtered report still requires consent if it would overwrite adjacent data.
+- XLSX saving retains original cache and source-name bindings where possible. Rebuilt PivotTables get unique workbook names as needed; charts and slicers keep their links. Date fields with blanks are not exported as Excel range groups because those groups would be invalid; their grouped layout and selections do not round-trip in XLSX.
+- CSV paste counts the blank fields and rows it will replace, excluding a `sep=` directive, while retaining the existing typed import and date rules.
+
+## Wave 10: parity, IT-38579 and current upstream
+
+The integration keeps both Wave 9 (`9324776b`) and the IT-38579 parity branch (`f0b98a6b`), followed by upstream `fe6195d2`. Neither source history is rewritten.
+
+- `crates/calc/src/{recalc/pass_host,trimrange}.rs`: use upstream's sparse nonempty bounds for local ranges without interpreting linked sheets as local storage. Linked and unsupported hosts retain the value-scan path. The Wave 9 pivot memo and whole-column fast paths remain.
+- `crates/chart/src/render/legend.rs` and `crates/ui-egui/src/chartview.rs`: Pareto uses the upstream translated cumulative label without bypassing the fork's swatch fill/outline handling. Screen charts keep their frame cache, and a language change invalidates the translated primitives.
+- `crates/model/src/features.rs` and `crates/engine/src/cmd/{forecast,insert/table}.rs`: table query metadata and application-local table identity are independent. A newly created table starts without a query; importing a query does not make its underlying connection refreshable.
+- `crates/engine/src/cmd/print.rs` and `crates/ui-egui/src/grid/show.rs`: keep the Wave 9 print inset and page bounds while adopting upstream's page-break overlay. The overlay is a sheet-view setting, not a change to the saved workbook's pagination.
+- `crates/xlsx/src/{read,sheet_read,xml}.rs`: keep bounded recovery and streaming, rich text and metadata, and upstream XML entry limits and diagnostics. Shared-formula locations continue to use the shifted formula's range shape, and shared groups keep monotonic IDs on save.
+- `crates/xlsx/src/{sheet_read/parts,sheet_write/parts,tables}.rs`: model supported query fields so column order and field removals stay aligned. Preserve nonsequential source IDs when the query can still be saved intact; don't replay malformed queries or queries that lose bound columns when their table rectangle contracts.

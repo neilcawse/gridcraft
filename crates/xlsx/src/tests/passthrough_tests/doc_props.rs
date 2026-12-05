@@ -180,7 +180,7 @@ fn expanded_children(xml: &str) -> Vec<(String, String, String)> {
                 continue;
             }
             Event::Text(t) if depth == 2 => {
-                out.last_mut().unwrap().2.push_str(&t.decode().unwrap());
+                out.last_mut().unwrap().2.push_str(t);
                 continue;
             }
             _ => continue,
@@ -188,10 +188,10 @@ fn expanded_children(xml: &str) -> Vec<(String, String, String)> {
         if depth == 1 {
             let (ns, local) = reader.resolver().resolve_element(e.name());
             let ns = match ns {
-                ResolveResult::Bound(n) => String::from_utf8_lossy(n.as_ref()).into_owned(),
+                ResolveResult::Bound(n) => n.as_ref().to_string(),
                 _ => String::new(),
             };
-            out.push((ns, String::from_utf8_lossy(local.as_ref()).into_owned(), String::new()));
+            out.push((ns, local.as_ref().to_string(), String::new()));
         }
         if !empty {
             depth += 1;

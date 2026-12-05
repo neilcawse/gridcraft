@@ -130,10 +130,11 @@ pub(crate) struct PagePaintInput<'a> {
     pub(crate) selection: &'a gridcraft_engine::Selection,
     pub(crate) outline: Rect,
     pub(crate) tokens: &'a Tokens,
+    pub(crate) pivot_buttons: &'a grid::pivot_buttons::Buttons<'a>,
 }
 
 pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<grid::PaneQuad> {
-    let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t } = input;
+    let PagePaintInput { app, painter: p, geo, workbook: wb, sheet_index: si, sheet: sh, selection: sel, outline, tokens: t, pivot_buttons } = input;
     let mut quads = Vec::new();
     let Some(pg) = geo.paper.clone() else { return quads };
     p.rect_filled(geo.cells, 0.0, t.desk);
@@ -173,6 +174,7 @@ pub(crate) fn paint_pages(input: PagePaintInput<'_>, cf: &mut CfCache) -> Vec<gr
             cols,
             cf,
             tokens: t,
+            pivot_buttons,
             active_row,
         });
         if !pg.is_data_page(i, j) {
@@ -390,6 +392,9 @@ pub fn begin(app: &mut SheetApp, sheet: usize, sh: &Sheet, page: (usize, usize),
     if app.grid.hf_edit.is_some() {
         commit(app);
     }
+    if app.editor.is_some() && app.function_arguments_open() {
+        return;
+    }
     // A cell being edited is entered first, as when clicking another cell.
     if app.editor.is_some() && !app.commit_edit(0, 0, false, false) {
         return;
@@ -556,10 +561,10 @@ pub(crate) fn paint_rulers(app: &SheetApp, p: &Painter, outer: Rect, geo: &Geo, 
         return;
     }
     let metric = metric(app);
-    // Screen points per ruler unit along the page's width and height, and how many units apart
-    // their numbers are: an inch is 72 points of paper, each axis converting at its own rate.
+    // Screen points per ruler unit and label interval, computed once per axis. Each inch is
+    // 72 points of paper, converted using the same layout scale as the margin handles.
     let scale_of = |horizontal: bool| {
-        let inch = pt_per_unit(&pg, horizontal).map_or(0.0, |k| (72.0 / k) as f32 * geo.z);
+        let inch = pt_per_unit(&pg, horizontal).map_or(96.0 / pg.scale.clamp(0.1, 4.0), |k| (72.0 / k) as f32) * geo.z;
         let unit = if metric { inch / 2.54 } else { inch };
         (unit, ((22.0 / unit).ceil() as usize).max(1))
     };
@@ -1001,5 +1006,23 @@ mod tests {
         assert_eq!(margin_from_drag(Edge::Top, 300.0, A4, [0.7, 0.7, 0.75, 0.75, -5.0, f32::INFINITY]), Some(4.17));
         assert_eq!(margin_from_drag(Edge::Header, f64::NAN, A4, m), None);
         assert!(margin_from_drag(Edge::Footer, 10.0, A4, [0.0, 0.0, 1e9, 1e9, 0.3, 1e9]).is_some_and(|v| (0.0..=11.7).contains(&v)));
+    }
+
+    #[test]
+    fn per_axis_pt_per_unit_round_trips_horizontal_and_vertical_margins() {
+        let wb = Workbook::new();
+        let sh = wb.sheet(0).unwrap();
+        let m = [sh.print.margins[0], sh.print.margins[1], sh.print.margins[2], sh.print.margins[3], sh.print.margins[4], sh.print.margins[5]];
+        let pg = PageGrid::build(&wb, 0, 10, 10).unwrap();
+        let kx = pt_per_unit(&pg, true).unwrap();
+        let ky = pt_per_unit(&pg, false).unwrap();
+        assert!((kx - ky).abs() > 0.01, "expected distinct horizontal ({kx}) and vertical ({ky}) scales");
+        // Dragging each edge to its own current layout position must round-trip with zero drift.
+        assert_eq!(margin_from_drag(Edge::Left, pg.margins[0] * kx, pg.paper_pt, m), Some((m[0] * 100.0).round() / 100.0));
+        assert_eq!(margin_from_drag(Edge::Right, (pg.page_w - pg.margins[1]) * kx, pg.paper_pt, m), Some((m[1] * 100.0).round() / 100.0));
+        assert_eq!(margin_from_drag(Edge::Top, pg.margins[2] * ky, pg.paper_pt, m), Some((m[2] * 100.0).round() / 100.0));
+        assert_eq!(margin_from_drag(Edge::Bottom, (pg.page_h - pg.margins[3]) * ky, pg.paper_pt, m), Some((m[3] * 100.0).round() / 100.0));
+        assert_eq!(margin_from_drag(Edge::Header, pg.margins[4] * ky, pg.paper_pt, m), Some((m[4] * 100.0).round() / 100.0));
+        assert_eq!(margin_from_drag(Edge::Footer, (pg.page_h - pg.margins[5]) * ky, pg.paper_pt, m), Some((m[5] * 100.0).round() / 100.0));
     }
 }

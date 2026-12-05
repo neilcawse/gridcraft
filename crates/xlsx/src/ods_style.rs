@@ -63,7 +63,7 @@ enum Ns {
 
 fn ns_of(ns: &ResolveResult<'_>) -> Ns {
     let ResolveResult::Bound(n) = ns else { return Ns::Other };
-    match n.as_ref() {
+    match n.as_ref().as_bytes() {
         STYLE => Ns::Style,
         FO => Ns::Fo,
         NUMBER => Ns::Number,
@@ -86,8 +86,8 @@ fn openformula_condition<'c>(reader: &mut NsReader<&[u8]>, condition: &'c str) -
         return Some(condition);
     };
     let qname = format!("{}:c", prefix.trim_start());
-    let (ns, _) = reader.resolver_mut().resolve_attribute(QName(qname.as_bytes()));
-    matches!(ns, ResolveResult::Bound(n) if n.as_ref() == OF).then_some(rest)
+    let (ns, _) = reader.resolver_mut().resolve_attribute(QName(&qname));
+    matches!(ns, ResolveResult::Bound(n) if n.as_ref().as_bytes() == OF).then_some(rest)
 }
 
 /// An XML name without a colon (simplified to letters, digits, `_`, `-` and `.`), as a
@@ -114,7 +114,7 @@ impl Attrs {
             if value.len() > MAX_PART_TEXT * 64 {
                 return Err(IoError::TooLarge("ODS style attribute exceeds 64 KiB".into()));
             }
-            out.push((ns, local.as_ref().to_vec(), value.into_owned()));
+            out.push((ns, local.as_ref().as_bytes().to_vec(), value.into_owned()));
         }
         Ok(Self(out))
     }
@@ -595,13 +595,13 @@ impl Styles {
     pub(crate) fn start(&mut self, reader: &mut NsReader<&[u8]>, e: &BytesStart<'_>, depth: usize, origin: Origin) -> Result<(), IoError> {
         let (ns, name) = reader.resolver_mut().resolve_element(e.name());
         let ns = ns_of(&ns);
-        let local = name.as_ref().to_vec();
+        let local = name.as_ref().as_bytes();
         let Some((open_depth, _)) = &self.open else {
-            return self.top(reader, e, depth, origin, ns, &local);
+            return self.top(reader, e, depth, origin, ns, local);
         };
         let child = depth == open_depth + 1;
         let a = Attrs::read(reader, e)?;
-        match (&mut self.open, ns, local.as_slice()) {
+        match (&mut self.open, ns, local) {
             (Some((_, Open::Cell { def, .. } | Open::Default(def))), Ns::Style, b"table-cell-properties") if child => def.table_cell_properties(&a),
             (Some((_, Open::Cell { def, .. } | Open::Default(def))), Ns::Style, b"paragraph-properties") if child => def.paragraph_properties(&a),
             (Some((_, Open::Cell { def, .. } | Open::Default(def))), Ns::Style, b"text-properties") if child => def.text_properties(&a, &self.fonts),
@@ -646,10 +646,10 @@ impl Styles {
             }
             (Some((_, Open::Data { style, .. })), _, _) if child => {
                 if style.parts.len() < MAX_PARTS
-                    && let Some(part) = data_part(ns, &local, &a)
+                    && let Some(part) = data_part(ns, local, &a)
                 {
                     style.parts.push(part);
-                    if matches!(local.as_slice(), b"text" | b"currency-symbol" | b"fill-character") {
+                    if matches!(local, b"text" | b"currency-symbol" | b"fill-character") {
                         self.text = Some((depth, false));
                     }
                 }

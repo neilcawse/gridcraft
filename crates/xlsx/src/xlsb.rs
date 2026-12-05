@@ -363,10 +363,7 @@ fn remap_workbook_external_ordinals(wb: &mut Workbook, remap: &[Option<usize>], 
             let Some(fm) = &cell.formula else { continue };
             match remap_external_formula(&fm.text(), remap) {
                 Ok(Some(rewritten)) => {
-                    let mut updated = Formula::new(&rewritten);
-                    updated.array = fm.array;
-                    updated.legacy = fm.legacy;
-                    updated.dynamic = fm.dynamic;
+                    let updated = Formula::new(&rewritten).with_array(fm.array).with_legacy(fm.legacy).with_dynamic(fm.dynamic);
                     cell.formula = Some(Arc::new(updated));
                 }
                 Ok(None) => {}

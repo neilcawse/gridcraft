@@ -5,15 +5,19 @@
 //! slicer sets each connected PivotTable's [`PivotFilter`] and refreshes the PivotTables.
 //! Creating a slicer (`insert.slicer` / `table.insertSlicer`) selects everything.
 
-use gridcraft_core::CellRef;
-use gridcraft_model::{Anchor, AnchorMode, FilterCriterion, Slicer, SlicerPivot, SlicerSource, Workbook};
+use std::collections::HashSet;
 
-use crate::pivot::{self as pv, SlicerTile};
+use gridcraft_core::{CellRef, RangeRef};
+use gridcraft_model::{Anchor, AnchorMode, FilterCriterion, PivotSort, PivotTable, Slicer, SlicerPivot, SlicerSource, Workbook};
 use serde_json::{Value as Json, json};
 
 use super::{
     CommandSpec, EngineError, Result, Session, bad, bool_param, cell_param_on, cmd, edit, f64_param, has_doc, str_param, target_sheet, u32_param,
 };
+use crate::pivot::{self as pv, SlicerTile};
+
+const SELECT_SOURCE: &str = "Select a cell inside a Table or PivotTable to insert a slicer.";
+const MISSING_PIVOT: &str = "The PivotTable for this slicer no longer exists.";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -22,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Slicer",
             ["Insert", "Filters"],
             None,
-            "{table?, column?: \"Region\", columns?: 1, at?: \"H2\", width?, height?}",
+            "{pivot?: name | id, field?: source field, table?, column?: \"Region\", columns?: 1, at?: \"H2\", width?, height?}",
             has_doc,
             insert_slicer
         ),
@@ -33,19 +37,19 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{table?, column?: \"Region\", columns?: 1, at?, width?, height?}",
             has_doc,
-            insert_slicer
+            insert_table_slicer
         ),
         cmd!(
             "slicer.toggle",
             "Toggle Slicer Value",
             [],
             None,
-            "{slicer?: id, value: \"East\", multi?: false}; for a table slicer, value matches a tile key first, then an unambiguous display label",
+            "{slicer?: id, value: \"East\", multi?: false, replace?: false}; table slicers match a key, then an unambiguous label",
             has_doc,
             slicer_toggle
         ),
-        cmd!("slicer.selectAll", "Clear Slicer Filter", [], None, "{slicer?: id}", has_doc, slicer_select_all),
-        cmd!("slicer.clear", "Clear Slicer Filter", [], None, "{slicer?: id}", has_doc, slicer_select_all),
+        cmd!("slicer.selectAll", "Clear Slicer Filter", [], None, "{slicer?: id, replace?: false}", has_doc, slicer_select_all),
+        cmd!("slicer.clear", "Clear Slicer Filter", [], None, "{slicer?: id, replace?: false}", has_doc, slicer_select_all),
         cmd!("slicer.delete", "Delete Slicer", [], None, "{slicer?: id}", has_doc, slicer_delete),
     ]
 }
@@ -100,7 +104,7 @@ pub fn slicer_items(wb: &Workbook, sheet: usize, sl: &Slicer) -> Vec<SlicerTile>
             })
             .collect(),
         SlicerSource::Pivot { pivots, field, sort, cross_filter, .. } => {
-            let Some((si, pi)) = slicer_pivots(wb, pivots).into_iter().next() else { return vec![] };
+            let Some((si, pi)) = slicer_pivots(wb, pivots).next() else { return vec![] };
             let Some(pt) = wb.sheet(si).and_then(|sh| sh.pivots.get(pi)) else { return vec![] };
             pv::slicer_tiles(wb, pt, si, field, *sort, *cross_filter)
         }
@@ -113,28 +117,48 @@ fn same_tile(a: &str, b: &str) -> bool {
 }
 
 /// The connected PivotTables that exist, as (sheet, index).
-pub fn slicer_pivots(wb: &Workbook, pivots: &[SlicerPivot]) -> Vec<(usize, usize)> {
-    pivots
-        .iter()
-        .filter_map(|p| {
-            let si = wb.sheet_index(&p.sheet)?;
-            let pi = wb.sheet(si)?.pivots.iter().position(|t| t.name.eq_ignore_ascii_case(&p.name))?;
-            Some((si, pi))
-        })
-        .collect()
+fn slicer_pivots<'a>(wb: &'a Workbook, pivots: &'a [SlicerPivot]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    pivots.iter().filter_map(move |link| {
+        let si = wb.sheet_index(&link.sheet)?;
+        let pi = wb.sheet(si)?.pivots.iter().position(|pt| report_matches(link, pt))?;
+        Some((si, pi))
+    })
 }
 
-/// Sets `field`'s item selection (`None`: everything) on each PivotTable and refreshes them. A field
-/// outside Rows and Columns gets a hidden filter (no report filter cell), as an Excel slicer does.
-/// The labels are in the grouping of the field's base cache field, as the tiles are.
-fn set_pivot_selection(wb: &mut Workbook, pivots: &[(usize, usize)], field: &str, selected: Option<Vec<String>>) -> Result<()> {
-    for &(si, pi) in pivots {
-        let Some(pt) = wb.sheet_mut(si).and_then(|sh| sh.pivots.get_mut(pi)) else { continue };
-        let group = pt.field_group(field);
-        pt.set_filter(field, selected.clone(), group);
-        pv::refresh(wb, si, pi, false).map_err(EngineError::Other)?;
+pub(super) fn report_matches(link: &SlicerPivot, pt: &PivotTable) -> bool {
+    link.name.eq_ignore_ascii_case(&pt.name) && link.id.is_none_or(|id| id == pt.id)
+}
+
+/// Prefer the report at the active cell, then an intersection with the most recent selection area.
+pub fn pivot_in_selection<'a>(pivots: &'a [PivotTable], selection: &crate::Selection) -> Option<(usize, &'a PivotTable)> {
+    let reports = || pivots.iter().enumerate();
+    let at = selection.active;
+    reports().find(|(_, pt)| pt.anchor == at || pt.last_range.is_some_and(|range| range.contains(at))).or_else(|| {
+        selection
+            .ranges
+            .iter()
+            .rev()
+            .find_map(|area| reports().find(|(_, pt)| area.contains(pt.anchor) || pt.last_range.is_some_and(|range| range.intersects(area))))
+    })
+}
+
+fn pivot_selection<'a>(pt: &'a PivotTable, field: &str) -> Option<&'a [String]> {
+    let group = pt.field_group(field);
+    pt.filters.iter().find(|f| f.source_col.eq_ignore_ascii_case(field) && pt.filter_group(f) == group)?.selected.as_deref()
+}
+
+/// Whether the slicer controls an active filter, including a selection absent from today's source.
+pub fn slicer_is_filtered(wb: &Workbook, sl: &Slicer) -> bool {
+    match &sl.source {
+        SlicerSource::Table { selected, .. } => selected.is_some(),
+        SlicerSource::Pivot { pivots, field, .. } => {
+            slicer_pivots(wb, pivots).next().is_some_and(|(si, pi)| wb.sheet(si).and_then(|sh| pivot_selection(&sh.pivots[pi], field)).is_some())
+        }
     }
-    Ok(())
+}
+
+fn same_pivot_tile(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
 }
 
 /// The selection after clicking `value` among `all`: a single click shows only that value (or,
@@ -221,11 +245,60 @@ fn reapply_slicer(wb: &mut Workbook, sheet: usize, id: u32) {
     }
 }
 
-/// Inserts a slicer for a table column on the active sheet or the named table's sheet.
+fn explicit_pivot(s: &Session, target: &Json) -> Result<(usize, usize)> {
+    let d = s.doc()?;
+    let active = d.wb.active_sheet();
+    std::iter::once(active)
+        .chain((0..d.wb.sheets.len()).filter(|&si| si != active))
+        .find_map(|si| {
+            let pi = d.wb.sheet(si)?.pivots.iter().position(|pt| match target {
+                Json::String(name) => pt.name.eq_ignore_ascii_case(name),
+                Json::Number(id) => id.as_u64() == Some(u64::from(pt.id)),
+                _ => false,
+            })?;
+            Some((si, pi))
+        })
+        .ok_or_else(|| bad("insert.slicer", format!("no PivotTable named or numbered {target}")))
+}
+
 fn insert_slicer(s: &mut Session, p: &Json) -> Result<Json> {
-    // A table named by `table` is found on any sheet, as the other table commands find it, and the slicer goes on that
-    // table's sheet. Looked up on the active sheet only, a named table on another sheet gave "Select a cell inside a
-    // table first, or pass `table`" although `table` was passed.
+    let target = p.get("pivot").filter(|v| !v.is_null());
+    if str_param(p, "table").is_some() {
+        if target.is_some() {
+            return Err(bad("insert.slicer", "choose either a Table or a PivotTable"));
+        }
+        return insert_table_slicer(s, p);
+    }
+    let (sheet, pi) = if let Some(target) = target {
+        explicit_pivot(s, target)?
+    } else {
+        let sheet = target_sheet(s, p)?;
+        let d = s.doc()?;
+        if sheet != d.wb.active_sheet() {
+            return insert_table_slicer(s, p);
+        }
+        let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+        let Some((pi, _)) = pivot_in_selection(&sh.pivots, &d.selection) else {
+            return insert_table_slicer(s, p);
+        };
+        (sheet, pi)
+    };
+    let d = s.doc()?;
+    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    let pt = &sh.pivots[pi];
+    let src = pv::read_pivot_source(&d.wb, pt, sheet).map_err(EngineError::Other)?;
+    let col = match str_param(p, "field") {
+        Some(field) => src.col(field).ok_or_else(|| bad("insert.slicer", format!("the PivotTable source has no field '{field}'")))?,
+        None => pt.rows.iter().chain(&pt.columns).find_map(|f| src.col(&f.source_col)).unwrap_or(0),
+    };
+    let field = src.headers.get(col).cloned().ok_or_else(|| bad("insert.slicer", "the PivotTable has no source fields"))?;
+    let pivots = vec![SlicerPivot { sheet: sh.name.clone(), name: pt.name.clone(), id: Some(pt.id) }];
+    let range = pt.last_range.unwrap_or_else(|| RangeRef::new(pt.anchor, pt.anchor));
+    let source = SlicerSource::Pivot { pivots, field: field.clone(), sort: PivotSort::Asc, cross_filter: Default::default(), show_missing: true };
+    add_slicer(s, p, sheet, range, source, field)
+}
+
+fn insert_table_slicer(s: &mut Session, p: &Json) -> Result<Json> {
     let named = match str_param(p, "table") {
         Some(name) => Some(s.doc()?.wb.table(name).ok_or_else(|| bad("insert.slicer", format!("no table named `{name}`")))?),
         None => None,
@@ -240,7 +313,7 @@ fn insert_slicer(s: &mut Session, p: &Json) -> Result<Json> {
         Some((_, ti)) => sh.tables.get(ti),
         None => sh.table_at(d.selection.active),
     }
-    .ok_or_else(|| EngineError::Other("Select a cell inside a table first, or pass `table`.".into()))?;
+    .ok_or_else(|| EngineError::Other(SELECT_SOURCE.into()))?;
     let column = match str_param(p, "column") {
         Some(c) => t
             .columns
@@ -254,17 +327,22 @@ fn insert_slicer(s: &mut Session, p: &Json) -> Result<Json> {
             t.columns.get(idx).map(|tc| tc.name.clone()).ok_or_else(|| bad("insert.slicer", "the table has no columns"))?
         }
     };
-    let table = t.name.clone();
+    let source = SlicerSource::Table { table: t.name.clone(), column: column.clone(), selected: None };
+    let range = t.range;
+    add_slicer(s, p, sheet, range, source, column)
+}
+
+fn add_slicer(s: &mut Session, p: &Json, sheet: usize, range: RangeRef, source: SlicerSource, caption: String) -> Result<Json> {
     let at = cell_param_on(s, p, "at", sheet)?
-        .unwrap_or_else(|| CellRef::new(t.range.start.row, t.range.end.col.saturating_add(2).min(gridcraft_core::MAX_COLS - 1)));
+        .unwrap_or_else(|| CellRef::new(range.start.row, range.end.col.saturating_add(2).min(gridcraft_core::MAX_COLS - 1)));
     let columns = u32_param(p, "columns").unwrap_or(1).clamp(1, 10);
     let width = f64_param(p, "width").unwrap_or(168.0).clamp(60.0, 10000.0) as f32;
     let height = f64_param(p, "height").unwrap_or(200.0).clamp(60.0, 10000.0) as f32;
-    let id = d.wb.next_object_id();
+    let id = s.doc()?.wb.next_object_id();
     let slicer = Slicer {
         id,
-        source: SlicerSource::Table { table, column: column.clone(), selected: None },
-        caption: column,
+        source,
+        caption,
         anchor: Anchor { cell: at, dx: 4.0, dy: 4.0, width, height, mode: AnchorMode::MoveOnly },
         columns,
         name: String::new(),
@@ -310,67 +388,68 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
     let (idx, id) = find_slicer(s, p)?;
     let value = str_param(p, "value").ok_or_else(|| bad("slicer.toggle", "missing `value`"))?;
     let multi = bool_param(p, "multi").unwrap_or(false);
-    let sheet = s.doc()?.wb.active_sheet();
-    let (new_selected, pivot) = {
-        let d = s.doc()?;
-        let sl = d.wb.active().and_then(|sh| sh.slicers.get(idx)).ok_or_else(|| bad("slicer.toggle", "no slicer"))?;
-        let tiles = slicer_items(&d.wb, sheet, sl);
-        let same = match sl.source {
-            SlicerSource::Table { .. } => same_tile,
-            SlicerSource::Pivot { .. } => str::eq_ignore_ascii_case,
-        };
-        let Some(tile) = (if matches!(sl.source, SlicerSource::Table { .. }) {
-            table_tile(&tiles, value)?
-        } else {
-            tiles.iter().find(|t| same(&t.label, value) || same(&t.key, value))
-        }) else {
-            return Err(bad("slicer.toggle", "value is not one of the slicer's items"));
-        };
-        let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
-        let current = (!tiles.iter().all(|t| t.selected)).then(|| tiles.iter().filter(|t| t.selected).map(|t| t.key.clone()).collect());
-        let new_selected = next_selection(current, &all, &tile.key, multi, same);
-        let pivot = match &sl.source {
-            SlicerSource::Pivot { pivots, field, .. } => Some((slicer_pivots(&d.wb, pivots), field.clone())),
-            SlicerSource::Table { .. } => None,
-        };
-        (new_selected, pivot)
+    let d = s.doc()?;
+    let sheet = d.wb.active_sheet();
+    let sl = &d.wb.active().ok_or(EngineError::NoDocument)?.slicers[idx];
+    let tiles = slicer_items(&d.wb, sheet, sl);
+    let table = matches!(sl.source, SlicerSource::Table { .. });
+    let same = if table { same_tile } else { same_pivot_tile };
+    let Some(tile) = (if table {
+        table_tile(&tiles, value)?
+    } else {
+        tiles.iter().find(|t| same(&t.key, value)).or_else(|| tiles.iter().find(|t| same(&t.label, value)))
+    }) else {
+        return Err(bad("slicer.toggle", "value is not one of the slicer's items"));
     };
+    let all: Vec<String> = tiles.iter().map(|t| t.key.clone()).collect();
+    let current = slicer_is_filtered(&d.wb, sl).then(|| tiles.iter().filter(|t| t.selected).map(|t| t.key.clone()).collect());
+    let selected = next_selection(current, &all, &tile.key, multi, same);
+    if let SlicerSource::Pivot { pivots, field, .. } = &sl.source {
+        return update_pivot_slicer(s, pivots.clone(), field.clone(), selected, bool_param(p, "replace").unwrap_or(false));
+    }
+    update_table_slicer(s, sheet, idx, id, selected)
+}
+
+fn update_table_slicer(s: &mut Session, sheet: usize, idx: usize, id: u32, selection: Option<Vec<String>>) -> Result<Json> {
     edit(s, |cx| {
-        match &pivot {
-            Some((targets, field)) => set_pivot_selection(&mut cx.wb, targets, field, new_selected)?,
-            None => {
-                if let Some(SlicerSource::Table { selected, .. }) = cx.sheet_mut(sheet)?.slicers.get_mut(idx).map(|sl| &mut sl.source) {
-                    *selected = new_selected;
-                }
-                reapply_slicer(&mut cx.wb, sheet, id);
-            }
+        if let SlicerSource::Table { selected, .. } = &mut cx.sheet_mut(sheet)?.slicers[idx].source {
+            *selected = selection;
         }
+        reapply_slicer(&mut cx.wb, sheet, id);
         cx.structural = true;
+        Ok(Json::Null)
+    })
+}
+
+fn update_pivot_slicer(s: &mut Session, pivots: Vec<SlicerPivot>, field: String, selected: Option<Vec<String>>, replace: bool) -> Result<Json> {
+    edit(s, |cx| {
+        let targets: Vec<_> = slicer_pivots(&cx.wb, &pivots).collect();
+        if targets.is_empty() {
+            return Err(EngineError::Other(MISSING_PIVOT.into()));
+        }
+        let mut seen = HashSet::new();
+        for (si, pi) in targets.into_iter().filter(|&target| seen.insert(target)) {
+            let pt = &mut cx.sheet_mut(si)?.pivots[pi];
+            if pivot_selection(pt, &field) == selected.as_deref() {
+                continue;
+            }
+            let group = pt.field_group(&field);
+            pt.set_filter(&field, selected.clone(), group);
+            cx.refresh_pivot_report(si, pi, replace).map_err(EngineError::Other)?;
+        }
         Ok(Json::Null)
     })
 }
 
 fn slicer_select_all(s: &mut Session, p: &Json) -> Result<Json> {
     let (idx, id) = find_slicer(s, p)?;
-    let sheet = s.doc()?.wb.active_sheet();
     let d = s.doc()?;
-    let pivot = d.wb.active().and_then(|sh| sh.slicers.get(idx)).and_then(|sl| match &sl.source {
-        SlicerSource::Pivot { pivots, field, .. } => Some((slicer_pivots(&d.wb, pivots), field.clone())),
-        SlicerSource::Table { .. } => None,
-    });
-    edit(s, |cx| {
-        match &pivot {
-            Some((targets, field)) => set_pivot_selection(&mut cx.wb, targets, field, None)?,
-            None => {
-                if let Some(SlicerSource::Table { selected, .. }) = cx.sheet_mut(sheet)?.slicers.get_mut(idx).map(|sl| &mut sl.source) {
-                    *selected = None;
-                }
-                reapply_slicer(&mut cx.wb, sheet, id);
-            }
-        }
-        cx.structural = true;
-        Ok(Json::Null)
-    })
+    let sheet = d.wb.active_sheet();
+    let sl = &d.wb.active().ok_or(EngineError::NoDocument)?.slicers[idx];
+    if let SlicerSource::Pivot { pivots, field, .. } = &sl.source {
+        return update_pivot_slicer(s, pivots.clone(), field.clone(), None, bool_param(p, "replace").unwrap_or(false));
+    }
+    update_table_slicer(s, sheet, idx, id, None)
 }
 
 /// Deletes a slicer. A table slicer's filter is cleared; a PivotTable slicer leaves its
@@ -414,8 +493,23 @@ pub(crate) fn drop_pivot(wb: &mut Workbook, sheet: &str, name: &str) {
     }
 }
 
+/// Retarget only slicers that named the renamed report sheet. Also used for a copy's own links.
+pub(super) fn rename_report_sheet(slicers: &mut [Slicer], old: &str, name: &str) {
+    for sl in slicers {
+        if let SlicerSource::Pivot { pivots, .. } = &mut sl.source {
+            for link in pivots.iter_mut().filter(|link| link.sheet.eq_ignore_ascii_case(old)) {
+                link.sheet = name.into();
+            }
+        }
+    }
+}
+
+pub(super) fn follows_report_sheet(sl: &Slicer, sheet: &str) -> bool {
+    matches!(&sl.source, SlicerSource::Pivot { pivots, .. } if pivots.iter().any(|link| link.sheet.eq_ignore_ascii_case(sheet)))
+}
+
 #[cfg(test)]
-mod tests {
+mod parity_tests {
     use super::*;
     use serde_json::json;
 
@@ -631,3 +725,6 @@ mod tests {
         assert!(matches!(&s.doc().unwrap().wb.sheets[1].slicers[0].source, SlicerSource::Table { column, .. } if column == "Area"));
     }
 }
+
+#[cfg(test)]
+mod tests;

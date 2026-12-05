@@ -184,7 +184,7 @@ pub const SEQUENCES: &[(&str, Entry)] = &[
     ("NSB", Entry::Finish(Action::Command("insert.spinButton"))), // Excel: Spin Button (Form Control)
     ("NSC", Entry::Finish(Action::Pending("insert.screenshot"))), // pending; Excel: Screenshot Menu; Screenshot; reserved until the command lands
     ("NSD", Entry::Finish(Action::Command("insert.chart"))), // Excel: Combo Chart; Combo (kind TBD)
-    ("NSF", Entry::Finish(Action::Command("insert.slicer"))), // Excel: Slicer; insert.slicer missing (gap #8); reserved until the command lands
+    ("NSF", Entry::Finish(Action::Control("insert.slicer"))), // Excel: Slicer; Opens the PivotTable field picker when a report cell is selected
     ("NSH", Entry::Finish(Action::Command("insert.shape"))), // Excel: Shapes
     ("NSL", Entry::Finish(Action::Command("insert.slider"))), // Excel: Scroll Bar (Form Control)
     ("NSP", Entry::Finish(Action::Command("insert.recommendedPivotTables"))), // Excel: Recommended PivotTables
@@ -287,6 +287,7 @@ pub const SEQUENCES: &[(&str, Entry)] = &[
     ("AO", Entry::Finish(Action::Command("data.queriesConnections"))), // Excel: Queries & Connections
     ("AP1", Entry::Finish(Action::Command("file.properties"))), // Excel: Properties
     ("APN", Entry::Continue),                                 // Excel: Get Data (Power Query) Menu; group level: Power Query variants = GAP
+    ("APNC", Entry::Finish(Action::Dialog("fromClipboard"))), // Excel: (none); From Clipboard… item GridCraft adds to the Get Data menu (Excel's has none); C is free under APN
     ("APND", Entry::Finish(Action::Pending("data.fromDatabase"))), // pending; Excel: From Database (Microsoft Query); gap #12; reserved until the command lands
     ("APNE", Entry::Finish(Action::Pending("data.powerQueryEditor"))), // pending; Excel: Launch Power Query Editor; gap #12; reserved until the command lands
     ("APNG", Entry::Finish(Action::Command("data.getData"))),          // Excel: Get Data (Power Query); containment(Get Data)
@@ -367,6 +368,23 @@ pub const SEQUENCES: &[(&str, Entry)] = &[
     ("JCC", Entry::Finish(Action::Command("chart.changeType"))),    // Excel: Chart: Change Chart Type; containment(Change Chart Type)
     ("JTS", Entry::Finish(Action::Command("table.style"))),         // Excel: Table: table style
     ("JTV", Entry::Finish(Action::Command("table.summarizePivot"))), // Excel: Table: Summarize with PivotTable; containment(Summarize with PivotTable)
+    ("JP", Entry::Tab("PivotTable Analyze")),
+    ("JPC", Entry::Finish(Action::Control("pivot.collapse"))),
+    ("JPD", Entry::Finish(Action::Control("pivot.delete"))),
+    ("JPE", Entry::Finish(Action::Control("pivot.expand"))),
+    ("JPF", Entry::Finish(Action::Control("pivot.fieldList"))),
+    ("JPL", Entry::Finish(Action::Control("pivot.selectReport"))),
+    ("JPO", Entry::Finish(Action::Control("pivot.options"))),
+    ("JPR", Entry::Finish(Action::Control("pivot.refresh"))),
+    ("JPS", Entry::Finish(Action::Control("insert.slicer"))),
+    ("JPU", Entry::Finish(Action::Control("pivot.changeSource"))),
+    ("JPZ", Entry::Finish(Action::Control("insert.pivotChart"))),
+    ("JY", Entry::Tab("PivotTable Design")),
+    ("JYG", Entry::Finish(Action::Control("pivot.grandTotals"))),
+    ("JYH", Entry::Finish(Action::Control("pivot.layout"))),
+    ("JYL", Entry::Finish(Action::Control("pivot.reportLayout"))),
+    ("JYS", Entry::Finish(Action::Control("pivot.subtotals"))),
+    ("JYT", Entry::Finish(Action::Control("pivot.style"))),
     ("FA", Entry::Finish(Action::Command("file.saveAs"))), // Excel: Save / Save As page; fires immediately in Excel; deeper aliases dropped as unreachable
     ("FC", Entry::Finish(Action::Command("file.close"))),  // Excel: Close workbook
     ("FEA", Entry::Finish(Action::Command("file.exportPdf"))), // Excel: Export: create PDF/XPS; Export: create PDF/XPS

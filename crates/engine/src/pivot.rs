@@ -368,9 +368,9 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
             ));
         }
     }
-    // Column widths that fit the labels.
+    // Column widths that fit the labels, unless the PivotTable keeps its widths on update.
     let mut widths: HashMap<u32, f32> = HashMap::new();
-    for (c, cell) in &cells {
+    for (c, cell) in cells.iter().filter(|_| pt.autofit_on_update) {
         if cell.value.is_empty() {
             continue;
         }

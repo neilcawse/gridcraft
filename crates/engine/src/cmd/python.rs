@@ -106,6 +106,7 @@ fn store(s: &mut Session, cmd: &str, sheet: usize, at: CellRef, mut py: PyCode, 
         None => Some(gridcraft_model::python::BLOCKED),
     };
     edit(s, |cx| {
+        crate::cmd::edit::check_pivot_writes(cx.wb.sheet(sheet), [gridcraft_core::RangeRef::cell(at)])?;
         let sh = cx.sheet_mut(sheet)?;
         let style = sh.style_id(at);
         let value = value.unwrap_or_else(|| sh.cell(at).map(|c| c.value.clone()).unwrap_or(Value::Empty));

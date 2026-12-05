@@ -32,6 +32,9 @@ pub(super) fn remove_duplicates(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad("data.removeDuplicates", "the range is too large"));
     }
     let start = r.start.row + header as u32;
+    if start <= r.end.row {
+        super::super::edit::check_pivot_writes(Some(sh), [RangeRef::new(CellRef::new(start, r.start.col), r.end)])?;
+    }
     let mut removed = 0;
     edit(s, |cx| {
         let Some(sh) = cx.wb.sheet(sheet) else { return Ok(()) };
@@ -155,6 +158,7 @@ pub(super) fn text_to_columns(s: &mut Session, p: &Json) -> Result<Json> {
                 out.push((CellRef::new(dest.row + i as u32, dest.col + j as u32), part));
             }
         }
+        super::super::edit::check_pivot_writes(Some(sh), out.iter().map(|(c, _)| RangeRef::cell(*c)))?;
         for (c, t) in out {
             let cell = match crate::cmd::edit::input_to_cell(&t, sheet, c, &mut cx.wb) {
                 Ok(cell) => cell,

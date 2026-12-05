@@ -1,4 +1,5 @@
 use super::{Json, SheetApp, backstage, json, keytips};
+use crate::ribbon;
 
 impl SheetApp {
     pub(super) fn ribbon_keys(&mut self, ctx: &egui::Context) {
@@ -13,10 +14,15 @@ impl SheetApp {
             && self.grid.header_menu.is_none()
             && self.grid.fill_menu.is_none()
             && self.grid.filter_menu.is_none()
+            && self.grid.pivot_filter.is_none()
             && self.grid.list_picker.is_none()
             && self.grid.renaming_tab.is_none()
             && (before.is_some() || !egui::Popup::is_any_open(ctx));
-        let actions = self.keytips.process(ctx, enabled);
+        let has_pivot = ribbon::selected_pivot(self).is_some();
+        let pivot_routes = [ribbon::ANALYZE, ribbon::DESIGN].map(keytips::keytip_table::tab_sequence);
+        let actions = self
+            .keytips
+            .process(ctx, enabled, |sequence| has_pivot || !pivot_routes.into_iter().flatten().any(|prefix| sequence.starts_with(prefix)));
         // Backing out of F to the tab letters, or finishing an F sequence, closes the File view
         // that Alt, F opened: the command runs on the sheet, as it did without the view.
         if self.backstage.is_some() && before.is_some() && (self.keytips.prefix() == Some("") || !actions.is_empty()) {
@@ -64,7 +70,12 @@ impl SheetApp {
                 // gallery) shows its tab first, so the control is drawn and takes the request.
                 keytips::Action::Control(id) => {
                     // A collapsed ribbon draws no controls either: it is expanded the same way.
-                    let other_tab = gridcraft_engine::find_command(id).and_then(|c| c.menu.first()).filter(|t| **t != self.ui.ribbon_tab);
+                    // Insert also owns these commands; a keytip that already opened Analyze
+                    // must stay there and dispatch to that tab's report-targeted control.
+                    let shared_with_analyze = self.ui.ribbon_tab == ribbon::ANALYZE && matches!(id, "insert.slicer" | "insert.pivotChart");
+                    let other_tab = (!shared_with_analyze)
+                        .then(|| gridcraft_engine::find_command(id).and_then(|c| c.menu.first()).filter(|t| **t != self.ui.ribbon_tab))
+                        .flatten();
                     if other_tab.is_some() || self.ui.ribbon_collapsed {
                         if let Some(tab) = other_tab {
                             self.run_or_alert("ui.ribbonTab", json!({"tab": tab}));

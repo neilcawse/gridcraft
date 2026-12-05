@@ -141,3 +141,39 @@ fn scale_and_default_fit_to_do_not_inject_fit_to_width_or_height() {
     assert_eq!(back.sheet(0).unwrap().print.scale, 48);
     assert_eq!(back.sheet(0).unwrap().print.fit_to, Some((1, 1)));
 }
+
+#[test]
+fn default_row_height_custom_survives_json_and_programmatic_sheets() {
+    // (a) Source XLSX without customHeight="1" keeps customHeight omitted even across JSON serde.
+    let body_plain = r#"<sheetFormatPr defaultRowHeight="12.75"/><sheetData/>"#;
+    let (wb_plain, _) = read_xlsx(&minimal(body_plain, &[], "", "")).unwrap();
+    assert_eq!(wb_plain.sheet(0).unwrap().default_row_height_custom, Some(false));
+    let json_plain = serde_json::to_string(&wb_plain).unwrap();
+    let back_plain: Workbook = serde_json::from_str(&json_plain).unwrap();
+    assert_eq!(back_plain.sheet(0).unwrap().default_row_height_custom, Some(false));
+    let xml_plain = sheet_xml(&write_xlsx(&back_plain).unwrap());
+    assert!(!xml_plain.contains(r#"customHeight="1""#), "plain sheet must omit customHeight after JSON round-trip: {xml_plain}");
+
+    // Explicit customHeight="1" also survives JSON serde round-trip.
+    let body_custom = r#"<sheetFormatPr defaultRowHeight="21.95" customHeight="1"/><sheetData/>"#;
+    let (wb_custom, _) = read_xlsx(&minimal(body_custom, &[], "", "")).unwrap();
+    assert_eq!(wb_custom.sheet(0).unwrap().default_row_height_custom, Some(true));
+    let back_custom: Workbook = serde_json::from_str(&serde_json::to_string(&wb_custom).unwrap()).unwrap();
+    let xml_custom = sheet_xml(&write_xlsx(&back_custom).unwrap());
+    assert!(xml_custom.contains(r#"defaultRowHeight="21.95" customHeight="1""#), "{xml_custom}");
+
+    // (b) Programmatic sheet with default_row_height_custom == None omits customHeight at default
+    // 15pt (20px) and emits customHeight="1" for non-15pt heights (including after JSON serde).
+    let mut prog = Workbook::new();
+    assert_eq!(prog.sheet(0).unwrap().default_row_height_custom, None);
+    let prog_json = serde_json::to_string(&prog).unwrap();
+    assert!(!prog_json.contains("default_row_height_custom"), "None must be omitted from JSON: {prog_json}");
+    let xml_default = sheet_xml(&write_xlsx(&prog).unwrap());
+    assert!(!xml_default.contains(r#"customHeight="1""#), "default 15pt programmatic sheet must omit customHeight: {xml_default}");
+
+    prog.sheet_mut(0).unwrap().default_row_height = 24.0;
+    let prog_back: Workbook = serde_json::from_str(&serde_json::to_string(&prog).unwrap()).unwrap();
+    assert_eq!(prog_back.sheet(0).unwrap().default_row_height_custom, None);
+    let xml_tall = sheet_xml(&write_xlsx(&prog_back).unwrap());
+    assert!(xml_tall.contains(r#"defaultRowHeight="18" customHeight="1""#), "non-15pt programmatic sheet must emit customHeight: {xml_tall}");
+}

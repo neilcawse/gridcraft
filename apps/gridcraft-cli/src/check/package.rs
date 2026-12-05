@@ -18,11 +18,8 @@ pub(super) fn zip_package(bytes: &[u8]) -> Option<zip::ZipArchive<Cursor<&[u8]>>
 
 // ---------------------------------------------------------------- package validation
 
-pub(super) fn local_name(name: &[u8]) -> &[u8] {
-    match name.iter().rposition(|&b| b == b':') {
-        Some(i) => name.get(i + 1..).unwrap_or(name),
-        None => name,
-    }
+pub(super) fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
 }
 
 /// `(element local name, attributes)` for every start/empty element of an XML part.
@@ -43,12 +40,12 @@ pub(super) fn xml_elements(xml: &[u8]) -> Result<Vec<XmlElement>, String> {
                     .map(|a| {
                         let v = match a.normalized_value(quick_xml::XmlVersion::Explicit1_0) {
                             Ok(v) => v.into_owned(),
-                            Err(_) => String::from_utf8_lossy(&a.value).into_owned(),
+                            Err(_) => a.value.to_string(),
                         };
-                        (String::from_utf8_lossy(local_name(a.key.as_ref())).into_owned(), v)
+                        (local_name(a.key.as_ref()).to_string(), v)
                     })
                     .collect();
-                out.push((String::from_utf8_lossy(local_name(e.name().as_ref())).into_owned(), attrs));
+                out.push((local_name(e.name().as_ref()).to_string(), attrs));
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -366,9 +363,9 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
     let mut reader = quick_xml::Reader::from_reader(input);
     let uses_sheet_indexes = matches!(marker, "uses-shared-strings" | "uses-cell-metadata");
     let mut depth = 0usize;
-    let wanted: Option<&'static [u8]> = match marker {
-        "comment" => Some(b"comment"),
-        "shape" => Some(b"shape"),
+    let wanted = match marker {
+        "comment" => Some("comment"),
+        "shape" => Some("shape"),
         _ => None,
     };
     let mut buf = Vec::new();
@@ -386,19 +383,19 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
                 };
                 let name = e.local_name();
                 if !in_root {
-                    if !matches!(name.as_ref(), b"worksheet" | b"chartsheet" | b"dialogsheet" | b"macrosheet") {
+                    if !matches!(name.as_ref(), "worksheet" | "chartsheet" | "dialogsheet" | "macrosheet") {
                         return true;
                     }
                     in_root = true;
                 }
-                if name.as_ref() == b"c" {
+                if name.as_ref() == "c" {
                     for attr in e.attributes() {
                         let Ok(attr) = attr else { return true };
                         let key = attr.key.as_ref();
                         if (marker == "uses-shared-strings"
-                            && key == b"t"
+                            && key == "t"
                             && attr.normalized_value(quick_xml::XmlVersion::Explicit1_0).map_or(true, |v| v == "s"))
-                            || (marker == "uses-cell-metadata" && matches!(key, b"cm" | b"vm"))
+                            || (marker == "uses-cell-metadata" && matches!(key, "cm" | "vm"))
                         {
                             return true;
                         }
@@ -411,7 +408,7 @@ fn has_content(mut input: impl std::io::BufRead, marker: &str) -> bool {
                         .attributes()
                         .with_checks(false)
                         .flatten()
-                        .any(|a| local_name(a.key.as_ref()) == b"refreshOnLoad" && matches!(a.value.as_ref(), b"1" | b"true"));
+                        .any(|a| local_name(a.key.as_ref()) == "refreshOnLoad" && matches!(a.value.as_ref(), "1" | "true"));
                 }
                 let found = match wanted {
                     Some(w) => local_name(e.name().as_ref()) == w,

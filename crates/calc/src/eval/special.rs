@@ -191,12 +191,10 @@ impl PrecedentTemplate {
                 Expr::Struct(_) | Expr::Binary(BinOp::Range, ..) => {
                     ok = false;
                 }
-                Expr::Call(n, args) if resizes_sum_range(n, args.len()) || n == "GETPIVOTDATA" => {
+                Expr::Call(n, args) if resizes_sum_range(n, args.len()) || n.eq_ignore_ascii_case("GETPIVOTDATA") => {
                     ok = false;
                 }
-                Expr::Call(n, _)
-                    if matches!(n.as_str(), "INDIRECT" | "OFFSET" | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "CELL" | "INFO") =>
-                {
+                Expr::Call(n, _) if has_dynamic_precedents(gridcraft_formula::builtin_identity(n)) => {
                     dynamic = true;
                 }
                 Expr::Name(n) => {
@@ -217,7 +215,7 @@ impl PrecedentTemplate {
                         ));
                     }
                 }
-                Expr::Call(n, _) if gridcraft_functions::lookup(n).is_none() && !is_special(n) => {
+                Expr::Call(n, _) if !is_known_function(gridcraft_formula::builtin_identity(n)) => {
                     dynamic = true;
                 }
                 _ => {}
@@ -522,44 +520,4 @@ fn collect_dynamic_reads(wb: &Workbook, sheet: usize, e: &Expr, out: &mut Dynami
         _ => {}
     });
     known
-}
-
-pub(super) fn is_special(n: &str) -> bool {
-    matches!(
-        n,
-        "IF" | "IFS"
-            | "IFERROR"
-            | "IFNA"
-            | "CHOOSE"
-            | "SWITCH"
-            | "ROW"
-            | "COLUMN"
-            | "ROWS"
-            | "COLUMNS"
-            | "AREAS"
-            | "ISREF"
-            | "ISFORMULA"
-            | "FORMULATEXT"
-            | "SHEET"
-            | "SHEETS"
-            | "OFFSET"
-            | "INDIRECT"
-            | "ANCHORARRAY"
-            | "INDEX"
-            | "CELL"
-            | "TRIMRANGE"
-            | "GETPIVOTDATA"
-            | "SUBTOTAL"
-            | "AGGREGATE"
-            | "TEXT"
-            | "LET"
-            | "LAMBDA"
-            | "ISOMITTED"
-            | "MAP"
-            | "REDUCE"
-            | "SCAN"
-            | "BYROW"
-            | "BYCOL"
-            | "MAKEARRAY"
-    )
 }

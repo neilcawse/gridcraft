@@ -259,12 +259,17 @@ impl<'h> Evaluator<'h> {
                 && let ([l], [r]) = (look.as_slice(), ret.as_slice())
             {
                 let (l, r) = (*l, *r);
-                let key = self.deref(ev0);
                 let vertical = l.range.width() == 1 && l.range.height() > 1;
                 let horizontal = l.range.height() == 1 && l.range.width() > 1;
                 let same_len = if vertical { r.range.height() == l.range.height() } else { r.range.width() == l.range.width() };
-                if !matches!(key, Value::Array(_)) && (vertical || horizontal) && same_len {
-                    let mut xargs = vec![Arg::val(key), Arg::reference(self.area_value(&l))];
+                if !(vertical || horizontal) || !same_len {
+                    return self.builtin_with_pre("XLOOKUP", args, vec![(0, ev0), (1, ev1), (2, ev2)]);
+                }
+                let from_ref = matches!(&ev0, Ev::R(_));
+                let key = self.deref(ev0);
+                if !matches!(key, Value::Array(_)) {
+                    let blank_value = !from_ref && key.is_empty() && !matches!(args[0], Expr::Missing);
+                    let mut xargs = vec![Arg { value: key, from_ref, blank_value, full_shape: None }, Arg::reference(self.area_value(&l))];
                     // An empty match_mode before a given search_mode is the default (0), not the end.
                     let given = |i: usize| args.get(i).is_some_and(|e| !matches!(e, Expr::Missing));
                     let last = if given(5) {
@@ -318,7 +323,8 @@ impl<'h> Evaluator<'h> {
     /// cached array's `TextIndex` / `CriteriaNumberIndex` to inspect only matching rows instead of
     /// allocating and scanning full-column boolean/numeric arrays per row.
     pub(super) fn filter_call(&mut self, args: &[Expr]) -> Ev {
-        if !(2..=3).contains(&args.len()) {
+        // The indexes implement standard equality, not Lotus's mixed-type coercion.
+        if self.transition || !(2..=3).contains(&args.len()) {
             return self.builtin("FILTER", args);
         }
         let mut eq_clauses: Vec<(&Expr, &Expr)> = Vec::new();
@@ -343,6 +349,11 @@ impl<'h> Evaluator<'h> {
             }
         }
         if !ok_shape || eq_clauses.is_empty() {
+            return self.builtin("FILTER", args);
+        }
+        // The indexed path can fall back after evaluating any clause. Leave expressions that
+        // can observe another evaluation to the builtin, before evaluating any include operand.
+        if eq_clauses.iter().any(|&(a, b)| filter_operand_may_be_volatile(a, &self.env) || filter_operand_may_be_volatile(b, &self.env)) {
             return self.builtin("FILTER", args);
         }
         let ev0 = self.eval(&args[0]);
@@ -975,6 +986,37 @@ impl<'h> Evaluator<'h> {
     }
 }
 
+fn filter_operand_may_be_volatile(expr: &Expr, env: &[(String, Ev)]) -> bool {
+    // The host caches cell values, and LET/LAMBDA bindings are already evaluated.
+    let unbound = |name: &str| !env.iter().rev().any(|(bound, _)| gridcraft_formula::same_name(bound, name));
+    match expr {
+        Expr::Name(name) => return unbound(name),
+        Expr::Ref(_) | Expr::Struct(_) | Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => return false,
+        _ => {}
+    }
+    let mut volatile = false;
+    expr.walk(&mut |node| {
+        if !volatile {
+            volatile = match node {
+                Expr::Name(name) => unbound(name),
+                Expr::Invoke(..) => true,
+                Expr::Call(name, _) => {
+                    let builtin = gridcraft_formula::builtin_identity(name);
+                    super::call::bound_future_lambda(env, name).is_some()
+                        || ["INDIRECT", "OFFSET", "CELL", "INFO"].iter().any(|f| f.eq_ignore_ascii_case(builtin))
+                        || match gridcraft_functions::lookup(builtin) {
+                            // Database functions can evaluate formulas in their criteria cells.
+                            Some(spec) => spec.volatile || spec.category == gridcraft_functions::Category::Database,
+                            None => !gridcraft_functions::is_known_function(builtin),
+                        }
+                }
+                _ => false,
+            };
+        }
+    });
+    volatile
+}
+
 /// Whether INDEX on an array picks a whole row or column of several values at position
 /// (`row`, `col`), which the array-of-positions form answers with #CALC!.
 fn index_picks_several_values(src: &Ev, row: i64, col: i64, two_args: bool) -> bool {
@@ -996,6 +1038,7 @@ mod tests {
     struct Counting {
         wb: Workbook,
         cells_read: usize,
+        random_draws: usize,
     }
     impl Host for Counting {
         fn workbook(&self) -> &Workbook {
@@ -1008,7 +1051,8 @@ mod tests {
             0.0
         }
         fn random(&mut self) -> f64 {
-            0.0
+            self.random_draws += 1;
+            if self.random_draws == 1 { 0.25 } else { 0.75 }
         }
         fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
             self.cells_read += range.count() as usize;
@@ -1017,10 +1061,40 @@ mod tests {
     }
 
     fn eval(src: &str) -> (Value, usize) {
-        let mut host = Counting { wb: Workbook::default(), cells_read: 0 };
+        let mut host = Counting { wb: Workbook::default(), cells_read: 0, random_draws: 0 };
         let mut ev = Evaluator::new(&mut host, 0, CellRef::new(0, 0));
         let v = ev.value(&gridcraft_formula::parser::parse(src).unwrap_or_else(|e| panic!("{e}")));
         (v, host.cells_read)
+    }
+
+    #[test]
+    fn filter_fallback_does_not_reroll_volatile_include_operands() {
+        let mut wb = Workbook::new();
+        for (name, formula) in [("Coin", "RAND()<0.5"), ("CoinFlip", "LAMBDA(n,RAND()<0.5)")] {
+            wb.names.push(gridcraft_model::DefinedName {
+                name: name.into(),
+                scope: None,
+                formula: formula.into(),
+                comment: String::new(),
+                hidden: false,
+                uid: Default::default(),
+                legacy_grid: false,
+            });
+        }
+        let mut host = Counting { wb, cells_read: 0, random_draws: 0 };
+        // Both fallback sites: an unindexed TRUE key, and a later array/array equality.
+        for formula in [
+            r#"FILTER(SEQUENCE(64),(SEQUENCE(64)>0)=(RAND()<0.5),"none")"#,
+            r#"FILTER(SEQUENCE(64),((SEQUENCE(64)>0)=Coin)*(SEQUENCE(64)=SEQUENCE(64)),"none")"#,
+            r#"FILTER(SEQUENCE(64),(SEQUENCE(64)>0)=CoinFlip(0),"none")"#,
+            r#"LET(sequence,LAMBDA(n,RAND()<0.5),FILTER(_xlfn.SEQUENCE(64),(_xlfn.SEQUENCE(64)>0)=sequence(0),"none"))"#,
+        ] {
+            host.random_draws = 0;
+            let expr = gridcraft_formula::parse(formula).unwrap();
+            let value = Evaluator::new(&mut host, 0, CellRef::new(0, 0)).value(&expr);
+            assert!(matches!(&value, Value::Array(a) if a.rows == 64 && a.data.last() == Some(&Value::Number(64.0))), "{formula}: {value:?}");
+            assert_eq!(host.random_draws, 1, "{formula}");
+        }
     }
 
     fn all_calc(v: &Value, n: usize) -> bool {
@@ -1057,7 +1131,7 @@ mod tests {
         let expr = gridcraft_formula::parser::parse("=AGGREGATE(15,6,B3:$B$100000/(A3:$A$100000=A2),1)").unwrap_or_else(|e| panic!("{e}"));
         for transition in [false, true] {
             wb.sheet_mut(0).unwrap().transition_evaluation = transition;
-            let mut host = Counting { wb: wb.clone(), cells_read: 0 };
+            let mut host = Counting { wb: wb.clone(), cells_read: 0, random_draws: 0 };
             let mut ev = Evaluator::new(&mut host, 0, CellRef::new(1, 3));
             assert_eq!(ev.value(&expr), Value::Number(42.0));
             assert_eq!(host.cells_read, 0, "transition={transition}");

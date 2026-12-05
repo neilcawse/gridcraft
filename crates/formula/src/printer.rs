@@ -1,5 +1,6 @@
 //! [`Expr`] → formula text (without `=`), A1 or R1C1.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use gridcraft_core::{CellRef, number_to_text};
@@ -7,6 +8,7 @@ use gridcraft_core::{CellRef, number_to_text};
 use crate::ast::{Anchor, BinOp, Expr, RefKind, Reference, SheetSel, StructItem, StructRef, UnOp, book_prefix};
 
 use gridcraft_core::sheet_needs_quotes as core_sheet_needs_quotes;
+
 /// Whether a sheet name needs quotes, preserving the unquoted `[n]` workbook prefix form.
 pub fn needs_quotes(name: &str) -> bool {
     if name.is_empty() {
@@ -64,6 +66,7 @@ fn push_col(s: &mut String, col: u32) {
     }
 }
 
+/// A reference in A1 notation.
 pub fn reference_a1(r: &Reference) -> String {
     range_a1(r, ":")
 }
@@ -71,24 +74,17 @@ pub fn reference_a1(r: &Reference) -> String {
 /// A1 text with `sep` between the two ends of a range (`:` or a trim operator).
 fn range_a1(r: &Reference, sep: &str) -> String {
     let mut s = String::new();
-    push_range_a1(&mut s, r, sep, (0, 0));
+    push_range_a1(&mut s, r, sep);
     s
 }
 
-/// Appends [`range_a1`]`(r, sep)` to `s`, shifting relative coordinates by `(dr, dc)`.
-fn push_range_a1(s: &mut String, r: &Reference, sep: &str, shift: (i64, i64)) {
-    let kind = if shift == (0, 0) {
-        r.kind.clone()
-    } else {
-        match crate::adjust::shift_ref_kind(&r.kind, shift.0, shift.1) {
-            Some(k) => k,
-            None => {
-                s.push_str("#REF!");
-                return;
-            }
-        }
-    };
-    match &r.sheet {
+/// Appends [`range_a1`]`(r, sep)` to `s`.
+fn push_range_a1(s: &mut String, r: &Reference, sep: &str) {
+    push_a1_kind(s, &r.sheet, &r.kind, sep);
+}
+
+fn push_a1_kind(s: &mut String, sheet: &SheetSel, kind: &RefKind, sep: &str) {
+    match sheet {
         SheetSel::Current => {}
         SheetSel::Named(n) => {
             s.push_str(&quote_sheet(n));
@@ -97,7 +93,7 @@ fn push_range_a1(s: &mut String, r: &Reference, sep: &str, shift: (i64, i64)) {
         sheet @ SheetSel::Span(_, _) => s.push_str(&sheet_prefix(sheet)),
     }
     let dollar = |abs: bool| if abs { "$" } else { "" };
-    match &kind {
+    match kind {
         RefKind::Cell(a) => push_anchor_a1(s, a),
         RefKind::Range(a, b) => {
             push_anchor_a1(s, a);
@@ -236,7 +232,7 @@ fn write_struct_ref(out: &mut String, s: &StructRef, at_shorthand: bool, table: 
     }
 }
 
-fn number(n: f64) -> String {
+pub(crate) fn number(n: f64) -> String {
     let text = number_to_text(n);
     // 15 significant digits can round past f64::MAX, which no longer parses.
     if text.parse::<f64>().is_ok_and(f64::is_finite) {
@@ -249,143 +245,305 @@ fn number(n: f64) -> String {
     }
 }
 
+/// How a syntax spells what the printer writes. Every method defaults to Excel's A1 notation,
+/// so a syntax states only where it differs ([`print_with`]).
+pub trait Dialect {
+    /// A reference, with `sep` between its two ends (`:`, or a trim operator).
+    fn reference(&self, s: &mut String, r: &Reference, sep: &str) {
+        push_range_a1(s, r, sep);
+    }
+    /// A defined name, possibly sheet-qualified (`Sheet2!Total`).
+    fn name(&self, s: &mut String, n: &str) {
+        match split_qualified_name(n) {
+            // A sheet-qualified name is stored with the bare sheet name (`My Sheet!Total`): quote
+            // it so it parses back.
+            // A linked workbook's own name (`[1]!Rate`, `[Source.xlsx]!Rate`) has no sheet to quote.
+            Some((sheet, name)) => {
+                let book_only = sheet.strip_prefix('[').and_then(|b| b.strip_suffix(']')).is_some_and(|b| !b.is_empty() && !b.contains(['[', ']']));
+                if book_only {
+                    s.push_str(sheet);
+                } else {
+                    s.push_str(&quote_sheet(sheet));
+                }
+                s.push('!');
+                s.push_str(name);
+            }
+            _ => s.push_str(n),
+        }
+    }
+    /// A structured reference (`Table1[Col]`).
+    fn struct_ref(&self, s: &mut String, st: &StructRef) {
+        write_struct_ref(s, st, true, &st.table);
+    }
+    /// A function's name as this syntax calls it.
+    fn function<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        Cow::Borrowed(name)
+    }
+    /// A logical constant (`TRUE`, `FALSE`).
+    fn boolean(&self, b: bool) -> &'static str {
+        if b { "TRUE" } else { "FALSE" }
+    }
+    /// Maximum UTF-16 units in a scalar text literal in this syntax. Longer strings are
+    /// emitted as a parenthesized concatenation of literals.
+    fn scalar_text_limit(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+    /// The separators between a call's arguments, between an inline array's columns, and between
+    /// its rows (`,` `,` `;` in A1).
+    fn separators(&self) -> (char, char, char) {
+        (',', ',', ';')
+    }
+    /// A binary operator's symbol (`+`, `&`, `:`, a space for the intersection, ...).
+    fn operator(&self, op: BinOp) -> &'static str {
+        op.symbol()
+    }
+    /// The function written for a unary operator the syntax has no symbol for (`@`, `#`, a trim
+    /// reference), taking the operand (and, for a trim, its mode twice).
+    fn unary_call(&self, _op: UnOp) -> Option<&'static str> {
+        None
+    }
+}
+
+struct A1;
+impl Dialect for A1 {}
+
+struct R1C1(CellRef);
+impl Dialect for R1C1 {
+    fn reference(&self, s: &mut String, r: &Reference, sep: &str) {
+        s.push_str(&range_r1c1(r, self.0, sep));
+    }
+}
+
 /// Prints an expression in A1 notation.
 pub fn print(e: &Expr) -> String {
-    let mut s = String::new();
-    write_expr(&mut s, e, None, (0, 0), None);
-    s
+    print_with(e, &A1)
 }
 
 /// Prints an expression in A1 notation with relative references shifted by `(dr, dc)` into `out`,
 /// without cloning the AST. Produces identical output to `print(&shift_relative(e.clone(), dr, dc))`.
 pub fn write_shifted_into(out: &mut String, e: &Expr, dr: i64, dc: i64) {
-    write_expr(out, e, None, (dr, dc), None);
+    write_expr(out, e, &A1, (dr, dc), None);
 }
 
 /// Prints an expression in A1 notation with relative references shifted by `(dr, dc)`,
 /// without cloning the AST. Produces identical output to `print(&shift_relative(e.clone(), dr, dc))`.
 pub fn print_shifted(e: &Expr, dr: i64, dc: i64) -> String {
     let mut s = String::new();
-    write_expr(&mut s, e, None, (dr, dc), None);
+    write_shifted_into(&mut s, e, dr, dc);
+    s
+}
+
+/// Prints a shifted expression without cloning, using an A1 dialect with standard reference
+/// spelling. The dialect can customize other output, such as the scalar text length limit.
+pub fn print_shifted_with(e: &Expr, dr: i64, dc: i64, d: &dyn Dialect) -> String {
+    let mut s = String::new();
+    write_expr(&mut s, e, d, (dr, dc), None);
     s
 }
 
 /// Appends a cell formula in A1 notation, omitting references' table identifier when it
 /// names the formula cell's own table. The expression is not changed.
 pub fn write_in_table(s: &mut String, e: &Expr, table: &str) {
-    write_expr(s, e, None, (0, 0), Some(table));
+    write_expr(s, e, &A1, (0, 0), Some(table));
 }
 
 /// Appends a shared formula with shifted relative references and local table qualifiers elided.
 pub fn write_shifted_in_table(s: &mut String, e: &Expr, dr: i64, dc: i64, table: &str) {
-    write_expr(s, e, None, (dr, dc), Some(table));
+    write_expr(s, e, &A1, (dr, dc), Some(table));
 }
 
 /// Prints an expression in R1C1 notation relative to `at`.
 pub fn print_r1c1(e: &Expr, at: CellRef) -> String {
+    print_with(e, &R1C1(at))
+}
+
+/// Prints an expression in another syntax.
+pub fn print_with(e: &Expr, d: &dyn Dialect) -> String {
     let mut s = String::new();
-    write_expr(&mut s, e, Some(at), (0, 0), None);
+    write_expr(&mut s, e, d, (0, 0), None);
     s
 }
 
-fn write_expr(s: &mut String, e: &Expr, r1c1: Option<CellRef>, shift: (i64, i64), local_table: Option<&str>) {
-    match e {
-        Expr::Number(n) => s.push_str(&number(*n)),
-        Expr::Text(t) => {
-            s.push('"');
-            s.push_str(&t.replace('"', "\"\""));
+fn write_list<'e>(
+    s: &mut String,
+    items: impl IntoIterator<Item = &'e Expr>,
+    sep: char,
+    d: &dyn Dialect,
+    shift: (i64, i64),
+    local_table: Option<&str>,
+) {
+    for (i, a) in items.into_iter().enumerate() {
+        if i > 0 {
+            s.push(sep);
+        }
+        write_expr(s, a, d, shift, local_table);
+    }
+}
+
+/// Returns false if a shifted reference was replaced by #REF!.
+fn write_reference(s: &mut String, r: &Reference, sep: &str, d: &dyn Dialect, shift: (i64, i64)) -> bool {
+    if shift == (0, 0) {
+        d.reference(s, r, sep);
+    } else if let Some(kind) = crate::adjust::shift_ref_kind(&r.kind, shift.0, shift.1) {
+        push_a1_kind(s, &r.sheet, &kind, sep);
+    } else {
+        s.push_str("#REF!");
+        return false;
+    }
+    true
+}
+
+fn write_text(s: &mut String, t: &str) {
+    s.push('"');
+    for part in t.split_inclusive('"') {
+        s.push_str(part);
+        if part.ends_with('"') {
             s.push('"');
         }
-        Expr::Bool(b) => s.push_str(if *b { "TRUE" } else { "FALSE" }),
+    }
+    s.push('"');
+}
+
+fn write_scalar_text(s: &mut String, t: &str, d: &dyn Dialect) {
+    let Some(limit) = d.scalar_text_limit().map(std::num::NonZeroUsize::get) else { return write_text(s, t) };
+    let mut start = 0;
+    let mut units = 0;
+    for (at, c) in t.char_indices() {
+        if units != 0 && units + c.len_utf16() > limit {
+            if start == 0 {
+                s.push('(');
+            }
+            write_text(s, &t[start..at]);
+            s.push('&');
+            start = at;
+            units = 0;
+        }
+        units += c.len_utf16();
+    }
+    write_text(s, &t[start..]);
+    if start != 0 {
+        s.push(')');
+    }
+}
+
+fn write_expr(s: &mut String, e: &Expr, d: &dyn Dialect, shift: (i64, i64), local_table: Option<&str>) {
+    let (arg_sep, col_sep, row_sep) = d.separators();
+    match e {
+        Expr::Number(n) => s.push_str(&number(*n)),
+        Expr::Text(t) => write_scalar_text(s, t, d),
+        Expr::Bool(b) => s.push_str(d.boolean(*b)),
         Expr::Error(err) => s.push_str(err.as_str()),
         Expr::Array(rows) => {
             s.push('{');
             for (ri, row) in rows.iter().enumerate() {
                 if ri > 0 {
-                    s.push(';');
+                    s.push(row_sep);
                 }
-                for (ci, el) in row.iter().enumerate() {
+                for (ci, item) in row.iter().enumerate() {
                     if ci > 0 {
-                        s.push(',');
+                        s.push(col_sep);
                     }
-                    write_expr(s, el, r1c1, shift, local_table);
+                    // An inline array takes constants, so a concatenation cannot replace one.
+                    if let Expr::Text(t) = item {
+                        write_text(s, t);
+                    } else {
+                        write_expr(s, item, d, shift, local_table);
+                    }
                 }
             }
             s.push('}');
         }
-        Expr::Ref(r) => match r1c1 {
-            Some(at) => s.push_str(&reference_r1c1(r, at)),
-            None => push_range_a1(s, r, ":", shift),
-        },
+        Expr::Ref(r) => {
+            write_reference(s, r, ":", d, shift);
+        }
         Expr::LinkedRefError(sheet) => {
             s.push_str(&sheet_prefix(sheet));
             s.push_str("#REF!");
         }
-        Expr::Name(n) => match split_qualified_name(n) {
-            // A sheet-qualified name is stored with the bare sheet name (`My Sheet!Total`): quote it so it parses back.
-            // A linked workbook's own name (`[1]!Rate`, `[Source.xlsx]!Rate`) has no sheet to quote.
-            Some((sheet, name)) => {
-                let book_only = sheet.strip_prefix('[').and_then(|b| b.strip_suffix(']')).is_some_and(|b| !b.is_empty() && !b.contains(['[', ']']));
-                s.push_str(&if book_only { sheet.to_string() } else { quote_sheet(sheet) });
-                s.push('!');
-                s.push_str(name);
-            }
-            _ => s.push_str(n),
-        },
+        Expr::Name(n) => d.name(s, n),
         Expr::Struct(st) => {
-            let table = if local_table.is_some_and(|name| name.eq_ignore_ascii_case(&st.table)) { "" } else { &st.table };
-            write_struct_ref(s, st, true, table);
+            if local_table.is_some_and(|name| name.eq_ignore_ascii_case(&st.table)) {
+                write_struct_ref(s, st, true, "");
+            } else {
+                d.struct_ref(s, st);
+            }
         }
-        Expr::Unary(op, x) => match op {
-            UnOp::Neg => {
-                s.push('-');
-                write_expr(s, x, r1c1, shift, local_table);
-            }
-            UnOp::Plus => {
-                s.push('+');
-                write_expr(s, x, r1c1, shift, local_table);
-            }
-            UnOp::At => {
-                s.push('@');
-                write_expr(s, x, r1c1, shift, local_table);
-            }
-            UnOp::Percent => {
-                write_expr(s, x, r1c1, shift, local_table);
-                s.push('%');
-            }
-            UnOp::Spill => {
-                let shifted_err = matches!(&**x, Expr::Error(_))
-                    || (shift != (0, 0) && matches!(&**x, Expr::Ref(r) if crate::adjust::shift_ref_kind(&r.kind, shift.0, shift.1).is_none()));
-                write_expr(s, x, r1c1, shift, local_table);
-                // A reference that became #REF! (its sheet or cell was deleted) stays `#REF!`.
-                if !shifted_err {
-                    s.push('#');
+        Expr::Unary(op, x) => {
+            if let Some(f) = d.unary_call(*op) {
+                s.push_str(f);
+                s.push('(');
+                write_expr(s, x, d, shift, local_table);
+                if let UnOp::Trim(mode) = op {
+                    let _ = write!(s, "{arg_sep}{0}{arg_sep}{0}", mode.code());
                 }
+                s.push(')');
+                return;
             }
-            UnOp::Trim(mode) => match &**x {
-                Expr::Ref(r) if !matches!(r.kind, RefKind::Cell(_)) => match r1c1 {
-                    Some(at) => s.push_str(&range_r1c1(r, at, mode.symbol())),
-                    None => push_range_a1(s, r, mode.symbol(), shift),
-                },
-                Expr::Binary(BinOp::Range, a, b) => {
-                    write_expr(s, a, r1c1, shift, local_table);
-                    s.push_str(mode.symbol());
-                    write_expr(s, b, r1c1, shift, local_table);
+            match op {
+                UnOp::Neg => {
+                    s.push('-');
+                    write_expr(s, x, d, shift, local_table);
                 }
-                // A reference that became #REF! stays `#REF!`.
-                Expr::Error(_) => write_expr(s, x, r1c1, shift, local_table),
-                // No operator form (e.g. a range shrunk to one cell): the equivalent call.
-                other => {
-                    if shift != (0, 0) && matches!(other, Expr::Ref(r) if crate::adjust::shift_ref_kind(&r.kind, shift.0, shift.1).is_none()) {
-                        s.push_str("#REF!");
+                UnOp::Plus => {
+                    s.push('+');
+                    write_expr(s, x, d, shift, local_table);
+                }
+                UnOp::At => {
+                    s.push('@');
+                    write_expr(s, x, d, shift, local_table);
+                }
+                UnOp::Percent => {
+                    write_expr(s, x, d, shift, local_table);
+                    s.push('%');
+                }
+                UnOp::Spill => {
+                    // A reference that became #REF! stays #REF!.
+                    let valid = if let Expr::Ref(r) = &**x {
+                        write_reference(s, r, ":", d, shift)
                     } else {
-                        s.push_str("TRIMRANGE(");
-                        write_expr(s, other, r1c1, shift, local_table);
-                        let _ = write!(s, ",{0},{0})", mode.code());
+                        write_expr(s, x, d, shift, local_table);
+                        !matches!(**x, Expr::Error(_))
+                    };
+                    if valid {
+                        s.push('#');
                     }
                 }
-            },
-        },
+                UnOp::Trim(mode) => match &**x {
+                    Expr::Ref(r) if !matches!(r.kind, RefKind::Cell(_)) => {
+                        write_reference(s, r, mode.symbol(), d, shift);
+                    }
+                    Expr::Binary(BinOp::Range, a, b) => {
+                        write_expr(s, a, d, shift, local_table);
+                        s.push_str(mode.symbol());
+                        write_expr(s, b, d, shift, local_table);
+                    }
+                    // A reference that became #REF! stays `#REF!`.
+                    Expr::Error(_) => write_expr(s, x, d, shift, local_table),
+                    // No operator form (e.g. a range shrunk to one cell): the equivalent call.
+                    other => {
+                        let shifted = if shift != (0, 0)
+                            && let Expr::Ref(r) = other
+                        {
+                            let Some(kind) = crate::adjust::shift_ref_kind(&r.kind, shift.0, shift.1) else {
+                                s.push_str("#REF!");
+                                return;
+                            };
+                            Some((&r.sheet, kind))
+                        } else {
+                            None
+                        };
+                        s.push_str(&d.function("TRIMRANGE"));
+                        s.push('(');
+                        if let Some((sheet, kind)) = shifted {
+                            push_a1_kind(s, sheet, &kind, ":");
+                        } else {
+                            write_expr(s, other, d, shift, local_table);
+                        }
+                        let _ = write!(s, "{arg_sep}{0}{arg_sep}{0})", mode.code());
+                    }
+                },
+            }
+        }
         Expr::Binary(..) => {
             // Walk the left spine iteratively: a flat chain such as `1+1+1+...` parses into a
             // tree one level deeper per operator, and recursing on it could exhaust the stack.
@@ -395,46 +553,35 @@ fn write_expr(s: &mut String, e: &Expr, r1c1: Option<CellRef>, shift: (i64, i64)
                 rest.push((op, b));
                 first = a;
             }
-            write_expr(s, first, r1c1, shift, local_table);
+            write_expr(s, first, d, shift, local_table);
             for (op, right) in rest.into_iter().rev() {
-                s.push_str(op.symbol());
-                // A right operand shown starting with an elided `[` would attach to the word
-                // before the intersection space when entered: it keeps its table names, so the
-                // shown text re-enters to the same formula.
+                s.push_str(d.operator(*op));
                 let start = s.len();
-                write_expr(s, right, r1c1, shift, local_table);
+                write_expr(s, right, d, shift, local_table);
+                // An elided table name after the intersection space would attach its `[` to the
+                // word before the space. Keep that name so the displayed formula parses back.
                 if local_table.is_some() && *op == BinOp::Intersect && s[start..].starts_with('[') {
                     s.truncate(start);
-                    write_expr(s, right, r1c1, shift, None);
+                    write_expr(s, right, d, shift, None);
                 }
             }
         }
         Expr::Call(name, args) => {
-            s.push_str(name);
+            s.push_str(&d.function(name));
             s.push('(');
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                write_expr(s, a, r1c1, shift, local_table);
-            }
+            write_list(s, args, arg_sep, d, shift, local_table);
             s.push(')');
         }
         Expr::Invoke(c, args) => {
-            write_expr(s, c, r1c1, shift, local_table);
+            write_expr(s, c, d, shift, local_table);
             s.push('(');
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                write_expr(s, a, r1c1, shift, local_table);
-            }
+            write_list(s, args, arg_sep, d, shift, local_table);
             s.push(')');
         }
         Expr::Missing => {}
         Expr::Paren(x) => {
             s.push('(');
-            write_expr(s, x, r1c1, shift, local_table);
+            write_expr(s, x, d, shift, local_table);
             s.push(')');
         }
     }

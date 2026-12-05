@@ -127,11 +127,11 @@ pub(super) fn kind_of_application(application: &str) -> ProducerKind {
 
 /// `(Application, AppVersion)` of an extended properties part.
 fn app_properties(xml: &[u8]) -> (Option<String>, Option<String>) {
-    (first_text(xml, b"Application"), first_text(xml, b"AppVersion"))
+    (first_text(xml, "Application"), first_text(xml, "AppVersion"))
 }
 
 /// The trimmed text of the first element with the local name `name` that has any.
-fn first_text(xml: &[u8], name: &[u8]) -> Option<String> {
+fn first_text(xml: &[u8], name: &str) -> Option<String> {
     use quick_xml::XmlVersion;
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(xml);
@@ -141,9 +141,8 @@ fn first_text(xml: &[u8], name: &[u8]) -> Option<String> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => inside = local_name(e.name().as_ref()) == name,
             Ok(Event::Text(t)) if inside => {
-                if let Ok(text) = t.xml_content(XmlVersion::Explicit1_0)
-                    && !text.trim().is_empty()
-                {
+                let text = t.xml_content(XmlVersion::Explicit1_0);
+                if !text.trim().is_empty() {
                     return Some(text.trim().to_string());
                 }
             }
@@ -158,7 +157,7 @@ fn first_text(xml: &[u8], name: &[u8]) -> Option<String> {
 /// What an OpenDocument file names as its producer: `<meta:generator>` (`LibreOffice/25.2…`,
 /// `OpenOffice.org/3.2…`), in `meta.xml` of a package or in a flat `.fods` document itself.
 fn odf_generator(xml: &[u8]) -> Option<String> {
-    first_text(xml, b"generator")
+    first_text(xml, "generator")
 }
 
 /// The namespaces (and other attribute values) the root element of `xml` declares.
@@ -169,7 +168,7 @@ fn root_attribute_values(xml: &[u8]) -> Vec<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e) | Event::Empty(e)) => {
-                return e.attributes().with_checks(false).flatten().map(|a| String::from_utf8_lossy(&a.value).into_owned()).collect();
+                return e.attributes().with_checks(false).flatten().map(|a| a.value.into_owned()).collect();
             }
             Ok(Event::Eof) | Err(_) => return Vec::new(),
             Ok(_) => {}
@@ -190,7 +189,7 @@ fn root_declares_libreoffice(xml: &[u8]) -> bool {
 }
 
 /// Whether the root element of `xml` carries the attribute `key` (qualified name as written).
-fn root_has_attribute(xml: &[u8], key: &[u8]) -> bool {
+fn root_has_attribute(xml: &[u8], key: &str) -> bool {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
@@ -213,17 +212,16 @@ fn custom_property(xml: &[u8], name: &str) -> Option<String> {
     let mut inside = false;
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"property" => {
-                inside = e.attributes().with_checks(false).flatten().any(|a| a.key.as_ref() == b"name" && a.value.as_ref() == name.as_bytes());
+            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == "property" => {
+                inside = e.attributes().with_checks(false).flatten().any(|a| a.key.as_ref() == "name" && a.value == name);
             }
             Ok(Event::Text(t)) if inside => {
-                if let Ok(text) = t.xml_content(XmlVersion::Explicit1_0)
-                    && !text.trim().is_empty()
-                {
+                let text = t.xml_content(XmlVersion::Explicit1_0);
+                if !text.trim().is_empty() {
                     return Some(text.trim().to_string());
                 }
             }
-            Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"property" => inside = false,
+            Ok(Event::End(e)) if local_name(e.name().as_ref()) == "property" => inside = false,
             Ok(Event::Eof) | Err(_) => return None,
             Ok(_) => {}
         }
@@ -299,7 +297,7 @@ pub(super) fn detect(bytes: &[u8]) -> Producer {
         let head = workbook_head(&mut zip, &names);
         if let Some(kind) = last_saved_by(&head) {
             producer.kind = kind;
-        } else if root_has_attribute(&head, b"xml:space") {
+        } else if root_has_attribute(&head, "xml:space") {
             // Excel never writes `xml:space` on the workbook root (none of the corpus's 29,000
             // other Excel-named packages has it, and an Excel save writes the root anew); a
             // library that names its packages `Microsoft Excel` does, along with the Excel 2007
@@ -326,9 +324,9 @@ fn last_saved_by(workbook: &[u8]) -> Option<ProducerKind> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e) | Event::Empty(e)) if local_name(e.name().as_ref()) == b"fileVersion" => {
-                let app = e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == b"appName")?;
-                let app = String::from_utf8_lossy(&app.value).trim().to_ascii_lowercase();
+            Ok(Event::Start(e) | Event::Empty(e)) if local_name(e.name().as_ref()) == "fileVersion" => {
+                let app = e.attributes().with_checks(false).flatten().find(|a| a.key.as_ref() == "appName")?;
+                let app = app.value.trim().to_ascii_lowercase();
                 return match app.as_str() {
                     "" | "xl" | "excel" => None,
                     "calc" => Some(ProducerKind::LibreOffice),
@@ -339,7 +337,7 @@ fn last_saved_by(workbook: &[u8]) -> Option<ProducerKind> {
                 };
             }
             // `fileVersion` is the workbook's first child: past it, there is none.
-            Ok(Event::Start(e) | Event::Empty(e)) if local_name(e.name().as_ref()) != b"workbook" => return None,
+            Ok(Event::Start(e) | Event::Empty(e)) if local_name(e.name().as_ref()) != "workbook" => return None,
             Ok(Event::Eof) | Err(_) => return None,
             Ok(_) => {}
         }

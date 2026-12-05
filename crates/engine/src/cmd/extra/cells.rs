@@ -12,6 +12,7 @@ pub(super) fn checkbox(s: &mut Session, p: &Json) -> Result<Json> {
     let ranges = target_ranges(s, p)?;
     let si = target_sheet(s, p)?;
     edit(s, |cx| {
+        crate::cmd::edit::check_pivot_writes(cx.wb.sheet(si), ranges.iter().copied())?;
         for r in &ranges {
             if r.count() > 100_000 {
                 return Err(bad("insert.checkbox", "range too large"));
@@ -46,6 +47,7 @@ pub(super) fn toggle_checkbox(s: &mut Session, p: &Json) -> Result<Json> {
         None => d.selection.ranges.iter().flat_map(|r| r.iter().take(100_000).collect::<Vec<_>>()).collect(),
     };
     edit(s, |cx| {
+        crate::cmd::edit::check_pivot_writes(cx.wb.sheet(si), cells.iter().copied().map(gridcraft_core::RangeRef::cell))?;
         for c in cells {
             let checkbox = cx.wb.sheet(si).is_some_and(|sh| is_checkbox_cell(&cx.wb, sh, c));
             let sh = cx.sheet_mut(si)?;

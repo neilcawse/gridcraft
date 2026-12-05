@@ -1,6 +1,6 @@
 use super::{
-    Cell, CellRef, EngineError, Formula, Json, MAX_ROWS, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, edit, json,
-    locked_cell_error, str_param, target_range, target_ranges, target_sheet,
+    Cell, CellRef, EngineError, Formula, Json, MAX_ROWS, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on,
+    check_pivot_writes, edit, json, locked_cell_error, row_write_ranges, str_param, target_range, target_ranges, target_sheet,
 };
 
 // ---------------------------------------------------------------- entry
@@ -352,6 +352,11 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
     let input = p.get("input").or_else(|| p.get("value")).map(json_to_input).ok_or_else(|| bad("cell.set", "missing `input` (or `value`)"))?;
     let array = bool_param(p, "array").unwrap_or(false);
     let d = s.doc()?;
+    // Legacy Ctrl+Shift+Enter writes the selection, but only when it contains the edited cell
+    // on the active sheet. Otherwise a regular entry and a one-cell array have the same footprint.
+    let selected = d.selection.current();
+    let range = if array && sheet == d.wb.active_sheet() && selected.contains(at) { selected } else { RangeRef::cell(at) };
+    check_pivot_writes(d.wb.sheet(sheet), [range])?;
     if let Some(sh) = d.wb.sheet(sheet)
         && sh.is_protected()
         && d.wb.styles.get(sh.style_id(at)).protection.locked
@@ -359,13 +364,9 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
     {
         return Err(EngineError::Other(m));
     }
-    let active_sheet = s.doc()?.wb.active_sheet();
     edit(s, |cx| {
+        cx.entry = true;
         if array {
-            // Legacy Ctrl+Shift+Enter array formula over the selection, when the selection holds
-            // the cell; a cell elsewhere (or on another sheet) gets a one-cell array.
-            let selected = cx.sel.current();
-            let range = if sheet == active_sheet && selected.contains(at) { selected } else { RangeRef::cell(at) };
             let mut cell = typed_input_to_cell(&input, sheet, range.start, &mut cx.wb)?.unwrap_or_default();
             // Excel forms no array from a constant: every cell of the selection takes the value.
             if cell.formula.is_none() && !range.is_single() {
@@ -511,17 +512,16 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
     if rows.len() > MAX_ROWS as usize {
         return Err(bad("range.setValues", "too many rows"));
     }
+    check_pivot_writes(s.doc()?.wb.sheet(sheet), row_write_ranges(start, rows.iter().map(|row| row.as_array().map_or(1, Vec::len))))?;
     let mut count = 0;
     // The strings typed input read as something other than the text given, for the result: a
     // caller can notice a "05/04/2026" that became a date without reading the file back (#2255).
     let mut converted: Vec<(CellRef, String)> = Vec::new();
     let mut converted_count = 0;
     edit(s, |cx| {
+        cx.entry = true;
         for (ri, row) in rows.iter().enumerate() {
-            let cols: Vec<&Json> = match row.as_array() {
-                Some(a) => a.iter().collect(),
-                None => vec![row],
-            };
+            let cols = row.as_array().map_or(std::slice::from_ref(row), Vec::as_slice);
             for (ci, v) in cols.iter().enumerate() {
                 let Some(at) = start.offset(ri as i64, ci as i64) else { continue };
                 let input = json_to_input(v);
@@ -612,9 +612,11 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
 pub(super) fn range_fill(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let ranges = target_ranges(s, p)?;
+    check_pivot_writes(s.doc()?.wb.sheet(sheet), ranges.iter().copied())?;
     let input = str_param(p, "input").unwrap_or("").to_string();
     let origin = s.doc()?.selection.active;
     edit(s, |cx| {
+        cx.entry = true;
         // Cache parsing and automatic formats by style, but defer local table binding until
         // the destination is known. Cells of the same style can belong to different tables. A
         // destination outside every table refuses the whole fill, as typing it there would.

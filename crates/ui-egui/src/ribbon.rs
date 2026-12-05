@@ -21,12 +21,14 @@ mod galleries;
 mod home;
 mod insert;
 mod page_layout;
+mod pivot_tabs;
 mod review;
 mod shortcuts;
 mod title_bar;
 mod view;
 
 use automate::automate;
+pub(crate) use contextual::selected_pivot;
 use contextual::{chart_design, table_design};
 pub(crate) use controls::{ComboResult, editable_combo};
 use controls::{act, keytip};
@@ -36,6 +38,7 @@ pub use home::FONTS;
 use home::home;
 use insert::{draw, insert};
 use page_layout::page_layout;
+pub(crate) use pivot_tabs::{ANALYZE, DESIGN, field_list_enabled};
 use review::review;
 pub(crate) use shortcuts::quick_analysis;
 pub use shortcuts::shortcut;
@@ -51,9 +54,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let collapsed = app.ui.ribbon_collapsed;
     let h = if collapsed { 34.0 } else { 34.0 + 92.0 };
-    // A contextual tab exists only while its object is selected (Excel hides Table Design once the
-    // cell leaves the table); a remembered one that is gone would draw an empty ribbon.
-    if CONTEXTUAL_TABS.contains(&app.ui.ribbon_tab.as_str()) && !contextual_tabs(app).contains(&app.ui.ribbon_tab.as_str()) {
+    let ctx_tabs = contextual_tabs(app);
+    // A remembered contextual tab must not leave the ribbon empty once its selection is gone.
+    if CONTEXTUAL_TABS.contains(&app.ui.ribbon_tab.as_str()) && !ctx_tabs.contains(&app.ui.ribbon_tab.as_str()) {
         app.ui.ribbon_tab = "Home".to_string();
     }
     egui::Panel::top("ribbon")
@@ -69,16 +72,14 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     if app.chrome.file_tab {
                         file_menu(app, ui);
                     }
-                    let mut tabs: Vec<&str> = TABS.to_vec();
-                    let ctx_tabs = contextual_tabs(app);
-                    tabs.extend(ctx_tabs.iter());
-                    for tab in tabs {
+                    for tab in TABS.iter().copied().chain(ctx_tabs.iter().copied()) {
                         let active = app.ui.ribbon_tab == tab;
                         let contextual = ctx_tabs.contains(&tab);
                         let font = theme::ui_font(13.5);
                         let label = app.ui.language.tr_tab(tab);
                         let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x;
                         let (r, resp) = ui.allocate_exact_size(vec2(tw + 22.0, 30.0), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
                         if resp.hovered() && !active {
                             ui.painter().rect_filled(r.shrink2(vec2(2.0, 4.0)), 5.0, t.hover);
                         }
@@ -105,8 +106,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         if resp.double_clicked() {
                             app.ui.ribbon_collapsed = !collapsed;
                         }
-                        if app.keytips.prefix() == Some("")
+                        if let Some(prefix) = app.keytips.prefix()
                             && let Some(sequence) = keytip_table::tab_sequence(tab)
+                            && sequence.starts_with(prefix)
                         {
                             keytip(app, ui, sequence, pos2(r.center().x, r.bottom() - 1.0));
                         }
@@ -156,6 +158,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                             "Automate" => automate(app, ui),
                             "Table Design" => table_design(app, ui),
                             "Chart Design" => chart_design(app, ui),
+                            ANALYZE => pivot_tabs::analyze(app, ui),
+                            DESIGN => pivot_tabs::design(app, ui),
                             crate::paper_view::TAB => crate::paper_view::ribbon_tab(app, ui),
                             _ => home(app, ui),
                         }
@@ -275,7 +279,7 @@ fn theme_choices(app: &mut SheetApp, ui: &mut Ui) {
     }
 }
 
-const CONTEXTUAL_TABS: [&str; 3] = ["Table Design", "Chart Design", crate::paper_view::TAB];
+const CONTEXTUAL_TABS: [&str; 5] = ["Table Design", "Chart Design", ANALYZE, DESIGN, crate::paper_view::TAB];
 
 fn contextual_tabs(app: &SheetApp) -> Vec<&'static str> {
     let mut v = Vec::new();
@@ -287,6 +291,9 @@ fn contextual_tabs(app: &SheetApp) -> Vec<&'static str> {
         }
         if app.selected_chart().is_some_and(|id| sh.charts.iter().any(|c| c.id == id)) {
             v.push("Chart Design");
+        }
+        if selected_pivot(app).is_some() {
+            v.extend([ANALYZE, DESIGN]);
         }
         if app.grid.hf_edit.is_some() {
             v.push(crate::paper_view::TAB);
@@ -313,6 +320,7 @@ mod tooltip_tests {
             include_str!("ribbon/home.rs"),
             include_str!("ribbon/insert.rs"),
             include_str!("ribbon/page_layout.rs"),
+            include_str!("ribbon/pivot_tabs.rs"),
             include_str!("ribbon/review.rs"),
             include_str!("ribbon/shortcuts.rs"),
             include_str!("ribbon/title_bar.rs"),
