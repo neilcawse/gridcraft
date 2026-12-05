@@ -43,7 +43,11 @@ impl RangeSum {
 }
 
 fn zero_cancellation(sum: f64, lhs: f64, rhs: f64) -> f64 {
-    if sum != 0.0 && lhs.is_sign_negative() != rhs.is_sign_negative() && sum.abs() <= lhs.abs().max(rhs.abs()) * (2.0 * f64::EPSILON) {
+    if sum.is_finite()
+        && sum != 0.0
+        && lhs.is_sign_negative() != rhs.is_sign_negative()
+        && sum.abs() <= lhs.abs().max(rhs.abs()) * (2.0 * f64::EPSILON)
+    {
         0.0
     } else {
         sum
@@ -320,6 +324,14 @@ pub(super) fn binary_scalar(op: BinOp, a: &Value, b: &Value, sys: gridcraft_core
 #[cfg(test)]
 mod tests {
     use super::{Array, BinOp, CellError, MAX_CELLS, Value, broadcast_len, concat_arrays, try_zip2};
+
+    #[test]
+    fn root_addition_does_not_zero_a_nonfinite_operand() {
+        let bad = Value::Number(f64::INFINITY);
+        let finite = Value::Number(1.0);
+        let sys = gridcraft_core::DateSystem::default();
+        assert_eq!(super::binary_values_in(BinOp::Sub, &bad, &finite, sys, false, true), Value::Error(CellError::Num));
+    }
 
     /// The broadcast stops at the first refused cell: nothing after it is visited.
     #[test]

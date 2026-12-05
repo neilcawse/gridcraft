@@ -117,6 +117,15 @@ fn subtotal_nine_zeroes_the_last_numeric_addition() {
 }
 
 #[test]
+fn overflowing_sums_remain_number_errors() {
+    let mut t = T::new();
+    for (at, formula) in [("A1", "=SUM(1E308,1E308,-1E308)"), ("A2", "=SUBTOTAL(9,1E308,1E308,-1E308)")] {
+        t.set(at, formula);
+        assert_eq!(t.get(at), Value::Error(CellError::Num));
+    }
+}
+
+#[test]
 fn power_operator_and_function_share_odd_reciprocal_exponents() {
     let mut t = T::new();
     // Excel's cached result in a public test workbook is approximately -2 for POWER(-8, 1/3) and (-8)^(1/3).
