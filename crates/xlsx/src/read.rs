@@ -126,9 +126,11 @@ impl SheetNames {
         self.taken.insert(name.to_ascii_lowercase())
     }
 
-    /// A valid name for the `i`-th sheet based on `name`, not yet taken; it is recorded as taken.
+    /// A name for the `i`-th sheet based on `name`, not yet taken; it is recorded as taken.
+    /// `name` is already one the file formats allow apart from being blank
+    /// ([`crate::import_rules::readable_sheet_name`] makes it so).
     pub(crate) fn unique(&mut self, name: &str, i: usize) -> String {
-        let mut base: String = name.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
+        let mut base = name.to_owned();
         // Excel accepts names made up of spaces: only an empty name is missing.
         if base.is_empty() {
             base = format!("Sheet{}", i + 1);
@@ -596,7 +598,20 @@ pub fn read_xlsx<'a>(
         // The first of duplicate ids wins, as a linear search would find it.
         rel_by_id.entry(r.id.as_str()).or_insert(r);
     }
-    let mut names = SheetNames::default();
+    // The worksheets' names, repaired where the file formats forbid them before any sheet is read,
+    // so a repaired name never takes the one a later sheet stores. `name` is an `ST_Xstring`
+    // (ECMA-376 Part 1 §18.2.19, §22.9.2.19): its escapes decode first (`_x0003_` is U+0003).
+    let raw: Vec<(usize, &str)> = sheet_els
+        .iter()
+        .enumerate()
+        .filter(|(_, se)| se.attr("id").and_then(|id| rel_by_id.get(id)).is_some_and(|r| r.kind == "worksheet"))
+        .map(|(i, se)| (i, se.attr("name").unwrap_or("")))
+        .collect();
+    let decoded: Vec<String> = raw.iter().map(|&(_, name)| xml::decode_xstring(name)).collect();
+    let stored: Vec<(usize, &str)> = raw.iter().zip(&decoded).map(|(&(i, _), name)| (i, name.as_str())).collect();
+    let repaired = crate::import_rules::stored_sheet_names(&stored, crate::import_rules::Duplicates::Rename, &mut cx.report).map_err(IoError::Format)?;
+    let final_names: Vec<&str> = repaired.as_ref().unwrap_or(&decoded).iter().map(String::as_str).collect();
+    let mut worksheet_names = final_names.iter().copied();
     let mut kept_sheet_needs_sst = false;
     for (i, se) in sheet_els.iter().enumerate() {
         let name = se.attr("name").unwrap_or("").to_string();
@@ -621,7 +636,7 @@ pub fn read_xlsx<'a>(
             file_to_model.push(None);
             continue;
         }
-        let name = names.unique(&name, i);
+        let name = worksheet_names.next().unwrap_or_default().to_owned();
         cx.legacy_formulas.clear();
         cx.drawing_kept = Default::default();
         cx.pivot_parts.clear();
@@ -705,6 +720,18 @@ pub fn read_xlsx<'a>(
             }
         }
     }
+    // References to a repaired sheet follow it, as in the `.xls` and XLSB readers. Formula text
+    // decodes no escape yet (see the X95 notes), so a formula names a sheet by its name as the
+    // file spells it: that spelling follows the sheet's name, unless another sheet has it now (a
+    // later sheet stored under a name an earlier one has is renamed, and references to that name
+    // keep reading the first).
+    let renames: Vec<(&str, &str)> = raw
+        .iter()
+        .zip(&final_names)
+        .filter(|&(&(_, spelled), &name)| spelled != name && !final_names.iter().any(|n| n.eq_ignore_ascii_case(spelled)))
+        .map(|(&(_, spelled), &name)| (spelled, name))
+        .collect();
+    crate::import_rules::follow_sheet_renames(&mut wb, &renames);
 
     // Document properties.
     if let Some(r) = find_rel(&root_rels, "core-properties").cloned()

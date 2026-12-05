@@ -823,6 +823,42 @@ fn rewrite_text(t: &mut String, f: &dyn Fn(Expr) -> Expr) -> bool {
     rewrite_with(t, f, gridcraft_formula::parse)
 }
 
+/// The longest sheet name, in characters ([MS-XLS] 2.4.28 BoundSheet8 `stName`, [MS-XLSB]
+/// 2.4.316 BrtBundleSh `strName`, [MS-OI29500] §18.2.19 a for XLSX).
+pub const MAX_SHEET_NAME_CHARS: usize = 31;
+
+/// Whether no sheet name may hold `c`. BoundSheet8 and BrtBundleSh forbid U+0000, U+0003 and
+/// `: \ / * ? [ ]`; [MS-OI29500] §18.2.19 a holds an XLSX name to the sheet-name characters of
+/// ISO/IEC 29500-1 §18.17, which leave out `: \ / * ? [ ]`; and U+0000 is not an XML 1.0
+/// character (XML 1.0 §2.2 `Char`), so no XML format can hold it.
+pub fn forbidden_in_sheet_name(c: char) -> bool {
+    matches!(c, '\0' | '\u{3}' | ':' | '\\' | '/' | '?' | '*' | '[' | ']')
+}
+
+/// Why `name` can't be a sheet's name in any of the file formats, as one sentence, or `None`
+/// when it can: it is blank or longer than [`MAX_SHEET_NAME_CHARS`] characters, holds a
+/// character [`forbidden_in_sheet_name`] refuses, or begins or ends with an apostrophe (the
+/// sheet-name grammar of ISO/IEC 29500-1 §18.17, which [MS-OI29500] §18.2.19 a applies to XLSX;
+/// Microsoft's "Rename a worksheet"). Uniqueness and the reserved `History` depend on the
+/// workbook and on who gives the name: [`Workbook::check_sheet_name`],
+/// [`Workbook::check_read_sheet_name`]. The fold for uniqueness is ASCII only.
+pub fn sheet_name_fault(name: &str) -> Option<&'static str> {
+    let n = name.chars().count();
+    if n == 0 {
+        Some("A sheet name can't be blank.")
+    } else if n > MAX_SHEET_NAME_CHARS {
+        Some("A sheet name can't be longer than 31 characters.")
+    } else if name.contains(['\0', '\u{3}']) {
+        Some("A sheet name can't contain the control characters U+0000 or U+0003.")
+    } else if name.chars().any(forbidden_in_sheet_name) {
+        Some("A sheet name can't contain any of these characters: : \\ / ? * [ ]")
+    } else if name.starts_with('\'') || name.ends_with('\'') {
+        Some("A sheet name can't begin or end with an apostrophe.")
+    } else {
+        None
+    }
+}
+
 impl Workbook {
     /// Rewrites every reference the workbook holds with `f`, given where each is held, in one
     /// place: cell formulas (keeping their array and spill kind), defined names, conditional
@@ -1071,35 +1107,22 @@ impl Workbook {
     pub fn next_sheet_name(&self) -> String {
         (1..).map(|n| format!("Sheet{n}")).find(|n| self.sheet_index(n).is_none()).unwrap_or_else(|| "Sheet".into())
     }
-    /// Validates a sheet name like Excel: 1–31 chars, none of `: \ / ? * [ ]`, not starting or
-    /// ending with `'`, not the reserved `History`, unique (case-insensitive) unless it is
-    /// `except`'s own name.
+    /// Validates a name a person gives a sheet (create, rename, a new sheet a command makes):
+    /// [`sheet_name_fault`]'s rules, not `History` ("a reserved word Excel uses internally",
+    /// Microsoft's "Rename a worksheet"), unique (ASCII case-insensitive) unless it is `except`'s
+    /// own name.
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
         self.sheet_name_rules(name, except, true)
     }
     /// [`Workbook::check_sheet_name`] for a name a file holds: the rules of the file formats
-    /// ([MS-XLS] 2.4.28 BoundSheet8, [MS-XLSB] 2.4.316 BrtBundleSh), which don't reserve
-    /// `History`. Excel refuses that name when a person types it; a sheet a file stores under it
-    /// opens with its name as stored.
+    /// ([`sheet_name_fault`]), which don't reserve `History`. Excel refuses that name when a
+    /// person types it; a sheet a file stores under it opens with its name as stored.
     pub fn check_read_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
-        if name.contains(['\0', '\u{3}']) {
-            return Err("A stored sheet name can't contain U+0000 or U+0003.".into());
-        }
         self.sheet_name_rules(name, except, false)
     }
     fn sheet_name_rules(&self, name: &str, except: Option<usize>, reserve_history: bool) -> Result<(), String> {
-        let n = name.chars().count();
-        if n == 0 {
-            return Err("A sheet name can't be blank.".into());
-        }
-        if n > 31 {
-            return Err("A sheet name can't be longer than 31 characters.".into());
-        }
-        if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
-            return Err("A sheet name can't contain any of these characters: : \\ / ? * [ ]".into());
-        }
-        if name.starts_with('\'') || name.ends_with('\'') {
-            return Err("A sheet name can't begin or end with an apostrophe.".into());
+        if let Some(fault) = sheet_name_fault(name) {
+            return Err(fault.into());
         }
         if reserve_history && name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
@@ -1680,6 +1703,27 @@ mod tests {
         assert!(wb.check_sheet_name("a/b", None).is_err());
         assert!(wb.check_sheet_name(&"x".repeat(32), None).is_err());
         assert!(wb.check_sheet_name("Budget 2026", None).is_ok());
+    }
+
+    /// One rule for every path: what the formats forbid is refused both for a typed name and
+    /// for a stored one; only `History` differs, reserved when a person names a sheet.
+    #[test]
+    fn the_sheet_name_rule_covers_what_the_formats_forbid() {
+        let wb = Workbook::new();
+        let long = "x".repeat(32);
+        for bad in ["", long.as_str(), "a\0b", "a\u{3}b", "a:b", "a\\b", "a/b", "a?b", "a*b", "a[b", "a]b", "'a", "a'"] {
+            let fault = sheet_name_fault(bad);
+            assert!(fault.is_some(), "{bad:?}");
+            assert_eq!(wb.check_sheet_name(bad, None).err().as_deref(), fault, "{bad:?}");
+            assert_eq!(wb.check_read_sheet_name(bad, None).err().as_deref(), fault, "{bad:?}");
+        }
+        for good in ["x".repeat(31).as_str(), " ", "it's", "a\u{1}b", "Ä"] {
+            assert_eq!(sheet_name_fault(good), None, "{good:?}");
+        }
+        assert!(forbidden_in_sheet_name('\0') && forbidden_in_sheet_name('\u{3}') && !forbidden_in_sheet_name('\''));
+        assert!(wb.check_sheet_name("history", None).is_err());
+        assert!(wb.check_read_sheet_name("History", None).is_ok());
+        assert!(wb.check_read_sheet_name("SHEET1", None).is_err());
     }
 
     #[test]

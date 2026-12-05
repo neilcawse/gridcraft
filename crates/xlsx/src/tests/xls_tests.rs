@@ -1336,7 +1336,7 @@ fn scoped_xls_names_report_unproven_bindings_on_open_and_save() {
 fn legacy_name_notice_respects_lexical_bindings_and_quoted_sheet_names() {
     use gridcraft_model::{Cell, DefinedName, Formula, Sheet, Workbook};
     let mut wb = Workbook::new();
-    wb.sheets.push(std::sync::Arc::new(Sheet::new("'Edge'")));
+    wb.sheets.push(std::sync::Arc::new(Sheet::new("Edge's")));
     for (name, scope, formula) in
         [("Shadowed", None, "IV1"), ("Relative", Some(1), "IV1"), ("Calling", None, "LAMBDA(IV1)"), ("Explicit", None, "LAMBDA(IV1)")]
     {
@@ -1351,7 +1351,7 @@ fn legacy_name_notice_respects_lexical_bindings_and_quoted_sheet_names() {
         });
     }
     for (row, text) in
-        ["LET(Shadowed,2,Shadowed+1)", "LAMBDA(Shadowed,Shadowed)(1)", "'''Edge'''!Relative", "Calling()", "LET(Explicit,1,_xludf.Explicit())"]
+        ["LET(Shadowed,2,Shadowed+1)", "LAMBDA(Shadowed,Shadowed)(1)", "'Edge''s'!Relative", "Calling()", "LET(Explicit,1,_xludf.Explicit())"]
             .into_iter()
             .enumerate()
     {
@@ -1363,7 +1363,7 @@ fn legacy_name_notice_respects_lexical_bindings_and_quoted_sheet_names() {
     let (_, report) = crate::write_xlsx_named_with(&wb, crate::XlsxKind::Workbook, "Names.xlsx", functions).unwrap();
     let first = &report.warnings[0];
     assert!(first.contains("Shadowed (workbook) (no checked use found)"), "{first}");
-    assert!(first.contains("Relative ('Edge') from Sheet1!A3"), "{first}");
+    assert!(first.contains("Relative (Edge's) from Sheet1!A3"), "{first}");
     assert!(first.contains("Calling (workbook) from Sheet1!A4"), "{first}");
     assert!(first.contains("Explicit (workbook) from Sheet1!A5"), "{first}");
     assert!(!first.contains("Sheet1!A1") && !first.contains("Sheet1!A2"), "{first}");

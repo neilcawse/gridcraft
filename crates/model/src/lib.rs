@@ -53,8 +53,8 @@ pub use style::{
 };
 pub use workbook::{
     CalcMode, CalcSettings, DefinedName, DefinitionUid, DocProps, EQUATION_BUDGET_MESSAGE, ExternalBook, ExternalName, ExternalSheet,
-    MAX_EQUATION_LAYOUT_BYTES, PhoneticProps, PhoneticRun, PhoneticString, RefHost, ScriptDefault, ShowObjects, TextDefaults, Workbook, WorkbookView,
-    WriteReservation,
+    MAX_EQUATION_LAYOUT_BYTES, MAX_SHEET_NAME_CHARS, PhoneticProps, PhoneticRun, PhoneticString, RefHost, ScriptDefault, ShowObjects, TextDefaults,
+    Workbook, WorkbookView, WriteReservation, forbidden_in_sheet_name, sheet_name_fault,
 };
 
 /// Font used for new workbooks. Only a name: renderers substitute an available open font

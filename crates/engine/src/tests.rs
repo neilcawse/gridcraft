@@ -11551,6 +11551,7 @@ fn text_to_columns_keeps_a_mid_field_quote() {
 mod seams;
 mod sheet_copy_names;
 mod sheet_copy_tables;
+mod sheet_name_rule;
 
 #[test]
 fn a_saved_workbook_keeps_its_values_until_an_edit_reaches_them() {

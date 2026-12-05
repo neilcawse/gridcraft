@@ -571,8 +571,8 @@ fn a_deleted_sheet_name_is_not_replaced_by_the_workbooks() {
 
 #[test]
 fn a_renamed_source_sheet_is_renamed_in_the_kept_cache() {
-    let (mut wb, _) = read_xlsx(&scoped_package("My 'Data'", true)).unwrap();
-    assert_eq!(wb.sheet(0).unwrap().pivots[0].source, "'My ''Data'''!rData");
+    let (mut wb, _) = read_xlsx(&scoped_package("My 'Data' Q", true)).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().pivots[0].source, "'My ''Data'' Q'!rData");
     // What `sheet.rename` does: the sheet, the PivotTable's source qualifier and the text its
     // binding was made for.
     Arc::make_mut(&mut wb.sheets[1]).name = "O'Brien & Co".into();

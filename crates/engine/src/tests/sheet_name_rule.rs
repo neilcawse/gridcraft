@@ -1,0 +1,67 @@
+//! One sheet-name rule on every path that names a sheet: commands (desktop, web, MCP and API
+//! all run `sheet.insert` and `sheet.rename`) refuse what the model rule forbids, and a
+//! GridCraft JSON file's forbidden names are repaired on open as every other reader repairs them.
+
+use std::sync::Arc;
+
+use gridcraft_core::CellRef;
+use gridcraft_model::{Cell, DefinedName, Formula, Sheet, Workbook};
+use serde_json::json;
+
+use super::s;
+use crate::io::{open_bytes, save_bytes};
+
+/// What the model rule forbids when a person names a sheet: the formats' rule (controls,
+/// punctuation, end apostrophes, blank, too long) and the reserved `History`.
+const FORBIDDEN: [&str; 7] = ["a\u{3}b", "a\0b", "'Edge", "Edge'", "a:b", "History", "1234567890123456789012345678901x"];
+
+#[test]
+fn creating_or_renaming_a_sheet_refuses_what_the_rule_forbids_with_its_message() {
+    let mut s = s();
+    for bad in FORBIDDEN {
+        let expected = s.doc().unwrap().wb.check_sheet_name(bad, None).unwrap_err();
+        let err = s.execute("sheet.insert", json!({"name": bad})).unwrap_err().to_string();
+        assert!(err.contains(&expected), "insert {bad:?}: {err}");
+        let err = s.execute("sheet.rename", json!({"sheet": 0, "name": bad})).unwrap_err().to_string();
+        assert!(err.contains(&expected), "rename {bad:?}: {err}");
+    }
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!(wb.sheets.iter().map(|sh| sh.name.as_str()).collect::<Vec<_>>(), ["Sheet1"], "nothing was created or renamed");
+    s.execute("sheet.insert", json!({"name": "it's"})).unwrap();
+    s.execute("sheet.rename", json!({"sheet": 0, "name": "Q1 2026"})).unwrap();
+}
+
+/// A GridCraft JSON workbook written with names the formats forbid (by an older build, or by
+/// hand) opens with them repaired, one warning, and the formulas and defined names that name a
+/// repaired sheet following it; it then saves as XLSX.
+#[test]
+fn a_json_workbook_with_forbidden_sheet_names_opens_repaired_with_references_following() -> Result<(), Box<dyn std::error::Error>> {
+    let mut saved = Workbook::new();
+    saved.sheets = ["Main", "Q?1", "'Edge'", "a\u{3}b", "Data", "data", "Q1"].map(|n| Arc::new(Sheet::new(n))).to_vec();
+    let main = Arc::make_mut(&mut saved.sheets[0]);
+    for (a1, f) in [("A1", "'Q?1'!A1"), ("A2", "'''Edge'''!A1"), ("A3", "Data!A1")] {
+        main.set_cell(CellRef::parse(a1).ok_or(a1)?, Cell::formula(Formula::new(f)));
+    }
+    saved.names.push(DefinedName {
+        name: "Rate".into(),
+        scope: None,
+        formula: "'Q?1'!$A$1".into(),
+        comment: String::new(),
+        hidden: false,
+        uid: Default::default(),
+        legacy_grid: false,
+    });
+    let (wb, warnings) = open_bytes("book.json", &save_bytes(&saved, "book.json")?)?;
+    let names: Vec<&str> = wb.sheets.iter().map(|sh| sh.name.as_str()).collect();
+    assert_eq!(names, ["Main", "Q1 (2)", "Edge", "ab", "Data", "data (2)", "Q1"]);
+    assert_eq!(warnings.iter().filter(|w| w.contains("sheet names were shortened or renamed")).count(), 1, "{warnings:?}");
+    let text = |a1: &str| wb.sheets[0].cell(CellRef::parse(a1)?).and_then(|c| c.formula.as_ref()).map(|f| f.text().into_owned());
+    assert_eq!([text("A1"), text("A2"), text("A3")].map(Option::unwrap_or_default), ["'Q1 (2)'!A1", "Edge!A1", "Data!A1"]);
+    assert_eq!(wb.names[0].formula, "'Q1 (2)'!$A$1");
+    save_bytes(&wb, "book.xlsx")?;
+    // Allowed names open as saved, with no warning.
+    let (wb, warnings) = open_bytes("book.json", &save_bytes(&Workbook::new(), "book.json")?)?;
+    assert_eq!(wb.sheets[0].name, "Sheet1");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    Ok(())
+}
