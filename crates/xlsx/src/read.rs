@@ -927,7 +927,28 @@ pub fn read_xlsx<'a>(
 
 impl SheetQualifiers<'_> {
     fn rewrite_modeled(&self, wb: &mut Workbook) {
+        // Consolidation ranges named their sheets through the import resolver as they were read
+        // (`pivot::read`), so they hold final names already. Rewriting them again would read a
+        // final name as a stored spelling (a second `ST_Xstring` decode, or a span): set them
+        // aside for this pass.
+        let mut ranges = Vec::new();
+        for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+            if !sheet.pivots.iter().any(|pt| !pt.consolidation_ranges().is_empty()) {
+                continue;
+            }
+            for (pi, pt) in Arc::make_mut(sheet).pivots.iter_mut().enumerate() {
+                if let Some(gridcraft_model::PivotCacheKind::Consolidation(c)) = pt.cached.as_mut().map(|c| &mut c.kind) {
+                    ranges.push((si, pi, std::mem::take(&mut c.ranges)));
+                }
+            }
+        }
         wb.rewrite_references(&|_, e| self.rewrite(e));
+        for (si, pi, taken) in ranges {
+            let pt = wb.sheets.get_mut(si).and_then(|s| Arc::make_mut(s).pivots.get_mut(pi));
+            if let Some(gridcraft_model::PivotCacheKind::Consolidation(c)) = pt.and_then(|pt| pt.cached.as_mut()).map(|c| &mut c.kind) {
+                c.ranges = taken;
+            }
+        }
         let fix = |link: &str| {
             let (old, pivot) = gridcraft_core::split_sheet(link);
             let old = old?;

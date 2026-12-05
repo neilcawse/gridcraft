@@ -324,7 +324,7 @@ fn read_cache(
         return Some(CacheIn { kept: Some(kept), ..Default::default() });
     }
     if ty == "consolidation" || ty == "scenario" {
-        return read_cached_source(cx, part, &x, src, sheet_name);
+        return read_cached_source(cx, part, &x, src, sheet_name, resolve_sheet);
     }
     if ty != "worksheet" {
         cx.warn(format!("PivotTables with a data source of type \"{ty}\" are not supported; kept as plain cells"));
@@ -435,10 +435,17 @@ fn read_fields(cx: &mut Ctx<'_>, part: &str, x: &El) -> Option<Vec<FieldIn>> {
 /// cache definition `x`, part `part`): its source, fields and records (§18.10.1.21
 /// `consolidation`, §18.10.1.68 `pivotCacheRecords`). A range in another workbook, a grouped or
 /// calculated field, or records that don't fit the fields are not modelled (with a warning).
-fn read_cached_source(cx: &mut Ctx<'_>, part: &str, x: &El, src: Option<&El>, sheet_name: &str) -> Option<CacheIn> {
+fn read_cached_source(
+    cx: &mut Ctx<'_>,
+    part: &str,
+    x: &El,
+    src: Option<&El>,
+    sheet_name: &str,
+    resolve_sheet: &dyn Fn(&str) -> String,
+) -> Option<CacheIn> {
     let kind = match src.and_then(|s| s.attr("type")) {
         Some("scenario") => PivotCacheKind::Scenario,
-        _ => PivotCacheKind::Consolidation(read_consolidation(cx, src?.child("consolidation"), sheet_name)?),
+        _ => PivotCacheKind::Consolidation(read_consolidation(cx, src?.child("consolidation"), sheet_name, resolve_sheet)?),
     };
     let (fields, saved_fields) = read_cached_fields(cx, x)?;
     let (records, record_dates) = read_cached_records(cx, part, x, &saved_fields)?;
@@ -541,8 +548,9 @@ fn read_cached_records(cx: &mut Ctx<'_>, part: &str, x: &El, fields: &[PivotCach
 }
 
 /// A `consolidation` element: its page fields and ranges, each range's reference written as a
-/// worksheet source's (`Data!$A$1:$C$9`, or a defined name).
-fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str) -> Option<PivotConsolidation> {
+/// worksheet source's (`Data!$A$1:$C$9`, or a defined name). `resolve_sheet` maps a stored
+/// `rangeSet@sheet` to the sheet's final name; an unqualified cell range is on `sheet_name`.
+fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str, resolve_sheet: &dyn Fn(&str) -> String) -> Option<PivotConsolidation> {
     let Some(c) = c else {
         cx.warn("a PivotTable's consolidation source names no ranges; kept as plain cells");
         return None;
@@ -571,8 +579,10 @@ fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str) -> Opt
             cx.warn("a PivotTable consolidating ranges of another workbook is not supported; kept as plain cells");
             return None;
         }
-        // rangeSet/@sheet and @name are ST_Xstring (ECMA-376 Part 1, CT_RangeSet).
-        let sheet = consolidation_sheet(rs.attr("sheet"));
+        // rangeSet/@sheet and @name are ST_Xstring (ECMA-376 Part 1, CT_RangeSet). The sheet names
+        // one sheet as stored, so the import resolver decodes it (once) and maps it to that sheet's
+        // name after any import repair; direct ranges and scoped names share the result.
+        let sheet = rs.attr("sheet").filter(|name| !name.is_empty()).map(resolve_sheet);
         let source = match (rs.attr("name").map(str::trim).filter(|n| !n.is_empty()).map(decode_xstring), rs.attr("ref")) {
             (Some(n), _) => match sheet.as_deref() {
                 Some(s) => format!("{}!{n}", quote_sheet(s)),
@@ -599,12 +609,6 @@ fn read_consolidation(cx: &mut Ctx<'_>, c: Option<&El>, sheet_name: &str) -> Opt
         return None;
     }
     Some(PivotConsolidation { auto_page: c.flag("autoPage", true), pages, ranges })
-}
-
-/// Decode the only sheet qualifier in a range set. Both direct ranges and scoped names use
-/// this result. The caller uses the report sheet for an unqualified cell range.
-fn consolidation_sheet(raw: Option<&str>) -> Option<String> {
-    raw.filter(|name| !name.is_empty()).map(decode_xstring)
 }
 
 fn valid_count(e: &El, attr: &str, actual: usize) -> bool {

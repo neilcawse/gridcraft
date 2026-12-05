@@ -242,6 +242,15 @@ fn consolidation_range_that_no_longer_resolves_is_not_written() {
 }
 
 fn replace_part(part: &str, edit: impl FnOnce(&str) -> String) -> Vec<u8> {
+    let mut edit = Some(edit);
+    replace_parts(&mut [(part, &mut |s: &str| edit.take().map_or_else(|| s.to_owned(), |f| f(s)))])
+}
+
+fn replace_parts(edits: &mut [(&str, &mut dyn FnMut(&str) -> String)]) -> Vec<u8> {
+    replace_parts_adding(edits, &[])
+}
+
+fn replace_parts_adding(edits: &mut [(&str, &mut dyn FnMut(&str) -> String)], added: &[(String, String)]) -> Vec<u8> {
     let bytes = package();
     let mut parts: Vec<(String, Vec<u8>)> = {
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
@@ -254,9 +263,12 @@ fn replace_part(part: &str, edit: impl FnOnce(&str) -> String) -> Vec<u8> {
             })
             .collect()
     };
-    let (_, xml) = parts.iter_mut().find(|(n, _)| n == part).unwrap();
-    *xml = edit(std::str::from_utf8(xml).unwrap()).into_bytes();
-    let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    for (part, edit) in edits.iter_mut() {
+        let (_, xml) = parts.iter_mut().find(|(n, _)| n == part).unwrap();
+        *xml = edit(std::str::from_utf8(xml).unwrap()).into_bytes();
+    }
+    let refs: Vec<(&str, &[u8])> =
+        parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).chain(added.iter().map(|(n, x)| (n.as_str(), x.as_bytes()))).collect();
     make_zip(&refs)
 }
 
@@ -407,5 +419,85 @@ fn broken_cache_records_warn_once_with_their_reason() {
         let sh = wb.sheet(1).unwrap();
         assert_eq!(sh.pivots.len(), 1, "{to}: only the scenario PivotTable");
         assert_eq!(sh.value(CellRef::parse("A4").unwrap()), t("Sum of Value"));
+    }
+}
+
+/// The package with the "Data" sheet stored as `stored` (`sheet@name` text, so `_xHHHH_`
+/// escapes are `ST_Xstring`), empty sheets named `extra` after "Report", and `defined_names`.
+/// Both consolidation ranges name the stored spelling; with `named`, the second range is the
+/// name `Taxes` scoped to that sheet instead of `D1:E2`.
+fn renamed_data_sheet(stored: &str, extra: &[&str], defined_names: &str, named: bool) -> Vec<u8> {
+    let sheets: String = extra.iter().enumerate().map(|(i, name)| format!(r#"<sheet name="{name}" sheetId="{}" r:id="rIdX{i}"/>"#, 10 + i)).collect();
+    let rels: String =
+        (0..extra.len()).map(|i| format!(r#"<Relationship Id="rIdX{i}" Type="{REL}/worksheet" Target="worksheets/extra{i}.xml"/>"#)).collect();
+    let parts: Vec<(String, String)> =
+        (0..extra.len()).map(|i| (format!("xl/worksheets/extra{i}.xml"), format!("<worksheet {NS}><sheetData/></worksheet>"))).collect();
+    let range_set = |s: &str| {
+        let s = s.replace(r#"sheet="Data""#, &format!(r#"sheet="{stored}""#));
+        if named { s.replacen(r#"ref="D1:E2" sheet="#, r#"name="Taxes" sheet="#, 1) } else { s }
+    };
+    let workbook = |s: &str| {
+        s.replacen(r#"name="Data""#, &format!(r#"name="{stored}""#), 1).replacen("</sheets>", &format!("{sheets}</sheets>{defined_names}"), 1)
+    };
+    replace_parts_adding(
+        &mut [
+            ("xl/workbook.xml", &mut |s: &str| workbook(s)),
+            ("xl/_rels/workbook.xml.rels", &mut |s: &str| s.replacen("</Relationships>", &format!("{rels}</Relationships>"), 1)),
+            (CONS_DEF, &mut |s: &str| range_set(s)),
+        ],
+        &parts,
+    )
+}
+
+/// Reads `bytes`, whose "Data" sheet is read as `name`, and checks the consolidation's range
+/// sources (`{sheet}` stands for `name` as a qualifier); then saves and reopens. The cache XML
+/// names `name` (as `ST_Xstring`) in both range sets and never `stale`, and the reopened sources
+/// are unchanged.
+fn assert_sources_round_trip(bytes: &[u8], name: &str, sources: [&str; 2], stale: &str) {
+    let qualifier = gridcraft_core::quote_sheet(name);
+    let sources = sources.map(|s| s.replace("{sheet}", &qualifier));
+    let ranges = |wb: &Workbook| consolidation(&wb.sheet(1).unwrap().pivots[0]).ranges.iter().map(|r| r.source.clone()).collect::<Vec<_>>();
+    let (wb, report) = read_xlsx(bytes).unwrap();
+    assert_eq!(wb.sheet(0).unwrap().name, name);
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable") || w.contains("#REF!")), "{:?}", report.warnings);
+    assert_eq!(ranges(&wb), sources);
+    let saved = write_xlsx(&wb).unwrap();
+    let parts = unzip(&saved);
+    let cons = parts.values().find(|xml| xml.contains("type=\"consolidation\"")).expect("a consolidation cache");
+    let attr = format!(r#"sheet="{}""#, crate::xml::encode_xstring(name));
+    assert_eq!(cons.matches(&attr).count(), 2, "{cons}");
+    assert!(!cons.contains(stale), "{cons}");
+    let (back, report) = read_xlsx(&saved).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("PivotTable")), "{:?}", report.warnings);
+    assert_eq!(back.sheet(0).unwrap().name, name);
+    assert_eq!(ranges(&back), sources);
+}
+
+/// `rangeSet@sheet` names one sheet, never a 3-D span: a range on the sheet stored as
+/// `Jan:Feb` (repaired to `JanFeb`) follows the repair even though sheets `Jan` and `Feb` exist.
+#[test]
+fn consolidation_range_follows_repaired_sheet_name() {
+    let bytes = renamed_data_sheet("Jan:Feb", &["Jan", "Feb"], "", false);
+    assert_sources_round_trip(&bytes, "JanFeb", ["{sheet}!$A$1:$B$3", "{sheet}!$D$1:$E$2"], "Jan:Feb");
+}
+
+/// A consolidation source that is a name scoped to the sheet stored as `Jan:Feb` names that
+/// sheet's repaired name.
+#[test]
+fn consolidation_scoped_name_follows_repaired_sheet_name() {
+    let names = r#"<definedNames><definedName name="Taxes" localSheetId="0">$D$1:$E$2</definedName></definedNames>"#;
+    let bytes = renamed_data_sheet("Jan:Feb", &["Jan", "Feb"], names, true);
+    assert_sources_round_trip(&bytes, "JanFeb", ["{sheet}!$A$1:$B$3", "{sheet}!Taxes"], "Jan:Feb");
+}
+
+/// `rangeSet@sheet` is decoded once. The sheet stored as `_x005F_x0041__x0001_` reads as
+/// `_x0041_` + U+0001 and is repaired to `_x0041_`; another sheet's stored spelling is `_x0041_`
+/// (sheet `A`). The ranges stay on the repaired sheet, for a direct range and a scoped name.
+#[test]
+fn consolidation_sheet_is_decoded_once() {
+    let names = r#"<definedNames><definedName name="Taxes" localSheetId="0">$D$1:$E$2</definedName></definedNames>"#;
+    for (defined, named, second) in [("", false, "{sheet}!$D$1:$E$2"), (names, true, "{sheet}!Taxes")] {
+        let bytes = renamed_data_sheet("_x005F_x0041__x0001_", &["_x0041_"], defined, named);
+        assert_sources_round_trip(&bytes, "_x0041_", ["{sheet}!$A$1:$B$3", second], r#"sheet="A""#);
     }
 }
