@@ -145,7 +145,7 @@ pub fn read_ods_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Resu
         import.parse(&content, Tag::Document)?;
         package.read("settings.xml").ok().flatten().map(|s| crate::ods_settings::frozen_panes(&s)).unwrap_or_default()
     };
-    import.repair_sheet_names();
+    import.repair_sheet_names()?;
     import.freeze(&panes);
     import.formulas(opts);
     import.data_pilots();
@@ -1233,10 +1233,10 @@ impl Import {
         Ok(())
     }
 
-    fn repair_sheet_names(&mut self) {
+    fn repair_sheet_names(&mut self) -> Result<(), IoError> {
         use crate::import_rules::{Duplicates, stored_sheet_names};
         let stored: Vec<_> = self.sheet_names.iter().map(|(original, _)| original.as_str()).enumerate().collect();
-        let repaired = stored_sheet_names(&stored, Duplicates::Rename, &mut self.report).expect("duplicates are repaired");
+        let repaired = stored_sheet_names(&stored, Duplicates::Rename, &mut self.report).map_err(IoError::Format)?;
         if let Some(repaired) = repaired {
             for ((_, final_name), (sheet, name)) in self.sheet_names.iter_mut().zip(self.wb.sheets.iter_mut().zip(repaired)) {
                 final_name.clone_from(&name);
@@ -1247,6 +1247,7 @@ impl Import {
                 final_name.clone_from(original);
             }
         }
+        Ok(())
     }
 
     /// Translates the named ranges, then every cell formula, once all sheets are known. What

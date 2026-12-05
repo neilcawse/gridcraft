@@ -185,7 +185,7 @@ fn sheet_qualifier_prefers_logical_names_across_round_trip() {
     let mut wb = book(&names);
     let refs = ["_x0042_!A1", "_x005F_x0042_!A1", "_x005F_x005F_x0042_!A1"];
     for (i, text) in refs.iter().enumerate() {
-        wb.sheet_mut(0).unwrap().set_cell(CellRef::new(i as u32, 0), gridcraft_model::Cell::formula(gridcraft_model::Formula::new(*text)));
+        wb.sheet_mut(0).unwrap().set_cell(CellRef::new(i as u32, 0), gridcraft_model::Cell::formula(gridcraft_model::Formula::new(text)));
     }
     for _ in 0..2 {
         let (back, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
@@ -212,6 +212,22 @@ fn sheet_qualifier_uses_raw_fallback_when_no_logical_name_matches() {
         assert_eq!(bound.value(CellRef::parse(addr).unwrap()), gridcraft_core::Value::Number(73.0));
     }
     assert_eq!(report.warnings, ["no styles part"]);
+}
+
+#[test]
+fn sheet_name_limit_counts_utf16_units_and_repairs_at_a_scalar_boundary() {
+    let astral = "𝄞".repeat(15);
+    let full = "𝄞".repeat(16);
+    let edge = format!("{astral}X");
+    let cut_inside_pair = format!("{astral}𝄞X");
+    assert_eq!(sheet_name_fault(&edge), None);
+    assert!(sheet_name_fault(&full).is_some());
+    assert!(write_xlsx(&book(&[&full])).is_err());
+    let (wb, report) = read_xlsx(&package(&[(&edge, ""), (&cut_inside_pair, "")], "")).unwrap();
+    assert_eq!(wb.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [edge.as_str(), astral.as_str()]);
+    assert!(report.warnings.iter().any(|w| w == crate::import_rules::RENAMED));
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheets[1].name, astral);
 }
 
 #[test]

@@ -823,9 +823,19 @@ fn rewrite_text(t: &mut String, f: &dyn Fn(Expr) -> Expr) -> bool {
     rewrite_with(t, f, gridcraft_formula::parse)
 }
 
-/// The longest sheet name, in characters ([MS-XLS] 2.4.28 BoundSheet8 `stName`, [MS-XLSB]
-/// 2.4.316 BrtBundleSh `strName`, [MS-OI29500] §18.2.19 a for XLSX).
-pub const MAX_SHEET_NAME_CHARS: usize = 31;
+/// Sheet-name budget in UTF-16 code units: [MS-XLS] §2.4.28 BoundSheet8 `stName` and its
+/// `ShortXLUnicodeString.cch`; [MS-XLSB] §§2.4.316 and 2.5.169 (`XLWideString.cchCharacters`).
+/// Use the same budget for XLSX ([MS-OI29500] §18.2.19 a).
+pub const MAX_SHEET_NAME_UNITS: usize = 31;
+
+/// Longest prefix of `name` that fits `units` UTF-16 code units without splitting a scalar.
+pub fn sheet_name_prefix(name: &str, mut units: usize) -> &str {
+    for (i, c) in name.char_indices() {
+        let Some(remaining) = units.checked_sub(c.len_utf16()) else { return &name[..i] };
+        units = remaining;
+    }
+    name
+}
 
 /// Whether a sheet name contains a character that cannot safely be written. BoundSheet8 and
 /// BrtBundleSh forbid U+0000, U+0003 and `: \ / * ? [ ]`; the latter are also excluded by
@@ -841,18 +851,17 @@ fn unsafe_xml_sheet_char(c: char) -> bool {
 }
 
 /// Why `name` can't be a sheet's name in any of the file formats, as one sentence, or `None`
-/// when it can: it is blank or longer than [`MAX_SHEET_NAME_CHARS`] characters, holds a
+/// when it can: it is blank or longer than [`MAX_SHEET_NAME_UNITS`] UTF-16 code units, holds a
 /// character [`forbidden_in_sheet_name`] refuses, or begins or ends with an apostrophe (the
 /// sheet-name grammar of ISO/IEC 29500-1 §18.17, which [MS-OI29500] §18.2.19 a applies to XLSX;
 /// Microsoft's "Rename a worksheet"). Uniqueness and the reserved `History` depend on the
 /// workbook and on who gives the name: [`Workbook::check_sheet_name`],
 /// [`Workbook::check_read_sheet_name`]. The fold for uniqueness is ASCII only.
 pub fn sheet_name_fault(name: &str) -> Option<&'static str> {
-    let n = name.chars().count();
-    if n == 0 {
+    if name.is_empty() {
         Some("A sheet name can't be blank.")
-    } else if n > MAX_SHEET_NAME_CHARS {
-        Some("A sheet name can't be longer than 31 characters.")
+    } else if name.encode_utf16().count() > MAX_SHEET_NAME_UNITS {
+        Some("A sheet name can't be longer than 31 UTF-16 code units.")
     } else if name.chars().any(unsafe_xml_sheet_char) {
         Some("A sheet name can't contain control characters U+0000–U+001F or U+FFFE/U+FFFF.")
     } else if name.chars().any(forbidden_in_sheet_name) {

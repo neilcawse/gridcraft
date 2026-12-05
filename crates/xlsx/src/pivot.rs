@@ -62,6 +62,8 @@ pub struct PivotPartsIn {
     pub pivot: u32,
     pub table_part: String,
     pub cache_part: String,
+    /// Encoded worksheet source sheet after import repair, if changed.
+    pub repaired_sheet: Option<String>,
 }
 
 /// Largest source block scanned for a cache (cells); bigger sources are not written.

@@ -565,12 +565,12 @@ fn rename_first_sheet(wb: &mut Workbook, path: &str) {
 }
 
 /// Names the first sheet `name`, without the characters a sheet name can't hold
-/// ([`gridcraft_model::forbidden_in_sheet_name`]) and cut to 31 characters; a result a person
+/// ([`gridcraft_model::forbidden_in_sheet_name`]) and cut to 31 UTF-16 code units; a result a person
 /// couldn't type ([`Workbook::check_sheet_name`]: blank, or the reserved `History`) keeps the
 /// default name.
 fn set_first_sheet_name(wb: &mut Workbook, stem: &str) {
-    let clean: String = stem.chars().filter(|c| !gridcraft_model::forbidden_in_sheet_name(*c)).take(gridcraft_model::MAX_SHEET_NAME_CHARS).collect();
-    let clean = clean.trim_matches('\'');
+    let clean: String = stem.chars().filter(|c| !gridcraft_model::forbidden_in_sheet_name(*c)).collect();
+    let clean = gridcraft_model::sheet_name_prefix(&clean, gridcraft_model::MAX_SHEET_NAME_UNITS).trim_matches('\'');
     if wb.check_sheet_name(clean, Some(0)).is_ok()
         && let Some(sh) = wb.sheet_mut(0)
     {

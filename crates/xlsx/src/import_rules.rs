@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gridcraft_core::{CellRef, is_r1c1_name, valid_defined_name};
-use gridcraft_model::{MAX_SHEET_NAME_CHARS, Sheet, Workbook, forbidden_in_sheet_name, sheet_name_fault};
+use gridcraft_model::{MAX_SHEET_NAME_UNITS, Sheet, Workbook, forbidden_in_sheet_name, sheet_name_fault, sheet_name_prefix};
 
 use crate::ReadReport;
 
@@ -26,7 +26,7 @@ pub(crate) fn append_rename_warning(warnings: &mut [String], sentence: &str) {
 
 /// The name for the sheet a file calls `original`, as its `index`-th sheet, with previous names
 /// already recorded: the characters [`forbidden_in_sheet_name`] rejects are dropped, as are apostrophes at either end,
-/// the rest is cut to 31 characters, an empty name becomes `Sheet<n>` (a name of spaces only is
+/// the rest is cut to 31 UTF-16 code units, an empty name becomes `Sheet<n>` (a name of spaces only is
 /// one Excel takes and is kept), and a name another sheet already has gets a ` (2)`, ` (3)`…
 /// suffix. `History` is a name the file formats allow, so a repair may give it.
 ///
@@ -35,7 +35,7 @@ pub(crate) fn append_rename_warning(warnings: &mut [String], sentence: &str) {
 /// refusing data it could show. An XLSX written from the result is one Excel opens.
 pub(crate) fn readable_sheet_name(names: &mut crate::read::SheetNames, original: &str, index: usize) -> String {
     let kept: String = original.chars().filter(|c| !forbidden_in_sheet_name(*c)).collect();
-    let cut: String = kept.trim_matches('\'').chars().take(MAX_SHEET_NAME_CHARS).collect();
+    let cut = sheet_name_prefix(kept.trim_matches('\''), MAX_SHEET_NAME_UNITS);
     // Cutting can leave the apostrophe that sat at the 31st character at the end.
     names.unique(cut.trim_end_matches('\''), index)
 }

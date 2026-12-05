@@ -45,10 +45,17 @@ impl KeptReader {
             let cache = normalize(&f.cache_part);
             let Some(at) = q.parts.iter().position(|x| normalize(&x.name) == key) else { continue };
             let part = q.parts.remove(at);
-            let Some(cache_part) = q.parts.iter().find(|x| normalize(&x.name) == cache) else {
+            let Some(cache_part) = q.parts.iter_mut().find(|x| normalize(&x.name) == cache) else {
                 cx.warn(why("its cache is not among its parts"));
                 continue;
             };
+            if let Some(sheet) = &f.repaired_sheet {
+                let Some(data) = patch_source_sheet(&cache_part.data, sheet) else {
+                    cx.warn(why("its source sheet could not follow the repair"));
+                    continue;
+                };
+                cache_part.data = Arc::from(data);
+            }
             let styles = match style_refs(&part.data, &cache_part.data, cx) {
                 Ok(s) => s,
                 Err(e) => {
@@ -176,6 +183,26 @@ pub fn kept_pivot_out(
         None
     };
     Ok(KeptPivotOut { table_xml, cache_parts })
+}
+
+/// Patch just the worksheet source's sheet attribute, leaving other attributes intact.
+fn patch_source_sheet(xml: &[u8], sheet: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(xml).ok()?;
+    let mut reader = Reader::from_str(text);
+    loop {
+        let start = usize::try_from(reader.buffer_position()).ok()?;
+        let event = reader.read_event().ok()?;
+        let end = usize::try_from(reader.buffer_position()).ok()?;
+        match event {
+            Event::Eof => return None,
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"worksheetSource" => {
+                let (_, value, _) = attribute_spans(text.get(start..end)?).into_iter().find(|(key, _, _)| *key == "sheet")?;
+                let escaped = quick_xml::escape::escape(sheet);
+                return Some(format!("{}{escaped}{}", text.get(..start + value.start)?, text.get(start + value.end..)?).into_bytes());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// `xml` (a cache definition) with the attributes of its `worksheetSource` replaced by `attrs`;

@@ -242,13 +242,12 @@ impl SheetNames {
         if self.taken.insert(base.to_ascii_lowercase()) {
             return base;
         }
-        let key: String = base.chars().take(25).collect::<String>().to_ascii_lowercase();
+        let key = gridcraft_model::sheet_name_prefix(&base, 25).to_ascii_lowercase();
         let mut n = self.next_suffix.get(&key).copied().unwrap_or(2);
         loop {
-            // 25 characters of the base, fewer once the suffix grows past ` (999)`, so the name
-            // stays within 31 characters however many duplicates there are.
+            // 25 units of the base, fewer for longer suffixes, so the name stays within budget.
             let suffix = format!(" ({n})");
-            let short: String = base.chars().take(31usize.saturating_sub(suffix.len()).min(25)).collect();
+            let short = gridcraft_model::sheet_name_prefix(&base, gridcraft_model::MAX_SHEET_NAME_UNITS.saturating_sub(suffix.len()).min(25));
             let candidate = format!("{short}{suffix}");
             n = n.saturating_add(1);
             if self.taken.insert(candidate.to_ascii_lowercase()) {
@@ -758,7 +757,7 @@ pub fn read_xlsx<'a>(
             file_to_model.push(None);
             continue;
         }
-        let name = names_by_file[i].expect("worksheet entry included in name allocation").to_owned();
+        let name = names_by_file[i].ok_or_else(|| IoError::Format("worksheet is missing its allocated sheet name".into()))?.to_owned();
         cx.legacy_formulas.clear();
         cx.drawing_kept = Default::default();
         cx.pivot_parts.clear();
@@ -839,23 +838,8 @@ pub fn read_xlsx<'a>(
             }
         }
     }
-    if let Some(qualifiers) = &qualifiers {
-        wb.rewrite_references(&|_, e| qualifiers.rewrite(e));
-        for sheet in &mut wb.sheets {
-            let fix = |link: &str| {
-                let (old, pivot) = gridcraft_core::split_sheet(link);
-                let old = old?;
-                let name = qualifiers.resolve(&old)?;
-                (!name.eq_ignore_ascii_case(&old)).then(|| format!("{}!{pivot}", gridcraft_core::quote_sheet(name)))
-            };
-            if sheet.charts.iter().filter_map(|c| c.pivot.as_deref()).any(|l| fix(l).is_some()) {
-                for chart in &mut Arc::make_mut(sheet).charts {
-                    if let Some(link) = chart.pivot.as_deref().and_then(fix) {
-                        chart.pivot = Some(link);
-                    }
-                }
-            }
-        }
+    if let Some(q) = &qualifiers {
+        q.rewrite_modeled(&mut wb);
     }
     // Only choose a PivotChart's cached points after resolving its live references.
     crate::chart::plot_pivot_caches(&mut wb, &cx.pivot_charts);
@@ -896,26 +880,8 @@ pub fn read_xlsx<'a>(
     preserve_unresolvable_pivots(&mut cx, &mut kept, &mut wb, pending_pivot_sources);
     // The kept macro sheets name their text by shared-string index: they are resolved here.
     wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model, &names_by_file);
-    if let Some(qualifiers) = &qualifiers {
-        crate::passthrough::rewrite_kept_names(&mut wb, |e| qualifiers.rewrite(e));
-        if let Some(kept) = wb.preserved.as_mut().filter(|p| !p.sheets.is_empty()) {
-            let kept = Arc::make_mut(kept);
-            let (rewritten, omitted) = crate::passthrough::repair_kept_chart_refs(kept, |a, b| qualifiers.chart_qualifier(a, b));
-            if rewritten {
-                cx.warn("References in kept chart parts followed repaired sheet names.");
-            }
-            for name in omitted {
-                crate::import_rules::append_rename_warning(
-                    &mut cx.report.warnings,
-                    &format!(" Kept sheet {name:?} has a chart reference that could not follow the repair and will be left out on save."),
-                );
-            }
-        }
-        let mut ambiguous: Vec<_> = qualifiers.ambiguous.borrow_mut().drain().collect();
-        ambiguous.sort_unstable();
-        for name in ambiguous {
-            cx.warn(format!("ambiguous sheet qualifier {name:?}: both a sheet and a 3-D span match; reference left unresolved"));
-        }
+    if let Some(q) = &qualifiers {
+        q.rewrite_kept(&mut wb, &mut cx);
     }
     if repaired.is_some()
         && (wb.vba_project.is_some()
@@ -957,6 +923,48 @@ pub fn read_xlsx<'a>(
     }
     wb.rich_texts = cx.rich_texts;
     Ok((wb, cx.report))
+}
+
+impl SheetQualifiers<'_> {
+    fn rewrite_modeled(&self, wb: &mut Workbook) {
+        wb.rewrite_references(&|_, e| self.rewrite(e));
+        let fix = |link: &str| {
+            let (old, pivot) = gridcraft_core::split_sheet(link);
+            let old = old?;
+            let name = self.resolve(&old)?;
+            (!name.eq_ignore_ascii_case(&old)).then(|| format!("{}!{pivot}", gridcraft_core::quote_sheet(name)))
+        };
+        for sheet in &mut wb.sheets {
+            if sheet.charts.iter().filter_map(|c| c.pivot.as_deref()).any(|l| fix(l).is_some()) {
+                for chart in &mut Arc::make_mut(sheet).charts {
+                    if let Some(link) = chart.pivot.as_deref().and_then(fix) {
+                        chart.pivot = Some(link);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rewrite_kept(&self, wb: &mut Workbook, cx: &mut Ctx<'_>) {
+        crate::passthrough::rewrite_kept_names(wb, |e| self.rewrite(e));
+        if let Some(kept) = wb.preserved.as_mut().filter(|p| !p.sheets.is_empty()) {
+            let (rewritten, omitted) = crate::passthrough::repair_kept_chart_refs(Arc::make_mut(kept), |a, b| self.chart_qualifier(a, b));
+            if rewritten {
+                cx.warn("References in kept chart parts followed repaired sheet names.");
+            }
+            for name in omitted {
+                crate::import_rules::append_rename_warning(
+                    &mut cx.report.warnings,
+                    &format!(" Kept sheet {name:?} has a chart reference that could not follow the repair and will be left out on save."),
+                );
+            }
+        }
+        let mut ambiguous: Vec<_> = self.ambiguous.borrow_mut().drain().collect();
+        ambiguous.sort_unstable();
+        for name in ambiguous {
+            cx.warn(format!("ambiguous sheet qualifier {name:?}: both a sheet and a 3-D span match; reference left unresolved"));
+        }
+    }
 }
 
 fn preserve_unresolvable_pivots(

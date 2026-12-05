@@ -33,6 +33,22 @@ fn creating_or_renaming_a_sheet_refuses_what_the_rule_forbids_with_its_message()
 }
 
 #[test]
+fn interactive_astral_sheet_names_and_copy_obey_the_utf16_limit() {
+    let mut s = s();
+    let base = "𝄞".repeat(15);
+    let fits = format!("{base}X");
+    let too_long = format!("{base}𝄞");
+    assert!(s.execute("home.insertSheet", json!({"name": too_long})).is_err());
+    assert!(s.execute("sheet.rename", json!({"sheet": 0, "name": too_long})).is_err());
+    s.execute("sheet.rename", json!({"sheet": 0, "name": fits})).unwrap();
+    s.execute("sheet.move", json!({"sheet": 0, "to": 1, "copy": true})).unwrap();
+    let wb = &s.doc().unwrap().wb;
+    assert_eq!(wb.sheets[0].name, fits);
+    assert_eq!(wb.sheets[1].name, format!("{} (2)", "𝄞".repeat(13)));
+    assert!(save_bytes(wb, "book.xlsx").is_ok());
+}
+
+#[test]
 fn analysis_new_sheet_refuses_trailing_control() {
     let mut s = s();
     s.execute("range.setValues", json!({"range": "A1", "values": [[1], [2], [4], [7], [3], [5]]})).unwrap();
