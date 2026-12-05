@@ -48,7 +48,9 @@ fn package() -> Vec<u8> {
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/pivotTable" Target="../pivotTables/pivotTable1.xml"/><Relationship Id="rId2" Type="{REL}/pivotTable" Target="../pivotTables/pivotTable2.xml"/></Relationships>"#
     );
     let one = |kind: &str, target: &str| {
-        format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/{kind}" Target="{target}"/></Relationships>"#)
+        format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/{kind}" Target="{target}"/></Relationships>"#
+        )
     };
     let consolidation_cache = format!(
         r#"<pivotCacheDefinition {NS} r:id="rId1" recordCount="3"><cacheSource type="consolidation"><consolidation autoPage="0"><pages count="2"><page count="2"><pageItem name="Cakes"/><pageItem name="Taxes"/></page><page count="2"><pageItem name="Cakes"/><pageItem name="Tax1"/></page></pages><rangeSets count="2"><rangeSet i1="0" i2="0" ref="A1:B3" sheet="Data"/><rangeSet i1="1" i2="1" ref="D1:E2" sheet="Data"/></rangeSets></consolidation></cacheSource><cacheFields count="5"><cacheField name="Row"><sharedItems count="2"><s v="Cake"/><s v="Muffin"/></sharedItems></cacheField><cacheField name="Column"><sharedItems count="2"><s v="Value"/><s v="Tax"/></sharedItems></cacheField><cacheField name="Value"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="1.21" maxValue="25" count="3"><n v="25"/><n v="17"/><n v="1.21"/></sharedItems></cacheField><cacheField name="Page1"><sharedItems count="2"><s v="Cakes"/><s v="Taxes"/></sharedItems></cacheField><cacheField name="Page2"><sharedItems count="2"><s v="Cakes"/><s v="Tax1"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
@@ -62,8 +64,9 @@ fn package() -> Vec<u8> {
     let scenario_cache = format!(
         r#"<pivotCacheDefinition {NS} r:id="rId1" recordCount="2"><cacheSource type="scenario"/><cacheFields count="3"><cacheField name="$B$2:$B$3"><sharedItems count="2"><s v="Original"/><s v="Expensive"/></sharedItems></cacheField><cacheField name="$B$2:$B$3 by"><sharedItems count="1"><s v="Someone"/></sharedItems></cacheField><cacheField name="res $B$5"><sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" minValue="30.25" maxValue="151.25" count="2"><n v="30.25"/><n v="151.25"/></sharedItems></cacheField></cacheFields></pivotCacheDefinition>"#
     );
-    let scenario_records =
-        format!(r#"<pivotCacheRecords {NS} count="2"><r><x v="0"/><x v="0"/><x v="0"/></r><r><x v="1"/><x v="0"/><x v="1"/></r></pivotCacheRecords>"#);
+    let scenario_records = format!(
+        r#"<pivotCacheRecords {NS} count="2"><r><x v="0"/><x v="0"/><x v="0"/></r><r><x v="1"/><x v="0"/><x v="1"/></r></pivotCacheRecords>"#
+    );
     let scenario_table = format!(
         r#"<pivotTableDefinition {NS} name="Scenarios" cacheId="5" dataCaption="Values"><location ref="G4:H6" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="1"/><pivotFields count="3"><pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField axis="axisPage" showAll="0"><items count="2"><item x="0"/><item t="default"/></items></pivotField><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="1"><field x="0"/></rowFields><pageFields count="1"><pageField fld="1" hier="-1"/></pageFields><dataFields count="1"><dataField name="res $B$5" fld="2" baseField="0" baseItem="0"/></dataFields></pivotTableDefinition>"#
     );
@@ -165,7 +168,10 @@ fn consolidation_and_scenario_sources_round_trip() {
     let bytes = write_xlsx(&wb).unwrap();
     let parts = unzip(&bytes);
     let cache_of = |ty: &str| {
-        parts.iter().find(|(k, v)| k.starts_with("xl/pivotCache/pivotCacheDefinition") && v.contains(&format!("<cacheSource type=\"{ty}\""))).map(|(_, v)| v)
+        parts
+            .iter()
+            .find(|(k, v)| k.starts_with("xl/pivotCache/pivotCacheDefinition") && v.contains(&format!("<cacheSource type=\"{ty}\"")))
+            .map(|(_, v)| v)
     };
     let cons = cache_of("consolidation").expect("a consolidation cache");
     assert!(
@@ -251,7 +257,10 @@ fn consolidation_of_another_workbook_warns() {
     };
     for (name, b) in &mut parts {
         if name == "xl/pivotCache/pivotCacheDefinition1.xml" {
-            *b = String::from_utf8(b.clone()).unwrap().replace(r#"<rangeSet i1="0" i2="0" ref"#, r#"<rangeSet i1="0" i2="0" r:id="rId9" ref"#).into_bytes();
+            *b = String::from_utf8(b.clone())
+                .unwrap()
+                .replace(r#"<rangeSet i1="0" i2="0" ref"#, r#"<rangeSet i1="0" i2="0" r:id="rId9" ref"#)
+                .into_bytes();
         }
     }
     let refs: Vec<(&str, &[u8])> = parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();

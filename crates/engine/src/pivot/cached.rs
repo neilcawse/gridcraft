@@ -61,12 +61,7 @@ pub fn consolidate(wb: &Workbook, host: usize, c: &PivotConsolidation, fields: u
         for (p, items) in c.pages.iter().enumerate() {
             let item = rs.items.get(p).copied().flatten().and_then(|i| items.get(i as usize));
             let Some(item) = item else {
-                return Err(format!(
-                    "The consolidation range {}!{} has no item of page field {}, {keep}",
-                    quote_sheet(&sh.name),
-                    r.a1(),
-                    p + 1
-                ));
+                return Err(format!("The consolidation range {}!{} has no item of page field {}, {keep}", quote_sheet(&sh.name), r.a1(), p + 1));
             };
             pages.push(Value::text(item.as_str()));
         }

@@ -949,7 +949,9 @@ impl Workbook {
                 .iter()
                 .any(|pt| {
                     // A consolidation range is held like a worksheet source.
-                    std::iter::once(pt.source.as_str()).chain(pt.consolidation_ranges().iter().map(|r| r.source.as_str())).any(|t| !table_source(t) && changes(t))
+                    std::iter::once(pt.source.as_str())
+                        .chain(pt.consolidation_ranges().iter().map(|r| r.source.as_str()))
+                        .any(|t| !table_source(t) && changes(t))
                 })
                 .then(|| {
                     let mut v = sh.pivots.clone();

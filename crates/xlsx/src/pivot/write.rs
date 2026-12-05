@@ -508,7 +508,10 @@ impl PivotWriter {
             PivotCacheKind::Consolidation(c) => match consolidation_xml(wb, si, c) {
                 Ok(xml) => ("consolidation", xml),
                 Err(text) => {
-                    out.warn(format!("PivotTable \"{}\" on sheet \"{}\" was not saved: its source \"{text}\" can't be found in the workbook.", pt.name, sheet.name));
+                    out.warn(format!(
+                        "PivotTable \"{}\" on sheet \"{}\" was not saved: its source \"{text}\" can't be found in the workbook.",
+                        pt.name, sheet.name
+                    ));
                     return;
                 }
             },
