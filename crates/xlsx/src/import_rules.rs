@@ -320,9 +320,8 @@ fn ambiguous_reference(written: &str, sheet: &str) -> String {
     if !written.eq_ignore_ascii_case(sheet) {
         // The guard matched one end of the span, not the whole reference.
         let location = if external.is_some() { " in another workbook" } else { "" };
-        return format!(
-            "A formula refers to \"{written}\", where the sheet name \"{sheet}\" can be mistaken for part of a range of sheets{location}, {REFUSED}."
-        );
+        let stored = if sheet.is_empty() { "a sheet stored without a name".to_owned() } else { format!("the sheet name \"{sheet}\"") };
+        return format!("A formula refers to \"{written}\", where {stored} can be mistaken for part of a range of sheets{location}, {REFUSED}.");
     }
     let other = match external {
         Some((_, name)) if name.contains(':') => "a range of sheets in another workbook".to_owned(),
@@ -354,6 +353,8 @@ fn binary_qualifier_guard_distinguishes_formulas_from_literals_and_ranges() {
             r#"A formula refers to "[1]Jan:Mar", which could mean the sheet named "[1]Jan:Mar" or a range of sheets in another workbook"#,
         ),
         ("''!A1", "A formula refers to a sheet with no name, which could mean the sheet stored without a name or another reference"),
+        ("':a'!A1", r#"A formula refers to ":a", where a sheet stored without a name can be mistaken for part of a range of sheets"#),
+        ("'Feb:[1]Data'!A1", r#"A formula refers to "Feb:[1]Data", where the sheet name "[1]Data" can be mistaken for part of a range of sheets"#),
     ] {
         assert_eq!(guard.check(text), Err(format!("{message}{refused}")), "{text}");
     }
