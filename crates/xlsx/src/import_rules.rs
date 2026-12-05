@@ -313,7 +313,19 @@ fn ambiguous_reference(written: &str, sheet: &str) -> String {
             "A formula refers to a sheet with no name, which could mean the sheet stored without a name or another reference, {REFUSED}."
         );
     }
-    let other = match written.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+    let external = written
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .filter(|(book, _)| !book.is_empty() && book.bytes().all(|b| b.is_ascii_digit()));
+    if !written.eq_ignore_ascii_case(sheet) {
+        // The guard matched one end of the span, not the whole reference.
+        let location = if external.is_some() { " in another workbook" } else { "" };
+        return format!(
+            "A formula refers to \"{written}\", where the sheet name \"{sheet}\" can be mistaken for part of a range of sheets{location}, {REFUSED}."
+        );
+    }
+    let other = match external {
+        Some((_, name)) if name.contains(':') => "a range of sheets in another workbook".to_owned(),
         Some((_, name)) => format!("the sheet \"{name}\" in another workbook"),
         None => match written.split_once(':') {
             Some((first, last)) if !last.contains(':') => format!("the sheets from {first} to {last}"),
@@ -326,13 +338,21 @@ fn ambiguous_reference(written: &str, sheet: &str) -> String {
 #[cfg(test)]
 #[test]
 fn binary_qualifier_guard_distinguishes_formulas_from_literals_and_ranges() {
-    let guard = AmbiguousQualifiers::new(["A1:Data", "a:b", "[1]Data", "O'Brien:a", "", ".csv]Name[1]"].into_iter());
+    let guard = AmbiguousQualifiers::new(["A1:Data", "a:b", "[1]Data", "[1]Jan:Mar", "O'Brien:a", "", ".csv]Name[1]"].into_iter());
     let refused = ", so the file can't be opened without changing what the formula means.";
     for (text, message) in [
         ("SUM(A:B!A1)", r#"A formula refers to "A:B", which could mean the sheet named "a:b" or the sheets from A to B"#),
         ("'[1]DATA'!A1", r#"A formula refers to "[1]DATA", which could mean the sheet named "[1]Data" or the sheet "DATA" in another workbook"#),
         ("[1]Data!A1", r#"A formula refers to "[1]Data", which could mean the sheet named "[1]Data" or the sheet "Data" in another workbook"#),
-        ("'O''Brien:a:c'!A1", r#"A formula refers to "O'Brien:a:c", which could mean the sheet named "O'Brien:a" or a range of sheets"#),
+        (
+            "'[1]Data:Feb'!A1",
+            r#"A formula refers to "[1]Data:Feb", where the sheet name "[1]Data" can be mistaken for part of a range of sheets in another workbook"#,
+        ),
+        ("'O''Brien:a:c'!A1", r#"A formula refers to "O'Brien:a:c", where the sheet name "O'Brien:a" can be mistaken for part of a range of sheets"#),
+        (
+            "'[1]Jan:Mar'!A1",
+            r#"A formula refers to "[1]Jan:Mar", which could mean the sheet named "[1]Jan:Mar" or a range of sheets in another workbook"#,
+        ),
         ("''!A1", "A formula refers to a sheet with no name, which could mean the sheet stored without a name or another reference"),
     ] {
         assert_eq!(guard.check(text), Err(format!("{message}{refused}")), "{text}");

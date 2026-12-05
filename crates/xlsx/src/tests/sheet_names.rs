@@ -232,9 +232,9 @@ fn sheet_name_limit_counts_utf16_units_and_repairs_at_a_scalar_boundary() {
 
 #[test]
 fn sheet_qualifier_3d_collision_is_unresolved() {
-    let (wb, report) = sheet_qualifier_fixture(&["Jan", "Feb", "Jan:Feb"], &["SUM('Jan:Feb'!A1)"]);
-    assert_eq!(formula(&wb, "A1").as_deref(), Some("SUM(#REF!)"));
-    let warning = r#"A formula refers to "Jan:Feb", which could mean the sheet named "Jan:Feb" (now "JanFeb") or the sheets from Jan to Feb, so it now shows #REF!."#;
+    let (wb, report) = sheet_qualifier_fixture(&["Jan", "Feb", "Jan:Feb"], &["IFERROR('JAN:Feb'!A1,0)"]);
+    assert_eq!(formula(&wb, "A1").as_deref(), Some("IFERROR(#REF!,0)"));
+    let warning = r#"A formula refers to "JAN:Feb", which could mean the sheet named "JAN:Feb" (now "JanFeb") or the sheets from JAN to Feb. GridCraft replaced that reference with #REF!."#;
     assert_eq!(report.warnings.iter().filter(|w| *w == warning).count(), 1, "{:?}", report.warnings);
     assert!(!report.warnings.iter().any(|w| w.contains("qualifier") || w.contains("3-D")), "{:?}", report.warnings);
 }

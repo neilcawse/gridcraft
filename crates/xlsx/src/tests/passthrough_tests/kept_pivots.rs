@@ -525,6 +525,38 @@ fn pivot_source_sheet_escape_follows_repair() {
     assert!(!cache.contains("901"), "scope must not switch to Report's rData: {cache}");
 }
 
+#[test]
+fn worksheet_source_sheet_is_resolved_once() {
+    let stored = "_x005F_x0041__x0001_";
+    for (source, expected) in [(r#"ref="A1:B3""#, "_x0041_!$A$1:$B$3"), (r#"name="rData""#, "_x0041_!rData")] {
+        let attrs = format!(r#"{source} sheet="{stored}""#);
+        let mut u = Unpacked::new(&scoped_package_with(stored, true, &attrs));
+        let workbook = u.text("xl/workbook.xml").replace("</sheets>", r#"<sheet name="_x0041_" sheetId="3" r:id="rId5"/></sheets>"#);
+        let book_rels = u.text("xl/_rels/workbook.xml.rels").replace(
+            "</Relationships>",
+            &format!(r#"<Relationship Id="rId5" Type="{NS_R}/worksheet" Target="worksheets/sheet3.xml"/></Relationships>"#),
+        );
+        let other_sheet = u.text("xl/worksheets/sheet2.xml").replace("<v>1</v>", "<v>901</v>");
+        u.parts.insert("xl/workbook.xml".into(), workbook.into_bytes());
+        u.parts.insert("xl/_rels/workbook.xml.rels".into(), book_rels.into_bytes());
+        u.parts.insert("xl/worksheets/sheet3.xml".into(), other_sheet.into_bytes());
+        let refs: Vec<_> = u.parts.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+        let mut bytes = make_zip(&refs);
+        for _ in 0..2 {
+            let (wb, _) = read_xlsx(&bytes).unwrap();
+            assert_eq!(wb.sheets[1].name, "_x0041_");
+            assert_eq!(wb.sheets[2].name, "A");
+            assert_eq!(wb.names.iter().find(|n| n.scope == Some(1) && n.name == "rData").unwrap().formula, "_x0041_!$A$1:$B$3");
+            assert_eq!(wb.sheets[0].pivots[0].source, expected);
+            bytes = write_xlsx(&wb).unwrap();
+            let cache = report_cache(&Unpacked::new(&bytes)).expect("worksheet cache");
+            let encoded = crate::xml::encode_xstring("_x0041_");
+            assert!(cache.contains(&format!(r#"sheet="{encoded}""#)), "{cache}");
+            assert!(!cache.contains(r#"sheet="A""#), "{cache}");
+        }
+    }
+}
+
 /// One cache, shared by two PivotTables, whose `worksheetSource` uses single quotes and an
 /// escaped apostrophe: its sheet follows the repair and reads back to the same sheet across two
 /// saves, the cache still written once.

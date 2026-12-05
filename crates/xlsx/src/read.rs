@@ -57,7 +57,7 @@ impl<'a> SheetQualifiers<'a> {
                                 self.ambiguous.borrow_mut().entry(full.to_ascii_lowercase()).or_insert_with(|| {
                                     let now = if local.eq_ignore_ascii_case(&full) { String::new() } else { format!(" (now \"{local}\")") };
                                     format!(
-                                        "A formula refers to \"{full}\", which could mean the sheet named \"{full}\"{now} or the sheets from {a} to {b}, so it now shows #REF!."
+                                        "A formula refers to \"{full}\", which could mean the sheet named \"{full}\"{now} or the sheets from {a} to {b}. GridCraft replaced that reference with #REF!."
                                     )
                                 });
                                 return Expr::Error(gridcraft_core::CellError::Ref);
@@ -935,27 +935,19 @@ pub fn read_xlsx<'a>(
 
 impl SheetQualifiers<'_> {
     fn rewrite_modeled(&self, wb: &mut Workbook) {
-        // Consolidation ranges named their sheets through the import resolver as they were read
-        // (`pivot::read`), so they hold final names already. Rewriting them again would read a
-        // final name as a stored spelling (a second `ST_Xstring` decode, or a span): set them
-        // aside for this pass.
-        let mut ranges = Vec::new();
-        for (si, sheet) in wb.sheets.iter_mut().enumerate() {
-            if !sheet.pivots.iter().any(|pt| !pt.consolidation_ranges().is_empty()) {
-                continue;
-            }
-            for (pi, pt) in Arc::make_mut(sheet).pivots.iter_mut().enumerate() {
-                if let Some(gridcraft_model::PivotCacheKind::Consolidation(c)) = pt.cached.as_mut().map(|c| &mut c.kind) {
-                    ranges.push((si, pi, std::mem::take(&mut c.ranges)));
-                }
-            }
-        }
+        // Worksheet sources and consolidation ranges already hold final sheet names from
+        // `read_pivots`. Do not interpret them as stored spellings a second time. This rewrite
+        // does not change the sheet list, so restore each pivot list to its original sheet.
+        let pivots: Vec<_> = wb
+            .sheets
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, sheet)| !sheet.pivots.is_empty())
+            .map(|(si, sheet)| (si, std::mem::take(&mut Arc::make_mut(sheet).pivots)))
+            .collect();
         wb.rewrite_references(&|_, e| self.rewrite(e));
-        for (si, pi, taken) in ranges {
-            let pt = wb.sheets.get_mut(si).and_then(|s| Arc::make_mut(s).pivots.get_mut(pi));
-            if let Some(gridcraft_model::PivotCacheKind::Consolidation(c)) = pt.and_then(|pt| pt.cached.as_mut()).map(|c| &mut c.kind) {
-                c.ranges = taken;
-            }
+        for (si, tables) in pivots {
+            Arc::make_mut(&mut wb.sheets[si]).pivots = tables;
         }
         let fix = |link: &str| {
             let (old, pivot) = gridcraft_core::split_sheet(link);
