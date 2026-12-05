@@ -19,18 +19,25 @@ use crate::{IoError, ReadReport};
 struct SheetQualifiers<'a> {
     logical: HashMap<String, &'a str>,
     raw: HashMap<String, &'a str>,
-    /// A plain-language warning for each reference that names both a sheet and a 3-D span, by
-    /// its lower-cased spelling.
+    /// The names repair gave (lower-cased): no sheet of the file has them. A reference naming one
+    /// named no sheet when it was written, and stays unresolved.
+    repaired: HashSet<String>,
+    /// A plain-language warning for each reference that names both a sheet and a 3-D span, or a
+    /// name only repair gave, by its lower-cased spelling.
     ambiguous: std::cell::RefCell<HashMap<String, String>>,
 }
 
 impl<'a> SheetQualifiers<'a> {
     fn new(raw: &[(usize, &str)], decoded: &[String], names: &[&'a str]) -> Self {
-        let mut qualifiers = Self { logical: HashMap::with_capacity(names.len()), raw: HashMap::new(), ambiguous: Default::default() };
+        let mut qualifiers =
+            Self { logical: HashMap::with_capacity(names.len()), raw: HashMap::new(), repaired: HashSet::new(), ambiguous: Default::default() };
         for ((&(_, raw), decoded), &name) in raw.iter().zip(decoded).zip(names) {
             qualifiers.logical.entry(decoded.to_ascii_lowercase()).or_insert(name);
             if raw != decoded {
                 qualifiers.raw.entry(raw.to_ascii_lowercase()).or_insert(name);
+            }
+            if !name.eq_ignore_ascii_case(decoded) {
+                qualifiers.repaired.insert(name.to_ascii_lowercase());
             }
         }
         qualifiers
@@ -41,12 +48,35 @@ impl<'a> SheetQualifiers<'a> {
         self.logical.get(&key).or_else(|| self.raw.get(&key)).copied()
     }
 
+    /// Whether `name` names no sheet of the file but is a name repair gave another sheet (a
+    /// formula naming `'Sheet1 (2)'` when the file's second `Sheet1` was renamed so): the
+    /// reference is replaced with `error` and the read says so once, so it doesn't bind to that
+    /// sheet now or after a save.
+    fn repaired_only(&self, name: &str, error: gridcraft_core::CellError) -> bool {
+        if self.resolve(name).is_some() || !self.repaired.contains(&name.to_ascii_lowercase()) {
+            return false;
+        }
+        self.ambiguous.borrow_mut().entry(name.to_ascii_lowercase()).or_insert_with(|| {
+            format!(
+                "A formula refers to a sheet named \"{name}\", which the file doesn't have; another sheet was given that name when it was repaired. GridCraft replaced that reference with {}.",
+                error.as_str()
+            )
+        });
+        true
+    }
+
     fn rewrite(&self, e: gridcraft_formula::Expr) -> gridcraft_formula::Expr {
+        use gridcraft_core::CellError;
         use gridcraft_formula::{Expr, SheetSel};
         e.map(&mut |node| match node {
             Expr::Ref(mut r) => {
                 match &mut r.sheet {
-                    SheetSel::Named(n) if !n.is_empty() && !n.starts_with('[') => self.rename(n),
+                    SheetSel::Named(n) if !n.is_empty() && !n.starts_with('[') => {
+                        if self.repaired_only(n, CellError::Ref) {
+                            return Expr::Error(CellError::Ref);
+                        }
+                        self.rename(n)
+                    }
                     SheetSel::Span(a, b) if !a.starts_with('[') => {
                         let full = format!("{a}:{b}");
                         let local = self.resolve(&full);
@@ -70,6 +100,8 @@ impl<'a> SheetQualifiers<'a> {
                             if !last.eq_ignore_ascii_case(b) {
                                 last.clone_into(b);
                             }
+                        } else if self.repaired_only(a, CellError::Ref) | self.repaired_only(b, CellError::Ref) {
+                            return Expr::Error(CellError::Ref);
                         }
                     }
                     _ => {}
@@ -77,6 +109,9 @@ impl<'a> SheetQualifiers<'a> {
                 Expr::Ref(r)
             }
             Expr::Name(n) => match n.rsplit_once('!') {
+                Some((sheet, _)) if !sheet.is_empty() && !sheet.starts_with('[') && self.repaired_only(sheet, CellError::Name) => {
+                    Expr::Error(CellError::Name)
+                }
                 Some((sheet, rest)) if !sheet.is_empty() && !sheet.starts_with('[') => match self.resolve(sheet) {
                     Some(name) if !name.eq_ignore_ascii_case(sheet) => Expr::Name(format!("{name}!{rest}")),
                     _ => Expr::Name(n),
@@ -99,7 +134,7 @@ impl<'a> SheetQualifiers<'a> {
 impl SheetQualifiers<'_> {
     /// A chart qualifier's replacement, or an error when it cannot be made safe.
     fn chart_qualifier(&self, a: &str, b: Option<&str>) -> Result<Option<String>, ()> {
-        let prefix = |sheet: &str| format!("{}!", gridcraft_formula::quote_sheet(sheet));
+        use crate::passthrough::sheet_prefix;
         if a.is_empty() || a.starts_with('[') {
             return Ok(None);
         }
@@ -107,21 +142,16 @@ impl SheetQualifiers<'_> {
             let full = format!("{a}:{b}");
             let ends = self.resolve(a).zip(self.resolve(b));
             if let Some(local) = self.resolve(&full) {
-                return if ends.is_some() { Err(()) } else { Ok(Some(prefix(local))) };
+                return if ends.is_some() { Err(()) } else { Ok(Some(sheet_prefix(local, None))) };
             }
             if let Some((first, last)) = ends
                 && (!first.eq_ignore_ascii_case(a) || !last.eq_ignore_ascii_case(b))
             {
-                let span = format!("{first}:{last}");
-                return Ok(Some(if gridcraft_core::sheet_needs_quotes(first) || gridcraft_core::sheet_needs_quotes(last) {
-                    format!("'{}'!", span.replace('\'', "''"))
-                } else {
-                    format!("{span}!")
-                }));
+                return Ok(Some(sheet_prefix(first, Some(last))));
             }
             Ok(None)
         } else {
-            Ok(self.resolve(a).filter(|n| !n.eq_ignore_ascii_case(a)).map(prefix))
+            Ok(self.resolve(a).filter(|n| !n.eq_ignore_ascii_case(a)).map(|n| sheet_prefix(n, None)))
         }
     }
 }

@@ -455,8 +455,15 @@ struct Doc<'a> {
 }
 
 impl Sheets for Doc<'_> {
-    fn sheet(&self, written: &str) -> String {
-        self.sheets.iter().find(|(w, _)| w == written).map_or_else(|| written.to_string(), |(_, n)| n.clone())
+    fn sheet(&self, written: &str) -> Result<String, Unsupported> {
+        if let Some((_, kept)) = self.sheets.iter().find(|(w, _)| w == written) {
+            return Ok(kept.clone());
+        }
+        // A name no sheet is written with, but one repair gave: the reference named no sheet.
+        if self.sheets.iter().any(|(w, kept)| w != kept && kept.eq_ignore_ascii_case(written)) {
+            return Err(Unsupported("a reference to a sheet the file doesn't have, whose name repair gave another sheet"));
+        }
+        Ok(written.to_string())
     }
     fn repaired(&self) -> bool {
         self.sheets.iter().any(|(written, kept)| written != kept)

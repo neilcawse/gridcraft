@@ -116,6 +116,18 @@ fn patch_chart_refs(bytes: &[u8], resolve: &impl Fn(&str, Option<&str>) -> Resul
     Ok(Some(out))
 }
 
+/// A chart formula's sheet qualifier with its `!`: `Data!`, `'My Data'!`, or for a 3-D span
+/// `Jan:Mar!` (quoted as a whole when either end needs quotes).
+pub(crate) fn sheet_prefix(first: &str, last: Option<&str>) -> String {
+    let Some(last) = last else { return format!("{}!", gridcraft_formula::quote_sheet(first)) };
+    let span = format!("{first}:{last}");
+    if gridcraft_core::sheet_needs_quotes(first) || gridcraft_core::sheet_needs_quotes(last) {
+        format!("'{}'!", span.replace('\'', "''"))
+    } else {
+        format!("{span}!")
+    }
+}
+
 /// Map a byte boundary in XML character data back across a character/entity reference.
 fn xml_text_offset(mut raw: &str, mut decoded: usize) -> Result<usize, ()> {
     let mut offset = 0;

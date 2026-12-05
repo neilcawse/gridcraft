@@ -347,7 +347,7 @@ pub(super) fn reachable_in<'a>(parts: &[PreservedPart], roots: impl Iterator<Ite
 
 /// The sheet names the formulas of a kept chart-kind part refer to; `None` when its XML doesn't
 /// parse. Parts without formulas (styles, colours) give none.
-fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
+pub(super) fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
     if !q.content_type.contains("chart") {
         return Some(vec![]);
     }

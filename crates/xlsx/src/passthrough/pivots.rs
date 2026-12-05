@@ -185,6 +185,66 @@ pub fn kept_pivot_out(
     Ok(KeptPivotOut { table_xml, cache_parts })
 }
 
+/// After worksheet `old` of `wb` was renamed `new` (and the PivotTable sources that name it were
+/// rewritten, `Data!rData` to `Src!rData`): each kept PivotTable whose source was renamed is kept
+/// as if the file had named `new`, its kept table's source and its cache's `worksheetSource@sheet`
+/// (an `ST_Xstring`) patched, so it still goes back as read, whether or not its source is bound
+/// to a definition. That covers the parts kept for a source the model can't resolve too. A cache
+/// that can't be patched is left as it was: that PivotTable is then saved as any edited one is.
+pub fn rename_kept_pivot_sources(wb: &mut gridcraft_model::Workbook, old: &str, new: &str) {
+    let renamed = |was: &str, now: &str| {
+        let ((a, was), (b, now)) = (gridcraft_core::split_sheet(was), gridcraft_core::split_sheet(now));
+        a.is_some_and(|a| a.eq_ignore_ascii_case(old)) && b.is_some_and(|b| b == new) && was == now
+    };
+    let attr = crate::xml::encode_xstring(new);
+    for si in 0..wb.sheets.len() {
+        let sheet = &wb.sheets[si];
+        let Some(p) = sheet.preserved.as_deref() else { continue };
+        let now = |id: u32, was: &str| sheet.pivots.iter().find(|pt| pt.id == id && renamed(was, &pt.source)).map(|pt| pt.source.clone());
+        let kept: Vec<(usize, String)> = p.pivots.iter().enumerate().filter_map(|(i, pp)| Some((i, now(pp.table.id, &pp.table.source)?))).collect();
+        let through: Vec<(usize, String)> = p
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.slot == super::SLOT_PIVOT_PASSTHROUGH)
+            .filter_map(|(i, e)| {
+                let mut it = e.xml.splitn(5, '\t');
+                let id = it.next()?.parse().ok()?;
+                Some((i, now(id, it.nth(3)?)?))
+            })
+            .collect();
+        if kept.is_empty() && through.is_empty() {
+            continue;
+        }
+        let Some(p) = Arc::make_mut(&mut wb.sheets[si]).preserved.as_mut().map(Arc::make_mut) else { continue };
+        let patch = |parts: &mut [PreservedPart], cache: &str| {
+            let Some(part) = parts.iter_mut().find(|q| normalize(&q.name) == normalize(cache)) else { return false };
+            let Some(data) = patch_source_sheet(&part.data, &attr) else { return false };
+            part.data = Arc::from(data);
+            true
+        };
+        for (i, source) in kept {
+            let Some(pp) = p.pivots.get_mut(i) else { continue };
+            if !patch(&mut pp.parts, &pp.cache) {
+                continue;
+            }
+            if let Some(b) = pp.table.binding.0.as_mut().filter(|b| b.text == pp.table.source) {
+                b.text.clone_from(&source);
+            }
+            pp.table.source = source;
+        }
+        for (i, source) in through {
+            let Some(fields) = p.elements.get(i).map(|e| e.xml.splitn(5, '\t').take(4).collect::<Vec<_>>().join("\t")) else { continue };
+            let Some(cache) = fields.split('\t').nth(2).map(str::to_owned) else { continue };
+            if patch(&mut p.parts, &cache)
+                && let Some(e) = p.elements.get_mut(i)
+            {
+                e.xml = format!("{fields}\t{source}");
+            }
+        }
+    }
+}
+
 /// Patch just the worksheet source's sheet attribute, leaving other attributes intact.
 fn patch_source_sheet(xml: &[u8], sheet: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(xml).ok()?;

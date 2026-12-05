@@ -1134,14 +1134,24 @@ impl Workbook {
         let Value::Text(text) = &cell.value else { return None };
         self.rich_texts.get(cell.rich).filter(|rich| rich.text_matches(text))
     }
-    /// A fresh sheet name `SheetN` not in use.
+    /// A fresh sheet name `SheetN` no tab holds ([`Workbook::tab_name_taken`]).
     pub fn next_sheet_name(&self) -> String {
-        (1..).map(|n| format!("Sheet{n}")).find(|n| self.sheet_index(n).is_none()).unwrap_or_else(|| "Sheet".into())
+        (1..).map(|n| format!("Sheet{n}")).find(|n| !self.tab_name_taken(n, None)).unwrap_or_else(|| "Sheet".into())
+    }
+    /// Whether a tab holds `name` (ASCII case-insensitive), other than worksheet `except`: a
+    /// worksheet, or a chart, dialog, macro or module sheet kept from the file
+    /// ([`crate::Preserved::sheets`]). Kept tabs are absent from `sheets` but share their names
+    /// (ISO/IEC 29500-1 §18.2.19, [MS-OI29500] §18.2.19 d), so every name GridCraft gives a new or
+    /// renamed sheet is checked against both; the writer leaves out a kept tab whose name a
+    /// worksheet took.
+    pub fn tab_name_taken(&self, name: &str, except: Option<usize>) -> bool {
+        self.sheet_index(name).is_some_and(|i| Some(i) != except)
+            || self.preserved.as_deref().is_some_and(|p| p.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)))
     }
     /// Validates a name a person gives a sheet (create, rename, a new sheet a command makes):
     /// [`sheet_name_fault`]'s rules, not `History` ("a reserved word Excel uses internally",
-    /// Microsoft's "Rename a worksheet"), unique (ASCII case-insensitive) unless it is `except`'s
-    /// own name.
+    /// Microsoft's "Rename a worksheet"), and no other tab's name, kept tabs included
+    /// ([`Workbook::tab_name_taken`]).
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
         self.sheet_name_rules(name, except, true)
     }
@@ -1158,9 +1168,7 @@ impl Workbook {
         if reserve_history && name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
         }
-        if let Some(i) = self.sheet_index(name)
-            && Some(i) != except
-        {
+        if self.tab_name_taken(name, except) {
             return Err("That name is already taken. Try a different one.".into());
         }
         Ok(())

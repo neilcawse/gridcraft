@@ -417,7 +417,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
                 warnings.push(format!("{name}: {dropped} cells outside the 1,048,576 × 16,384 grid were dropped"));
             }
             // A name the file formats forbid is repaired as every other reader repairs one.
-            warnings.extend(gridcraft_xlsx::repair_sheet_names(&mut wb).map(str::to_owned));
+            warnings.extend(gridcraft_xlsx::repair_sheet_names(&mut wb).into_iter().map(str::to_owned));
             Ok((wb, warnings))
         }
         Some(FileKind::Sylk) => {

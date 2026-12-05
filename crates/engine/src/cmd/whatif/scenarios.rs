@@ -250,7 +250,7 @@ pub(super) fn scenario_summary(s: &mut Session, p: &Json) -> Result<Json> {
     let result_fmts: Vec<_> = results.iter().map(|c| fmt_of(*c)).collect();
     let name = (1..)
         .map(|n| if n == 1 { "Scenario Summary".to_string() } else { format!("Scenario Summary {n}") })
-        .find(|n| d.wb.sheet_index(n).is_none())
+        .find(|n| !d.wb.tab_name_taken(n, None))
         .unwrap_or_else(|| "Scenario Summary".into());
     let names: Vec<String> = scenarios.iter().map(|x| x.name.clone()).collect();
     let new_index = edit(s, |cx| {

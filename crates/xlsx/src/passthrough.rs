@@ -111,10 +111,10 @@ mod rebase;
 pub(crate) mod strict;
 mod write;
 
-pub use names::rewrite_kept_names;
-pub use pivots::{kept_pivot, kept_pivot_out, write_pivot_cache, write_pivot_table};
+pub use names::{rename_kept_chart_refs, rewrite_kept_names};
+pub use pivots::{kept_pivot, kept_pivot_out, rename_kept_pivot_sources, write_pivot_cache, write_pivot_table};
 pub use read::{KeptReader, drawing_fragments, seal_cell_meta};
-pub(crate) use read::{attribute_spans, raw_drawing_rels, repair_kept_chart_refs};
+pub(crate) use read::{attribute_spans, raw_drawing_rels, repair_kept_chart_refs, sheet_prefix};
 pub use rebase::{SheetKept, TableBinding, rebase_links};
 #[cfg(test)]
 pub(crate) use write::sheet_names_in;

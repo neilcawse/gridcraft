@@ -329,7 +329,7 @@ pub(super) fn prepare_reports(
         };
         let name = (1..=10_000u32)
             .map(|i| format!("{} Report {i}", k.title()))
-            .find(|n| d.wb.sheet_index(n).is_none() && !built.iter().any(|(b, _): &(String, Lines)| b == n))
+            .find(|n| !d.wb.tab_name_taken(n, None) && !built.iter().any(|(b, _): &(String, Lines)| b == n))
             .ok_or_else(|| EngineError::Other("Too many report sheets.".into()))?;
         built.push((name, lines));
     }
