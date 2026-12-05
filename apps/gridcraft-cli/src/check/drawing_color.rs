@@ -78,7 +78,7 @@ fn hex(v: &str) -> Option<u32> {
 
 /// Transform in markup order, preserving an HSL representation across successive HSL operations
 /// (in particular, hue is meaningful even when the current luminance is zero).
-pub(super) fn resolve(c: &Node, theme: &Theme) -> Option<[u8; 4]> {
+pub(super) fn resolve(c: &Node, theme: &Theme) -> Option<([u8; 3], u32)> {
     if c.ns != DML {
         return None;
     }
@@ -166,5 +166,5 @@ pub(super) fn resolve(c: &Node, theme: &Theme) -> Option<[u8; 4]> {
             h = None;
         }
     }
-    Some([srgb[0], srgb[1], srgb[2], alpha].map(|v| (unit(v) * 255.).round() as u8))
+    Some((srgb.map(|v| (unit(v) * 255.).round() as u8), (alpha * 100_000.).round() as u32))
 }

@@ -41,7 +41,8 @@ pub(super) fn round_trip_owned(wb: Workbook, source: &[u8], name: &str, opts: &O
 }
 
 pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name: &str, opts: &Options) -> RoundTrip {
-    let package = validate_round_trip_package(source, &bytes, opts);
+    let spreadsheetml = spreadsheetml_package(source);
+    let package = validate_round_trip_package(spreadsheetml.then_some(source), &bytes, opts);
     let snap = WorkbookSnap::from_workbook(wb);
     let back = match gridcraft_engine::io::open_bytes(name, &bytes) {
         Ok((mut b, _)) => {
@@ -56,7 +57,7 @@ pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name:
             };
         }
     };
-    let (mut drawing_audit, drawing_xml) = if spreadsheetml_package(source) {
+    let (mut drawing_audit, drawing_xml) = if spreadsheetml {
         match (
             drawing_xml::collect(source, &snap.theme, opts.relationship_limits),
             drawing_xml::collect(&bytes, &back.theme, opts.relationship_limits),
@@ -75,7 +76,7 @@ pub(super) fn compare_written(wb: Workbook, source: &[u8], bytes: Vec<u8>, name:
     RoundTrip { error: None, categories, non_gating, drawing_audit }
 }
 
-fn validate_round_trip_package(source: &[u8], bytes: &[u8], opts: &Options) -> Diffs {
+fn validate_round_trip_package(source: Option<&[u8]>, bytes: &[u8], opts: &Options) -> Diffs {
     let mut package = Diffs::new("package", opts.max_report);
     match validate_package(bytes) {
         Ok(issues) => issues.into_iter().for_each(|i| package.push(|| i)),
@@ -83,7 +84,7 @@ fn validate_round_trip_package(source: &[u8], bytes: &[u8], opts: &Options) -> D
     }
     // Relationships compare only between two SpreadsheetML packages: an XLSB's binary parts and
     // an XLS or ODS file have no counterpart in the XLSX written from them part by part.
-    if spreadsheetml_package(source) {
+    if let Some(source) = source {
         match (relationship_tree(source, opts.relationship_limits), relationship_tree(bytes, opts.relationship_limits)) {
             (Ok(before), Ok(after)) => {
                 for lost in lost_relationships(&before, &after) {

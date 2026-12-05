@@ -311,7 +311,7 @@ fn normalized(mut n: Node) -> Node {
 enum Value {
     Xml(Node),
     Number(usize),
-    Color([u8; 4]),
+    Color([u8; 3], u32),
     Kind,
 }
 
@@ -571,7 +571,7 @@ fn object(mut n: Node, anchor: AnchorKey, theme: &Theme) -> Object {
 
 fn color_value(n: Node, theme: &Theme) -> Value {
     let rgba = n.kids.first().and_then(|c| super::drawing_color::resolve(c, theme));
-    rgba.map_or_else(|| Value::Xml(normalized(n)), Value::Color)
+    rgba.map_or_else(|| Value::Xml(normalized(n)), |(rgb, alpha)| Value::Color(rgb, alpha))
 }
 
 fn part_read(zip: &mut package::Zip<'_>, index: usize, budget: &mut u64) -> Result<Vec<u8>, Status> {

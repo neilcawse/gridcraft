@@ -2123,7 +2123,10 @@ fn smartart_with_made_up() -> Vec<u8> {
         part("xl/diagrams/layout1.xml", "<layout/>"),
         part("xl/diagrams/quickStyle1.xml", "<style/>"),
         part("xl/diagrams/colors1.xml", "<colors/>"),
-        part("xl/diagrams/drawing1.xml", "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"/>"),
+        part(
+            "xl/diagrams/drawing1.xml",
+            "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"><dsp:spTree/></dsp:drawing>",
+        ),
     ])
 }
 
